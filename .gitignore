@@ -1,0 +1,9 @@
+/target/
+**/*.rs.bk
+/dist/
+/bundled/
+*.wav
+!tests/fixtures/*.wav
+.DS_Store
+.idea/
+.vscode/

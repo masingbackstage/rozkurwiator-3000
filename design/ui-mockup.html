@@ -1,0 +1,739 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Rozkurwiator 3000 UI</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Silkscreen&display=swap" rel="stylesheet">
+<style>
+:root{
+  --px:'Silkscreen',ui-monospace,monospace;
+  --bg:#1b1b1b; --panel:#272727; --strip:#323232; --well:#161616; --edge:#0c0c0c; --line:#3c3c3c;
+  --text:#cfcfcf; --dim:#858585; --faint:#555;
+  --sat:#ffb02e; --clip:#ff5a3c; --lim:#4cc3ff; --loud:#7ee07e; --delta:#ffe14d; --neutral:#d6d6d6;
+}
+*{box-sizing:border-box;border-radius:0}
+.plugin{position:relative;background:var(--bg);color:var(--text);border:2px solid var(--edge);
+  font-family:var(--px);font-size:8px;line-height:8px;user-select:none;-webkit-user-select:none;
+  -webkit-font-smoothing:none;font-smooth:never;max-width:1100px;margin:0 auto}
+canvas{image-rendering:pixelated;image-rendering:crisp-edges}
+
+/* controls */
+.btn,.seg button,select{font-family:var(--px);font-size:8px;line-height:8px;color:var(--text);background:#3a3a3a;
+  border:2px solid var(--edge);padding:4px 6px;cursor:pointer;text-transform:uppercase}
+.btn:hover,.seg button:hover,select:hover{background:#454545}
+.btn.on,.seg button.on{background:var(--c,var(--neutral));color:#111}
+.btn:disabled{color:var(--faint);background:#2c2c2c;cursor:default}
+.seg{display:inline-flex}
+.seg button{margin-left:-2px}
+.seg button:first-child{margin-left:0}
+.seg button.on{--c:var(--neutral)}
+select{appearance:none;-webkit-appearance:none;background:#1f1f1f url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='6' shape-rendering='crispEdges'%3E%3Cpath d='M0 0h10v2H0zM2 2h6v2H2zM4 4h2v2H4z' fill='%23aaa'/%3E%3C/svg%3E") no-repeat right 4px center;
+  padding-right:18px;text-transform:none}
+.lbl{color:var(--dim);white-space:nowrap}
+
+/* title bar */
+header{display:flex;align-items:center;gap:8px;flex-wrap:wrap;background:var(--strip);border-bottom:2px solid var(--edge);padding:6px 8px}
+.logo{font-size:16px;line-height:16px;color:#e6e6e6;white-space:nowrap}
+.logo b{color:var(--clip);font-weight:400}
+.spacer{flex:1}
+.group{display:flex;align-items:center;gap:4px}
+
+.body{padding:8px}
+/* main row */
+.main{display:grid;grid-template-columns:120px minmax(0,1fr) 152px;gap:8px}
+.panel{background:var(--panel);border:2px solid var(--edge)}
+.pad{padding:8px}
+.left{display:flex;flex-direction:column;align-items:center;gap:8px}
+.left .row{display:flex;gap:8px;justify-content:center}
+.left .btn{width:100%}
+
+.disp{display:flex;flex-direction:column;overflow:hidden}
+.tabs{display:flex;background:var(--strip);border-bottom:2px solid var(--edge)}
+.tabs button{flex:1;font-family:var(--px);font-size:8px;line-height:8px;background:none;border:0;border-right:2px solid var(--edge);
+  color:var(--dim);padding:6px 0;cursor:pointer}
+.tabs button:last-child{border-right:0}
+.tabs button.on{background:#4a4a4a;color:#fff}
+.disp canvas{display:block;width:100%;flex:1;min-height:224px;background:var(--well)}
+
+.meters{display:flex;flex-direction:column;gap:8px}
+.lufs-big{font-size:32px;line-height:32px;color:var(--loud);white-space:nowrap}
+.lufs-big.over{color:var(--clip)}
+.lufs-big small{font-size:8px;line-height:8px;color:var(--dim);margin-left:4px}
+.kv{display:flex;justify-content:space-between;align-items:center;min-height:14px}
+.kv span:first-child{color:var(--dim)}
+.kv select{padding:1px 16px 1px 4px;border-width:1px}
+.bars{display:flex;gap:6px;flex:1;min-height:96px}
+.bar{flex:1;display:flex;flex-direction:column;align-items:center;gap:4px}
+.bar .track{position:relative;flex:1;width:12px;background:var(--well);border:2px solid var(--edge);overflow:hidden}
+.bar .fill{position:absolute;left:0;right:0;bottom:0;
+  background:linear-gradient(to top,#4fbf4f 0 70%,#e6d84a 70% 88%,#ff5a3c 88%);background-size:100% var(--h,100px);background-position:bottom}
+.bar .fill.gr{top:0;bottom:auto}
+.bar .track::after{content:'';position:absolute;inset:0;background:repeating-linear-gradient(to top,transparent 0 4px,var(--well) 4px 6px)}
+.bar .hold{position:absolute;left:0;right:0;height:2px;background:#fff;z-index:1}
+
+/* devices */
+.modules{display:grid;grid-template-columns:3fr 3fr 2fr;gap:8px;margin-top:8px}
+.mod{display:flex;flex-direction:column}
+.mod.off .knobs{opacity:.4}
+.mod-h{display:flex;align-items:center;gap:6px;background:var(--strip);border-bottom:2px solid var(--edge);padding:4px 6px}
+.mod-h .name{color:#e0e0e0}
+.pw{width:12px;height:12px;border:2px solid var(--edge);background:var(--c);cursor:pointer;padding:0}
+.mod.off .pw{background:#3a3a3a}
+.knobs{display:grid;gap:8px 4px;padding:8px}
+.k2{grid-template-columns:repeat(2,1fr)}
+.k3{grid-template-columns:repeat(3,1fr)}
+.mod.center .knobs{flex:1;align-content:center}
+.tgl-cell{display:flex;flex-direction:column;justify-content:center;gap:4px;padding:0 2px}
+.tgl-cell .btn{padding:4px 2px;white-space:nowrap}
+.dim{opacity:.4}
+
+.knob{display:flex;flex-direction:column;align-items:center;gap:4px;cursor:ns-resize;touch-action:none}
+.knob canvas{display:block}
+.knob .kl{color:var(--dim);white-space:nowrap}
+.knob .kv2{color:var(--text);white-space:nowrap}
+.knob:hover .kl{color:#fff}
+.knob.lg .kl{font-size:16px;line-height:16px;color:#e6e6e6}
+
+/* footer */
+footer{display:flex;align-items:center;gap:8px;margin-top:8px;flex-wrap:wrap}
+.hint{min-height:20px;color:var(--dim);background:var(--strip);border-top:2px solid var(--edge);padding:6px 24px 6px 8px}
+.hint b{color:#fff;font-weight:400;margin-right:8px}
+.grip{position:absolute;right:2px;bottom:2px;width:12px;height:12px;cursor:nwse-resize;touch-action:none;
+  background:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' shape-rendering='crispEdges'%3E%3Cpath d='M10 2h2v2h-2zM6 6h2v2H6zM10 6h2v2h-2zM2 10h2v2H2zM6 10h2v2H6zM10 10h2v2h-2z' fill='%23777'/%3E%3C/svg%3E")}
+
+@media (max-width:660px){
+  .main{grid-template-columns:1fr}
+  .left{flex-direction:row;justify-content:space-around;flex-wrap:wrap}
+  .left .btn{width:auto}
+  .modules{grid-template-columns:1fr}
+}
+</style>
+</head>
+<body>
+<div class="wrap">
+<div class="plugin" id="plugin">
+  <header>
+    <div class="logo">ROZKURWIATOR <b>3000</b></div>
+    <div class="spacer"></div>
+    <div class="group">
+      <button class="btn" id="undo" data-hint="undo">UNDO</button>
+      <button class="btn" id="redo" data-hint="redo">REDO</button>
+    </div>
+    <div class="group">
+      <button class="btn" id="prevPreset" data-hint="preset" aria-label="Previous preset">&lt;</button>
+      <select id="preset" data-hint="preset" aria-label="Preset"></select>
+      <button class="btn" id="nextPreset" data-hint="preset" aria-label="Next preset">&gt;</button>
+      <button class="btn" id="savePreset" data-hint="save">SAVE</button>
+    </div>
+    <div class="group">
+      <div class="seg" id="ab" data-hint="ab"><button class="on" data-v="A">A</button><button data-v="B">B</button></div>
+      <button class="btn" id="copyAB" data-hint="copyAB">COPY</button>
+    </div>
+  </header>
+
+  <div class="body">
+  <div class="main">
+    <div class="panel pad left">
+      <div class="knob lg" data-p="push"></div>
+      <button class="btn" id="learn" data-hint="learn" style="--c:var(--loud)">LEARN</button>
+      <div class="row">
+        <div class="knob" data-p="ceiling"></div>
+        <div class="knob" data-p="outTrim"></div>
+      </div>
+    </div>
+
+    <div class="panel disp">
+      <div class="tabs" id="tabs">
+        <button class="on" data-v="hist" data-hint="tabHist">HISTORY</button>
+        <button data-v="scope" data-hint="tabScope">SCOPE</button>
+        <button data-v="curve" data-hint="tabCurve">CURVE</button>
+      </div>
+      <canvas id="cv"></canvas>
+    </div>
+
+    <div class="panel pad meters">
+      <span class="lbl">SHORT-TERM</span>
+      <div class="lufs-big"><span id="lS">-</span><small>LUFS</small></div>
+      <div>
+        <div class="kv"><span>TARGET</span><select id="target" data-hint="target" aria-label="Target loudness"></select></div>
+        <div class="kv"><span>MOMENTARY</span><span id="lM">-</span></div>
+        <div class="kv"><span>INTEGRATED</span><span id="lI">-</span></div>
+        <div class="kv"><span>TRUE PEAK</span><span id="lTP">-</span></div>
+        <div class="kv"><span>PLR</span><span id="lPLR">-</span></div>
+      </div>
+      <div class="bars">
+        <div class="bar" data-hint="mIn"><div class="track"><div class="fill" id="bIn"></div><div class="hold" id="hIn"></div></div><span class="lbl">IN</span></div>
+        <div class="bar" data-hint="mOut"><div class="track"><div class="fill" id="bOut"></div><div class="hold" id="hOut"></div></div><span class="lbl">OUT</span></div>
+        <div class="bar" data-hint="mClip"><div class="track"><div class="fill gr" id="bClip" style="background:var(--clip)"></div></div><span class="lbl" style="color:var(--clip)">CLP</span></div>
+        <div class="bar" data-hint="mLim"><div class="track"><div class="fill gr" id="bLim" style="background:var(--lim)"></div></div><span class="lbl" style="color:var(--lim)">LIM</span></div>
+      </div>
+      <button class="btn" id="resetI" data-hint="resetI">RESET</button>
+    </div>
+  </div>
+
+  <div class="modules">
+    <section class="panel mod" id="m-sat" style="--c:var(--sat)">
+      <div class="mod-h"><button class="pw" data-t="satOn" data-hint="satOn" aria-label="Saturation on/off"></button><span class="name">SATURATION</span></div>
+      <div class="knobs k3">
+        <div class="knob" data-p="satAmt"></div><div class="knob" data-p="satTilt"></div><div class="knob" data-p="satChar"></div>
+        <div class="knob" data-p="satMix"></div><div class="knob" data-p="satSide" id="k-side"></div>
+        <div class="tgl-cell"><button class="btn" data-t="ms" data-hint="ms" style="--c:var(--sat)">M/S</button></div>
+      </div>
+    </section>
+
+    <section class="panel mod center" id="m-clip" style="--c:var(--clip)">
+      <div class="mod-h"><button class="pw" data-t="clipOn" data-hint="clipOn" aria-label="Clipper on/off"></button><span class="name">DETAIL CLIPPER</span></div>
+      <div class="knobs k3">
+        <div class="knob md" data-p="clipShape"></div>
+        <div class="knob md" data-p="clipDetail"></div>
+        <div class="knob md" data-p="clipSym"></div>
+      </div>
+    </section>
+
+    <section class="panel mod" id="m-lim" style="--c:var(--lim)">
+      <div class="mod-h"><button class="pw" data-t="limOn" data-hint="limOn" aria-label="Limiter on/off"></button><span class="name">LIMITER</span></div>
+      <div class="knobs k2">
+        <div class="knob" data-p="limLook"></div><div class="knob" data-p="limRel"></div>
+        <div class="knob" data-p="limLink"></div>
+        <div class="tgl-cell">
+          <button class="btn" data-t="autoRel" data-hint="autoRel" style="--c:var(--lim)">AUTO REL</button>
+          <button class="btn" data-t="truePeak" data-hint="truePeak" style="--c:var(--lim)">TRUE PEAK</button>
+        </div>
+      </div>
+    </section>
+  </div>
+
+  <footer>
+    <div class="group">
+      <span class="lbl">OS</span>
+      <div class="seg" id="os" data-hint="os"><button data-v="1">1x</button><button data-v="2">2x</button><button data-v="4">4x</button><button data-v="8" class="on">8x</button></div>
+      <button class="btn" data-t="offline16" data-hint="offline16">16x RENDER</button>
+    </div>
+    <div class="group">
+      <span class="lbl">DITHER</span>
+      <select id="dither" data-hint="dither" aria-label="Dither">
+        <option value="off">Off</option><option value="24">24-bit</option>
+        <option value="16t">16-bit TPDF</option><option value="16s">16-bit shaped</option>
+      </select>
+    </div>
+    <div class="spacer"></div>
+    <span class="lbl" id="lat" data-hint="latency">LAT -</span>
+    <button class="btn" data-t="delta" data-hint="delta" style="--c:var(--delta)">DELTA</button>
+    <button class="btn" data-t="bypass" data-hint="bypass">MATCHED BYPASS</button>
+  </footer>
+  </div>
+  <div class="hint" id="hint"></div>
+  <div class="grip" id="grip" data-hint="resize" aria-label="Resize"></div>
+</div>
+</div>
+
+<script>
+"use strict";
+const FS = 48000;
+const U = 2; // one art pixel = 2 CSS px
+const dbToLin = d => Math.pow(10, d/20);
+const linToDb = l => 20*Math.log10(Math.max(l, 1e-9));
+const clamp = (v,a,b) => Math.min(b, Math.max(a, v));
+const css = n => getComputedStyle(document.documentElement).getPropertyValue(n).trim();
+
+/* ---------- parameters ---------- */
+const P = {
+  push:       {min:0,max:24,def:14,unit:'dB',label:'PUSH',dec:1,color:'--clip'},
+  ceiling:    {min:-3,max:0,def:-0.1,unit:'dB',label:'CEILING',dec:1,color:'--lim'},
+  outTrim:    {min:-12,max:0,def:0,unit:'dB',label:'TRIM',dec:1,color:'--neutral'},
+  satAmt:     {min:0,max:100,def:30,unit:'%',label:'DRIVE',color:'--sat'},
+  satTilt:    {min:0,max:6,def:2,unit:'dB',label:'TILT',dec:1,color:'--sat'},
+  satChar:    {min:0,max:100,def:20,unit:'%',label:'EVEN/ODD',color:'--sat'},
+  satMix:     {min:0,max:100,def:100,unit:'%',label:'MIX',color:'--sat'},
+  satSide:    {min:-12,max:12,def:0,unit:'dB',label:'SIDE DRIVE',dec:1,color:'--sat',bip:true},
+  clipShape:  {min:0,max:100,def:75,unit:'%',label:'SHAPE',color:'--clip'},
+  clipDetail: {min:0,max:100,def:100,unit:'%',label:'DETAIL',color:'--clip'},
+  clipSym:    {min:-100,max:100,def:0,unit:'%',label:'SYMMETRY',color:'--clip',bip:true},
+  limLook:    {min:0.5,max:5,def:1.5,unit:'ms',label:'LOOKAHEAD',dec:1,color:'--lim'},
+  limRel:     {min:10,max:500,def:80,unit:'ms',label:'RELEASE',log:true,color:'--lim'},
+  limLink:    {min:0,max:100,def:100,unit:'%',label:'LINK',color:'--lim'},
+};
+const TOGGLES = {satOn:true, clipOn:true, limOn:true, ms:false, autoRel:true, truePeak:true, offline16:true, delta:false, bypass:false};
+
+const HINTS = {
+  push:'Input gain into the whole chain. Saturation, clipper and limiter share the work.',
+  learn:'Listens for a few seconds and sets Push to reach the target loudness.',
+  ceiling:'Maximum output level in dBTP. Also the clipper threshold. The limiter catches what Detail lets through.',
+  outTrim:'Output level after the limiter.',
+  satAmt:'Saturation amount. Rounds off the first 1-2 dB of peaks before the clipper.',
+  satTilt:'Highs saturate less by this amount.',
+  satChar:'Balance of even (warmer) and odd (harder) harmonics.',
+  satMix:'Dry/wet mix of the saturation.',
+  satSide:'Extra drive for the side channel. Active in M/S mode.',
+  ms:'Saturates mid and side separately.',
+  satOn:'Turns saturation on or off.',
+  clipOn:'Turns the clipper on or off.',
+  limOn:'Turns the limiter on or off. The ceiling still holds.',
+  clipShape:'Clipper curve, from the smoothest curve (0%) to a hard clip (100%).',
+  clipDetail:'How much quiet detail passes through clipped peaks. 0% is a standard clipper.',
+  clipSym:'Asymmetric clipping adds even harmonics. 0% is symmetric.',
+  limLook:'Longer is smoother. Shorter keeps more transient attack.',
+  limRel:'Limiter release time.',
+  autoRel:'Release adapts to the material. Fast after transients, slow during sustained reduction.',
+  limLink:'Stereo link. 100% keeps the stereo image stable.',
+  truePeak:'Detects inter-sample peaks, so the output stays under the ceiling after MP3/AAC encoding.',
+  os:'Oversampling for saturation and clipper. Higher means less aliasing, more CPU and more latency.',
+  offline16:'Uses 16x oversampling when the host renders offline.',
+  dither:'Dither for the final export. Shaped moves the noise to less audible frequencies.',
+  bypass:'Bypass at matched loudness, for a fair comparison.',
+  delta:'Plays only the difference between input and output.',
+  ab:'Two settings slots for comparison.',
+  copyAB:'Copies the current slot to the other one.',
+  preset:'Factory and user presets.',
+  save:'Saves the current settings as a user preset.',
+  undo:'Undo the last change.', redo:'Redo the last undone change.',
+  resize:'Drag to resize the window. Double-click resets to 100%.',
+  target:'Target loudness for the meters and Learn.',
+  resetI:'Resets integrated loudness and true peak.',
+  latency:'Latency reported to the host. The host compensates for it.',
+  tabHist:'Peak history. Red is what the clipper removed. The top lanes show clipper and limiter gain reduction.',
+  tabScope:'Waveform around a kick hit. Gray is the input after Push, white is the output.',
+  tabCurve:'Transfer curve of saturation and clipper. Blue lines mark the ceiling.',
+  mIn:'Input peak level.', mOut:'Output peak level.',
+  mClip:'Clipper gain reduction.', mLim:'Limiter gain reduction.',
+};
+
+const S = {};
+function defaults(){ for (const k in P) S[k] = P[k].def; Object.assign(S, TOGGLES); S.os = 8; S.target = -4; S.dither = 'off'; }
+defaults();
+
+const PRESETS = {
+  'Default -4 LUFS': {},
+  'Club smash -3': {push:17,satAmt:45,clipShape:90,clipDetail:85,limRel:60,target:-3},
+  'Transparent -6': {push:10,satAmt:15,satTilt:3,clipShape:55,clipDetail:100,limRel:120,target:-6},
+  'Wide sides -5': {push:12,ms:true,satSide:4,satAmt:35,clipDetail:100,target:-5},
+  'Warm tape -5': {push:12,satAmt:40,satChar:50,clipShape:50,clipSym:30,clipDetail:90,target:-5},
+  'Streaming -9': {push:6,satAmt:10,clipShape:40,clipDetail:100,limRel:150,ceiling:-1,target:-9},
+  'Init': {push:0,satAmt:0,clipShape:100,clipDetail:0},
+};
+let userCount = 0;
+let ABslots = {A:null,B:null}, curAB='A';
+
+/* ---------- undo / redo ---------- */
+const undoStack = [], redoStack = [];
+const snap = () => JSON.stringify(S);
+function pushUndo(){ undoStack.push(snap()); if (undoStack.length>100) undoStack.shift(); redoStack.length=0; syncUndo(); }
+function syncUndo(){ document.getElementById('undo').disabled=!undoStack.length; document.getElementById('redo').disabled=!redoStack.length; }
+document.getElementById('undo').onclick=()=>{ if(!undoStack.length)return; redoStack.push(snap()); Object.assign(S, JSON.parse(undoStack.pop())); refreshAll(); syncUndo(); };
+document.getElementById('redo').onclick=()=>{ if(!redoStack.length)return; undoStack.push(snap()); Object.assign(S, JSON.parse(redoStack.pop())); refreshAll(); syncUndo(); };
+
+/* ---------- formatting ---------- */
+function fmt(id, v){
+  const p = P[id];
+  return ((id==='push' || p.bip) && v > 0.05 ? '+' : '') + v.toFixed(p.dec ?? 0);
+}
+const norm = (id,v)=>{const p=P[id];return p.log?Math.log(v/p.min)/Math.log(p.max/p.min):(v-p.min)/(p.max-p.min)};
+const denorm=(id,n)=>{const p=P[id];n=clamp(n,0,1);return p.log?p.min*Math.pow(p.max/p.min,n):p.min+n*(p.max-p.min)};
+
+/* ---------- pixel knobs ---------- */
+function hexRgb(h){ h=h.replace('#',''); if(h.length===3)h=h.split('').map(c=>c+c).join(''); const n=parseInt(h,16); return [n>>16&255,n>>8&255,n&255]; }
+const knobEls = {};
+function buildKnob(el){
+  const id = el.dataset.p, p = P[id], lg = el.classList.contains('lg'), md = el.classList.contains('md');
+  const N = lg ? 38 : md ? 26 : 20;          // art pixels
+  el.dataset.hint = id;
+  el.setAttribute('role','slider'); el.setAttribute('aria-label', p.label);
+  el.innerHTML = `<div class="kl">${p.label}</div><canvas width="${N}" height="${N}" style="width:${N*U}px;height:${N*U}px"></canvas><div class="kv2"></div>`;
+  const cvs = el.querySelector('canvas');
+  knobEls[id] = {el, N, ctx: cvs.getContext('2d'), th: lg ? 3 : 2};
+  let startY=0, startN=0, lastWheel=0;
+  el.addEventListener('pointerdown', e=>{el.setPointerCapture(e.pointerId);startY=e.clientY;startN=norm(id,S[id]);pushUndo();e.preventDefault();});
+  el.addEventListener('pointermove', e=>{
+    if(!el.hasPointerCapture(e.pointerId)) return;
+    const sens = e.shiftKey ? 1000 : (lg?260:180);
+    setParam(id, denorm(id, startN + (startY - e.clientY)/sens));
+  });
+  el.addEventListener('dblclick', ()=>{pushUndo();setParam(id, p.def);});
+  el.addEventListener('wheel', e=>{e.preventDefault(); const t=performance.now(); if(t-lastWheel>600)pushUndo(); lastWheel=t;
+    setParam(id, denorm(id, norm(id,S[id]) - Math.sign(e.deltaY)*0.02));},{passive:false});
+  drawKnob(id);
+}
+function drawKnob(id){
+  const k = knobEls[id]; if(!k) return;
+  const {N, ctx, th} = k, p = P[id];
+  const a = -135 + 270*norm(id,S[id]);
+  const a0 = p.bip ? Math.min(0,a) : -135, a1 = p.bip ? Math.max(0,a) : a;
+  const img = ctx.createImageData(N,N), d = img.data;
+  const col = hexRgb(css(p.color)), trk = [72,72,72], ptr = [235,235,235];
+  const c = (N-1)/2, R = N/2 - 0.5, r = R - th;
+  const put = (x,y,rgb)=>{ if(x<0||y<0||x>=N||y>=N)return; const i=(y*N+x)*4; d[i]=rgb[0];d[i+1]=rgb[1];d[i+2]=rgb[2];d[i+3]=255; };
+  for (let y=0;y<N;y++) for (let x=0;x<N;x++){
+    const dx=x-c, dy=y-c, dist=Math.hypot(dx,dy);
+    if (dist>R || dist<=r) continue;
+    const ang = Math.atan2(dx,-dy)*180/Math.PI;
+    if (ang < -135 || ang > 135) continue;
+    put(x,y, (ang>=a0-1 && ang<=a1+1 && a1-a0>0.5) ? col : trk);
+  }
+  // pointer (Bresenham), from center to the inner edge of the ring
+  const t = a*Math.PI/180;
+  let x0=Math.round(c), y0=Math.round(c);
+  const x1=Math.round(c + Math.sin(t)*(r-0.5)), y1=Math.round(c - Math.cos(t)*(r-0.5));
+  const dx=Math.abs(x1-x0), sx=x0<x1?1:-1, dy=-Math.abs(y1-y0), sy=y0<y1?1:-1; let err=dx+dy;
+  for(;;){ put(x0,y0,ptr); if(N>30) put(x0+1,y0,ptr); if(x0===x1&&y0===y1)break; const e2=2*err; if(e2>=dy){err+=dy;x0+=sx;} if(e2<=dx){err+=dx;y0+=sy;} }
+  ctx.putImageData(img,0,0);
+  k.el.querySelector('.kv2').textContent = fmt(id,S[id]) + ' ' + p.unit;
+  k.el.setAttribute('aria-valuetext', fmt(id,S[id]) + ' ' + p.unit);
+}
+function setParam(id, v){ S[id]=v; drawKnob(id); onChange(); }
+
+/* ---------- toggles & controls ---------- */
+function syncToggles(){
+  document.querySelectorAll('[data-t]').forEach(b=>{
+    const on = !!S[b.dataset.t];
+    if (b.classList.contains('pw')) b.closest('.mod').classList.toggle('off', !on);
+    else b.classList.toggle('on', on);
+  });
+  document.getElementById('k-side').classList.toggle('dim', !S.ms);
+  document.querySelectorAll('#os button').forEach(b=>b.classList.toggle('on', +b.dataset.v===S.os));
+  document.querySelectorAll('#ab button').forEach(b=>b.classList.toggle('on', b.dataset.v===curAB));
+  document.getElementById('target').value = S.target;
+  document.getElementById('dither').value = S.dither;
+}
+document.querySelectorAll('[data-t]').forEach(b=>b.addEventListener('click',()=>{
+  const t=b.dataset.t; if(t!=='delta'&&t!=='bypass') pushUndo();
+  S[t]=!S[t]; syncToggles(); onChange();
+}));
+document.querySelectorAll('#os button').forEach(b=>b.addEventListener('click',()=>{pushUndo();S.os=+b.dataset.v;syncToggles();onChange();}));
+document.querySelectorAll('#ab button').forEach(b=>b.addEventListener('click',()=>{
+  if (b.dataset.v===curAB) return;
+  ABslots[curAB] = snap(); curAB = b.dataset.v;
+  if (ABslots[curAB]) Object.assign(S, JSON.parse(ABslots[curAB]));
+  refreshAll();
+}));
+document.getElementById('copyAB').onclick=()=>{ABslots[curAB==='A'?'B':'A']=snap();};
+const dithSel = document.getElementById('dither');
+dithSel.addEventListener('change',()=>{pushUndo();S.dither=dithSel.value;});
+const tgtSel = document.getElementById('target');
+for (const t of [-3,-4,-5,-6,-7,-8,-9,-11,-14]) tgtSel.add(new Option(`${t}`, t));
+tgtSel.addEventListener('change',()=>{S.target=+tgtSel.value;});
+
+const preSel = document.getElementById('preset');
+function rebuildPresets(sel){
+  preSel.innerHTML='';
+  const fac=document.createElement('optgroup'); fac.label='Factory';
+  const usr=document.createElement('optgroup'); usr.label='User';
+  for (const n in PRESETS) (PRESETS[n].__user?usr:fac).appendChild(new Option(n,n));
+  preSel.appendChild(fac); if (usr.children.length) preSel.appendChild(usr);
+  preSel.value = sel;
+}
+function loadPreset(n){
+  pushUndo(); defaults();
+  const p = PRESETS[n]; for (const k in p) if (k!=='__user') S[k]=p[k];
+  preSel.value=n; refreshAll();
+}
+preSel.addEventListener('change',()=>loadPreset(preSel.value));
+const pnames = () => Object.keys(PRESETS);
+document.getElementById('prevPreset').onclick=()=>{const a=pnames();loadPreset(a[(a.indexOf(preSel.value)+a.length-1)%a.length]);};
+document.getElementById('nextPreset').onclick=()=>{const a=pnames();loadPreset(a[(a.indexOf(preSel.value)+1)%a.length]);};
+document.getElementById('savePreset').onclick=()=>{
+  const name = `User ${++userCount}`;
+  PRESETS[name] = Object.assign(JSON.parse(snap()), {__user:true});
+  rebuildPresets(name);
+};
+document.getElementById('resetI').onclick=()=>{mBlocks.length=0;tpMax=-99;};
+
+let learning = 0, learnT = 0;
+const learnBtn = document.getElementById('learn');
+learnBtn.onclick=()=>{ if(!learning) pushUndo(); learning = learning ? 0 : 1; learnT=0; learnBtn.classList.toggle('on', !!learning); };
+
+let tab='hist';
+document.querySelectorAll('#tabs button').forEach(b=>b.addEventListener('click',()=>{
+  tab=b.dataset.v; document.querySelectorAll('#tabs button').forEach(x=>x.classList.toggle('on',x===b)); draw();
+}));
+
+/* hint line */
+const plugin = document.getElementById('plugin'), hintEl = document.getElementById('hint');
+plugin.addEventListener('pointerover', e=>{
+  const h = e.target.closest('[data-hint]'); if(!h) return;
+  const k = h.dataset.hint; if (!HINTS[k]) return;
+  const name = P[k]?.label || h.getAttribute('aria-label') || h.textContent.trim();
+  hintEl.innerHTML = `<b>${name.toUpperCase()}</b>${HINTS[k]}`;
+});
+plugin.addEventListener('pointerleave', ()=>{ hintEl.innerHTML=''; });
+
+/* window resize (scales the whole UI) */
+let zoom = 1;
+const grip = document.getElementById('grip');
+grip.addEventListener('pointerdown', e=>{grip.setPointerCapture(e.pointerId);grip._x=e.clientX;grip._z=zoom;e.preventDefault();});
+grip.addEventListener('pointermove', e=>{ if(!grip.hasPointerCapture(e.pointerId))return;
+  zoom = clamp(grip._z + (e.clientX-grip._x)/700, 0.75, 2); plugin.style.zoom = zoom; fit(); });
+grip.addEventListener('dblclick', ()=>{zoom=1;plugin.style.zoom=1;fit();});
+
+/* ---------- DSP simulation (mono, simplified) ---------- */
+let C = {};
+function onChange(){
+  const ceil = dbToLin(S.ceiling), T = ceil;
+  const tg = dbToLin(-S.satTilt);
+  const aT = 1-Math.exp(-2*Math.PI*3000/FS);
+  // pre-emphasis H1 = tg + (1-tg)*LP as a first-order IIR, exact inverse for de-emphasis
+  const b0 = tg + aT*(1-tg), b1 = -tg*(1-aT), a1 = -(1-aT);
+  C = {
+    push: dbToLin(S.push), ceil, T,
+    pre:{b0,b1,a1}, de:{b0:1/b0, b1:a1/b0, a1:b1/b0},
+    g: S.satAmt/100*1.2, b: S.satChar/100*0.35, mix: S.satMix/100,
+    k: Math.min(S.clipShape/100, 0.999), detail: S.clipDetail/100,
+    cb: S.clipSym/100*0.35,
+    aDet: 1-Math.exp(-2*Math.PI*1500/FS),
+    aRel: 1-Math.exp(-1/(S.limRel/1000*FS)),
+    trim: dbToLin(S.outTrim),
+  };
+  const osLat = {1:0,2:0.35,4:0.7,8:1.4}[S.os];
+  document.getElementById('lat').textContent = `LAT ${(osLat + (S.limOn?S.limLook:0)).toFixed(1)} ms`;
+  if (tab==='curve') draw();
+}
+function satCore(u){
+  if (C.g < 1e-4) return u;
+  const tb = Math.tanh(C.g*C.b), n = 1/(1-tb*tb);
+  return (Math.tanh(C.g*(u+C.b)) - tb)/C.g*n;
+}
+function clipBase(u){ // shape: k is where the knee starts; k->1 hard clip, k=0 smoothest curve
+  const a = Math.abs(u), k = C.k;
+  if (a <= k) return u;
+  const w = 1-k;
+  return Math.sign(u)*(k + w*Math.tanh((a-k)/w));
+}
+function clipf(u){ // symmetry: bias the operating point for even harmonics (DC removed later)
+  return C.cb ? clipBase(u + C.cb) - clipBase(C.cb) : clipBase(u);
+}
+
+const BEAT = 22500, INSCALE = 0.62;
+const SAWF = [220, 277.18, 329.63];
+const st = {n:0,kph:0,hatLp:0,saw:[0,0.3,0.6],synLp:0,pre_x:0,pre_y:0,dc_x:0,dc_y:0,de_x:0,de_y:0,
+  cdc_x:0,cdc_y:0,det:0,g:1,gAvg:1,inMs:1e-6,outMs:1e-6};
+const KW1={b0:1.53512485958697,b1:-2.69169618940638,b2:1.19839281085285,a1:-1.69065929318241,a2:0.73248077421585};
+const KW2={b0:1,b1:-2,b2:1,a1:-1.99004745483398,a2:0.99007225036621};
+const kz=[[0,0],[0,0]];
+function biq(c,z,x){const y=c.b0*x+z[0];z[0]=c.b1*x-c.a1*y+z[1];z[1]=c.b2*x-c.a2*y;return y;}
+
+const SC_N = 1200;
+const scIn=new Float32Array(SC_N), scOut=new Float32Array(SC_N), capIn=new Float32Array(SC_N), capOut=new Float32Array(SC_N);
+let capIdx=SC_N;
+const HN = 1600; const hist = {inP:new Float32Array(HN), outP:new Float32Array(HN), clip:new Float32Array(HN), lim:new Float32Array(HN), w:0};
+let blkSum=0, blkCnt=0; const b100=[]; const mBlocks=[]; let tpMax=-99;
+const meter = {inPk:-99,outPk:-99,inHold:-99,outHold:-99,clip:0,lim:0,M:-99,S:-99,I:-99};
+
+function processChunk(N){
+  let inPk=0,outPk=0,prePk=0,postPk=0,minG=1,pushPk=0;
+  for (let i=0;i<N;i++){
+    const n = st.n++, pos = n % BEAT, tk = pos/FS;
+    if (pos===0){ st.kph=0; capIdx=0; }
+    st.kph += 2*Math.PI*(48+110*Math.exp(-tk*30))/FS;
+    const kick = Math.sin(st.kph)*Math.exp(-tk*6)*0.95 + (Math.random()*2-1)*Math.exp(-tk*500)*0.35;
+    const bass = 0.32*Math.sin(2*Math.PI*55*n/FS)*(1-Math.exp(-tk*8));
+    const p8 = n % (BEAT/2), th = p8/FS, hn = Math.random()*2-1;
+    st.hatLp += 0.6*(hn-st.hatLp);
+    const hat = (hn-st.hatLp)*Math.exp(-th*45)*(p8===pos?0.05:0.14);
+    let syn=0; for(let k=0;k<3;k++){st.saw[k]=(st.saw[k]+SAWF[k]/FS)%1;syn+=st.saw[k]*2-1;}
+    st.synLp += 0.08*(syn-st.synLp);
+    const synth = st.synLp*0.09*(0.6+0.4*Math.sin(2*Math.PI*0.25*n/FS));
+    const s = (kick+bass+hat+synth)*INSCALE;
+
+    let x = s*C.push; const pushed = x;
+    if (S.satOn && C.g>1e-4){ // pre-emphasis, shaper, DC block, de-emphasis
+      const e = C.pre.b0*x + C.pre.b1*st.pre_x - C.pre.a1*st.pre_y; st.pre_x=x; st.pre_y=e;
+      const y = C.T*satCore(e/C.T);
+      const yd = y - st.dc_x + 0.9987*st.dc_y; st.dc_x=y; st.dc_y=yd;
+      const d = C.de.b0*yd + C.de.b1*st.de_x - C.de.a1*st.de_y; st.de_x=yd; st.de_y=d;
+      x = x*(1-C.mix) + d*C.mix;
+    }
+    const pre = Math.abs(x);
+    if (S.clipOn){ // quiet highs ride over the clipped body
+      st.det += C.aDet*(x-st.det);
+      const L = st.det, H = x-L;
+      x = C.T*clipf((L+(1-C.detail)*H)/C.T) + C.detail*H;
+      if (C.cb){ const yd = x - st.cdc_x + 0.9987*st.cdc_y; st.cdc_x=x; st.cdc_y=yd; x=yd; }
+    }
+    const post = Math.abs(x);
+    if (S.limOn){ // simplified: instant attack stands in for lookahead
+      const a = Math.abs(x), req = a > C.ceil ? C.ceil/a : 1;
+      if (req < st.g) st.g = req;
+      else { const rc = S.autoRel ? (st.g < st.gAvg-0.01 ? C.aRel*4 : C.aRel*0.5) : C.aRel; st.g += (1-st.g)*rc; }
+      st.gAvg += 0.0004*(st.g-st.gAvg);
+      x *= st.g; if (st.g<minG) minG=st.g;
+    }
+    x = clamp(x, -C.ceil, C.ceil) * C.trim;
+    st.inMs += 0.00005*(s*s-st.inMs); st.outMs += 0.00005*(x*x-st.outMs);
+    let out = x;
+    if (S.bypass) out = s*Math.sqrt(st.outMs/st.inMs);
+    else if (S.delta) out = pushed - x/C.trim;
+    if (capIdx < SC_N){ capIn[capIdx]=pushed; capOut[capIdx]=out; if(++capIdx===SC_N){scIn.set(capIn);scOut.set(capOut);} }
+    const as=Math.abs(s), ao=Math.abs(out);
+    if(as>inPk)inPk=as; if(ao>outPk)outPk=ao; if(pre>prePk)prePk=pre; if(post>postPk)postPk=post;
+    if(Math.abs(pushed)>pushPk)pushPk=Math.abs(pushed);
+    const kw = biq(KW2,kz[1],biq(KW1,kz[0],out));
+    blkSum += kw*kw; if (++blkCnt===4800){ b100.push(blkSum/4800); if(b100.length>30)b100.shift(); blkSum=0; blkCnt=0; newBlock(); }
+  }
+  const h = hist.w % HN;
+  hist.inP[h]=linToDb(pushPk); hist.outP[h]=linToDb(outPk);
+  hist.clip[h]= S.clipOn ? Math.max(0, linToDb(prePk)-linToDb(postPk)) : 0;
+  hist.lim[h]= -linToDb(minG); hist.w++;
+  meter.inPk=linToDb(inPk); meter.outPk=linToDb(outPk);
+  meter.inHold=Math.max(meter.inPk, meter.inHold-0.25); meter.outHold=Math.max(meter.outPk, meter.outHold-0.25);
+  meter.clip = Math.max(hist.clip[h], meter.clip*0.9); meter.lim = Math.max(hist.lim[h], meter.lim*0.9);
+  tpMax = Math.max(tpMax, meter.outPk);
+}
+const lufs = ms => -0.691 + 10*Math.log10(Math.max(2*ms,1e-12)); // identical L and R
+function newBlock(){
+  const mean = (a,k)=>{const s=a.slice(-k);return s.reduce((p,c)=>p+c,0)/s.length;};
+  meter.M = lufs(mean(b100,4)); meter.S = lufs(mean(b100,30));
+  if (b100.length>=4){ mBlocks.push(mean(b100,4)); if(mBlocks.length>6000)mBlocks.shift(); }
+  const abs = mBlocks.filter(e=>lufs(e)>-70);
+  if (abs.length){
+    const rel = lufs(abs.reduce((p,c)=>p+c,0)/abs.length) - 10;
+    const g = abs.filter(e=>lufs(e)>rel);
+    meter.I = lufs(g.reduce((p,c)=>p+c,0)/g.length);
+  }
+  if (learning){
+    learnT++;
+    const err = S.target - meter.M;
+    S.push = clamp(S.push + clamp(err*0.12,-0.6,0.6), 0, 24); drawKnob('push'); C.push=dbToLin(S.push);
+    if (learnT>60 || (learnT>15 && Math.abs(err)<0.15)){ learning=0; learnBtn.classList.remove('on'); }
+  }
+}
+
+/* ---------- pixel display ---------- */
+// The canvas has one backing pixel per art pixel (U CSS px) and is upscaled with nearest-neighbour.
+const cv = document.getElementById('cv'), ctx = cv.getContext('2d');
+let W = 1, H = 1;
+function fit(){
+  W = Math.max(1, Math.floor(cv.clientWidth/U)); H = Math.max(1, Math.floor(cv.clientHeight/U));
+  cv.width = W; cv.height = H; draw();
+}
+new ResizeObserver(fit).observe(cv);
+
+const rect = (x,y,w,h,c)=>{ ctx.fillStyle=c; ctx.fillRect(Math.round(x),Math.round(y),Math.round(w),Math.round(h)); };
+function hdash(y,c,on=2,off=2){ y=Math.round(y); ctx.fillStyle=c; for(let x=0;x<W;x+=on+off) ctx.fillRect(x,y,on,1); }
+// pixel text: 5x5 glyphs drawn as art pixels, so it matches the pixel grid exactly
+const GL = {
+  '0':'01110100011000110001011100','1':'00100011000010000100011100','2':'11110000010111010000111110','3':'11110000010011000001111100',
+  '4':'10010100101111100010000100','5':'11111100001111000001111100','6':'01110100001111010001011100','7':'11111000010001000100001000',
+  '8':'01110100010111010001011100','9':'01110100010111100001011100','-':'00000000001111100000000000','+':'00000001000111000100000000',
+  ' ':'0000000000000000000000000','.':'00000000000000000000001000','M':'10001110111010110001100010','S':'01111100000111000001111100',
+  'D':'11110100011000110001111100','B':'11110100011111010001111100','F':'11111100001111010000100000','C':'01111100001000010000011110',
+  'L':'10000100001000010000111110','I':'11111001000010000100111110','P':'11110100011111010000100000','G':'01111100001001110001011110',
+  'R':'11110100011111010010100010','E':'11111100001111010000111110','N':'10001110011010110011100010','U':'10001100011000110001011100',
+  'T':'11111001000010000100001000','O':'01110100011000110001011100','A':'01110100011111110001100010','H':'10001100011111110001100010',
+  'K':'10001100101110010010100010','Y':'10001010100010000100001000','Z':'11111000100010001000111110','W':'10001100011010110101010100',
+  'X':'10001010100010001010100010','V':'10001100011000101010001000','J':'00111000010000110001011100','Q':'01110100011000110010011010',
+};
+function ptext(str,x,y,c,bg){
+  str=String(str).toUpperCase(); x=Math.round(x); y=Math.round(y);
+  if (bg){ rect(x-1,y-1,str.length*6+1,7,bg); }
+  ctx.fillStyle=c;
+  for (const ch of str){ const g=GL[ch]||GL[' '];
+    for(let i=0;i<25;i++) if(g[i]==='1') ctx.fillRect(x+i%5, y+((i/5)|0), 1, 1);
+    x+=6; }
+}
+const twidth = s => String(s).length*6-1;
+
+function drawHist(){
+  const top=18, lo=-30, hi=12, h=H-top-1;
+  const y = db => Math.round(top + (1-(clamp(db,lo,hi)-lo)/(hi-lo))*h);
+  const AG = 2, cols = Math.min(W, Math.floor(hist.w/AG));
+  const red=css('--clip'), blue=css('--lim');
+  for (let i=0;i<cols;i++){
+    let ip=-120,op=-120,cg=0,lg=0;
+    for (let j=0;j<AG;j++){ const idx=(hist.w-1-i*AG-j+HN*4)%HN; ip=Math.max(ip,hist.inP[idx]); op=Math.max(op,hist.outP[idx]); cg=Math.max(cg,hist.clip[idx]); lg=Math.max(lg,hist.lim[idx]); }
+    const x=W-1-i, yi=y(ip), yo=y(op);
+    rect(x,yi,1,H-yi,'#7a2a1c');
+    rect(x,yo,1,H-yo,'#bfc6cc');
+    const ch=Math.round(clamp(cg/8,0,1)*7), lh=Math.round(clamp(lg/8,0,1)*7);
+    if(ch) rect(x,1,1,ch,red);
+    if(lh) rect(x,9,1,lh,blue);
+  }
+  rect(0,17,W,1,'#2a2a2a');
+  for (const [db,l] of [[6,'+6'],[0,'0'],[-6,'-6'],[-12,'-12'],[-18,'-18']]){
+    hdash(y(db),'rgba(0,0,0,.45)',1,1); ptext(l,2,y(db)-6,'#9a9a9a','#161616');
+  }
+  hdash(y(S.ceiling),blue,3,2);
+  ptext('CLIP',W-twidth('CLIP')-2,2,'#9a9a9a','#161616');
+  ptext('LIM',W-twidth('LIM')-2,10,'#9a9a9a','#161616');
+}
+function columnSpan(arr, x, mapY, color){
+  const a=Math.floor(x/W*SC_N), b=Math.max(a+1,Math.floor((x+1)/W*SC_N));
+  let mn=Infinity,mx=-Infinity; for(let i=a;i<b&&i<SC_N;i++){const v=mapY(arr[i]); if(v<mn)mn=v; if(v>mx)mx=v;}
+  return [Math.round(mn),Math.round(mx)];
+}
+function drawScope(){
+  const sc=1.7*C.ceil, mid=Math.floor(H/2), yy=v=>mid - clamp(v,-sc*1.1,sc*1.1)/sc*(H/2-4);
+  hdash(mid,'#2e2e2e',1,1);
+  hdash(yy(C.ceil),css('--lim'),3,2); hdash(yy(-C.ceil),css('--lim'),3,2);
+  let prevI=null, prevO=null;
+  for (let x=0;x<W;x++){
+    if(!S.delta){ let [a,b]=columnSpan(scIn,x,yy); if(prevI){a=Math.min(a,prevI[1]);b=Math.max(b,prevI[0]);} rect(x,a,1,b-a+1,'#5a5f66'); prevI=columnSpan(scIn,x,yy); }
+  }
+  for (let x=0;x<W;x++){
+    let [a,b]=columnSpan(scOut,x,yy); if(prevO){a=Math.min(a,prevO[1]);b=Math.max(b,prevO[0]);}
+    rect(x,a,1,b-a+1,S.delta?css('--delta'):'#f0f0f0'); prevO=columnSpan(scOut,x,yy);
+  }
+  ptext('25 MS',W-twidth('25 MS')-2,H-7,'#9a9a9a','#161616');
+}
+function drawCurve(){
+  const xm=3, ym=1.5, cx=Math.floor(W/2), cy=Math.floor(H/2);
+  const X=v=>cx+v/xm*(W/2-4), Y=v=>cy-v/ym*(H/2-4), Xinv=px=>(px-cx)/(W/2-4)*xm;
+  for(let v=-xm;v<=xm;v+=0.5){ const x=Math.round(X(v)); for(let yy=0;yy<H;yy+=2) rect(x,yy,1,1,'#262626'); }
+  for(let v=-1.5;v<=1.5;v+=0.5) hdash(Y(v),'#262626',1,1);
+  rect(0,cy,W,1,'#3a3a3a'); rect(cx,0,1,H,'#3a3a3a');
+  // identity
+  for(let x=0;x<W;x+=2){ const yv=Math.round(Y(Xinv(x))); if(yv>=0&&yv<H) rect(x,yv,1,1,'#444'); }
+  const sat=x=>S.satOn?x*(1-C.mix)+C.T*satCore(x/C.T)*C.mix:x;
+  const clp=x=>S.clipOn?C.T*clipf(x/C.T):x;
+  const plot=(f,color)=>{ let prev=null;
+    for(let x=0;x<W;x++){ const v=Math.round(Y(f(Xinv(x)*C.ceil)/C.ceil)); let a=v,b=v; if(prev!==null){a=Math.min(v,prev+ (prev<v?1:0)); b=Math.max(v,prev-(prev>v?1:0));}
+      a=clamp(a,-1,H); b=clamp(b,-1,H); if(b>=0&&a<H) rect(x,a,1,b-a+1,color); prev=v; } };
+  plot(sat,css('--sat'));
+  plot(x=>clp(sat(x)),css('--clip'));
+  hdash(Y(1),css('--lim'),3,2); hdash(Y(-1),css('--lim'),3,2);
+  ptext('CEILING',2,Math.round(Y(1))-7,css('--lim'),'#161616');
+  ptext('CLIPPER',W-twidth('CLIPPER')-2,Math.round(Y(clp(sat(xm*C.ceil))/C.ceil))+3,css('--clip'),'#161616');
+  let xs=xm; for(let i=0;i<=200;i++){const xi=i/200*xm; if(sat(xi*C.ceil)/C.ceil>=1.35){xs=xi;break;}}
+  ptext('SAT',Math.min(W-20,Math.round(X(xs))+4),Math.round(Y(Math.min(1.35,sat(xs*C.ceil)/C.ceil)))+1,css('--sat'),'#161616');
+}
+function draw(){
+  if (W<2) return;
+  rect(0,0,W,H,'#161616');
+  if(tab==='hist')drawHist(); else if(tab==='scope')drawScope(); else drawCurve();
+}
+function drawMeters(){
+  const pct=(db,lo)=>clamp((db-lo)/(0-lo),0,1)*100;
+  const q = v => Math.round(v/3)*3; // move in whole segments
+  for (const [id,v] of [['bIn',meter.inPk],['bOut',meter.outPk]]){ const el=document.getElementById(id); el.style.height=q(pct(v,-36))+'%'; el.style.setProperty('--h', el.parentElement.clientHeight+'px'); }
+  document.getElementById('hIn').style.bottom=q(pct(meter.inHold,-36))+'%';
+  document.getElementById('hOut').style.bottom=q(pct(meter.outHold,-36))+'%';
+  document.getElementById('bClip').style.height=q(clamp(meter.clip/12,0,1)*100)+'%';
+  document.getElementById('bLim').style.height=q(clamp(meter.lim/12,0,1)*100)+'%';
+  const f=v=>v<-60?'-':v.toFixed(1);
+  const lS=document.getElementById('lS'); lS.textContent=f(meter.S); lS.parentElement.classList.toggle('over', meter.S>S.target+0.5);
+  document.getElementById('lM').textContent=f(meter.M);
+  document.getElementById('lI').textContent=f(meter.I);
+  document.getElementById('lTP').textContent=f(tpMax)+' dB';
+  document.getElementById('lPLR').textContent=meter.I>-60?(tpMax-meter.I).toFixed(1)+' dB':'-';
+}
+
+function refreshAll(){ for(const id in knobEls) drawKnob(id); syncToggles(); onChange(); draw(); }
+
+/* ---------- init ---------- */
+document.querySelectorAll('.knob').forEach(buildKnob);
+rebuildPresets(Object.keys(PRESETS)[0]);
+refreshAll(); syncUndo();
+for (let i=0;i<800;i++) processChunk(800); // warm-up, about 13 s
+drawMeters(); draw();
+console.log('sim LUFS S', meter.S.toFixed(2), 'I', meter.I.toFixed(2), 'TP', tpMax.toFixed(2));
+let acc=0, last=performance.now();
+function loop(now){
+  acc += Math.min(0.1,(now-last)/1000)*FS; last=now;
+  while(acc>=800){processChunk(800);acc-=800;}
+  draw(); drawMeters(); requestAnimationFrame(loop);
+}
+requestAnimationFrame(loop);
+</script>
+</body>
+</html>
