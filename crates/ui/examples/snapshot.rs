@@ -395,6 +395,7 @@ fn curve_params(host: &DemoHost) -> rozkurwiator_ui::curve::CurveParams {
         clip_on: host.on(ParamId::ClipOn),
         clip_shape: host.plain(ParamId::ClipShape),
         clip_symmetry: host.plain(ParamId::ClipSym),
+        clip_offset_db: 0.0,
     }
 }
 
@@ -805,7 +806,7 @@ fn main() {
         Shot {
             name: "curve",
             tab: Tab::Curve,
-            hover: Some((500.0, 56.0)),
+            hover: Some((795.0, 56.0)),
             ..Shot::DEFAULT
         },
         Shot {

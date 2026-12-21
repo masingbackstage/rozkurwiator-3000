@@ -421,49 +421,106 @@ pub fn draw_scope(buf: &mut PixelBuf, scope: &ScopeSnapshot, view: &ScopeView, m
     }
 }
 
-/// Draws the transfer curve (the mockup's `drawCurve`).
-pub fn draw_curve(buf: &mut PixelBuf, params: &CurveParams, transfer: &Transfer) {
-    let (wu, w, h) = (buf.width(), buf.width() as f32, buf.height() as f32);
-    buf.clear(theme::WELL);
-    let (xm, ym) = (3.0_f32, 1.5_f32);
-    let (cx, cy) = ((w / 2.0).floor(), (h / 2.0).floor());
-    let x_of = |v: f32| cx + v / xm * (w / 2.0 - 4.0);
-    let y_of = |v: f32| cy - v / ym * (h / 2.0 - 4.0);
-    let x_inv = |px: f32| (px - cx) / (w / 2.0 - 4.0) * xm;
+/// One plot of the CURVE display: a square grid in ceiling units centred in its columns.
+struct CurvePanel {
+    /// Left column and width, art pixels.
+    x0: f32,
+    w: f32,
+    /// Centre, art pixels.
+    cx: f32,
+    cy: f32,
+    /// Art pixels per ceiling unit (the same on both axes).
+    unit: f32,
+}
 
-    let mut v = -xm;
-    while v <= xm + 1e-4 {
-        let x = x_of(v).round();
-        let mut yy = 0.0;
-        while yy < h {
-            buf.rect(x, yy, 1.0, 1.0, theme::CV_GRID);
-            yy += 2.0;
+impl CurvePanel {
+    /// Input range shown, ceiling units (±): up to about 6 dB over the ceiling.
+    const X_RANGE: f32 = 2.0;
+
+    fn new(x0: f32, w: f32, h: f32) -> Self {
+        let unit = ((w / 2.0 - 4.0) / Self::X_RANGE).max(1.0);
+        Self {
+            x0,
+            w,
+            cx: (x0 + w / 2.0).floor(),
+            cy: (h / 2.0).floor(),
+            unit,
         }
-        v += 0.5;
-    }
-    let mut v = -1.5_f32;
-    while v <= 1.5 + 1e-4 {
-        buf.hdash(y_of(v), theme::CV_GRID, 1, 1);
-        v += 0.5;
-    }
-    buf.rect(0.0, cy, w, 1.0, theme::CV_AXIS);
-    buf.rect(cx, 0.0, 1.0, h, theme::CV_AXIS);
-    let mut x = 0.0;
-    while x < w {
-        let yv = y_of(x_inv(x)).round();
-        if yv >= 0.0 && yv < h {
-            buf.rect(x, yv, 1.0, 1.0, theme::CV_IDENTITY);
-        }
-        x += 2.0;
     }
 
-    let ceil = params.ceiling();
-    let sat = |x: f32| (transfer.saturation)(x, params);
-    let chain = |x: f32| transfer.chain(x, params);
-    let mut plot = |f: &dyn Fn(f32) -> f32, color: Color32| {
+    fn x_of(&self, v: f32) -> f32 {
+        self.cx + v * self.unit
+    }
+
+    fn y_of(&self, v: f32) -> f32 {
+        self.cy - v * self.unit
+    }
+
+    fn x_inv(&self, px: f32) -> f32 {
+        (px - self.cx) / self.unit
+    }
+
+    /// Columns of the panel.
+    fn columns(&self) -> std::ops::Range<i32> {
+        self.x0 as i32..(self.x0 + self.w) as i32
+    }
+
+    /// Dashed horizontal line across the panel.
+    fn hdash(&self, buf: &mut PixelBuf, y: f32, color: Color32, on: i32, off: i32) {
+        let y = y.round();
+        for x in self.columns().step_by((on + off) as usize) {
+            let end = (x + on).min(self.columns().end);
+            buf.rect(x as f32, y, (end - x) as f32, 1.0, color);
+        }
+    }
+
+    /// Dashed vertical line across the panel's height.
+    fn vdash(buf: &mut PixelBuf, x: f32, color: Color32, on: i32, off: i32) {
+        let x = x.round();
+        let mut y = 0;
+        while y < buf.height() as i32 {
+            buf.rect(x, y as f32, 1.0, on as f32, color);
+            y += on + off;
+        }
+    }
+
+    /// Grid every half ceiling unit, axes and the identity line (the mockup's curve
+    /// background).
+    fn background(&self, buf: &mut PixelBuf) {
+        let h = buf.height() as f32;
+        let half = self.unit / 2.0;
+        let (lo, hi) = (self.x0, self.x0 + self.w - 1.0);
+        let steps = (self.w / half).ceil() as i32;
+        for k in -steps..=steps {
+            let x = (self.cx + k as f32 * half).round();
+            if (lo..=hi).contains(&x) {
+                let mut y = 0.0;
+                while y < h {
+                    buf.rect(x, y, 1.0, 1.0, theme::CV_GRID);
+                    y += 2.0;
+                }
+            }
+            let y = self.cy + k as f32 * half;
+            if (0.0..h).contains(&y) {
+                self.hdash(buf, y, theme::CV_GRID, 1, 1);
+            }
+        }
+        buf.rect(self.x0, self.cy, self.w, 1.0, theme::CV_AXIS);
+        buf.rect(self.cx, 0.0, 1.0, h, theme::CV_AXIS);
+        for x in self.columns().step_by(2) {
+            let yv = self.y_of(self.x_inv(x as f32)).round();
+            if yv >= 0.0 && yv < h {
+                buf.rect(x as f32, yv, 1.0, 1.0, theme::CV_IDENTITY);
+            }
+        }
+    }
+
+    /// Plots `f` (ceiling units in and out) as a connected pixel line.
+    fn plot(&self, buf: &mut PixelBuf, f: &dyn Fn(f32) -> f32, color: Color32) {
+        let h = buf.height() as f32;
         let mut prev: Option<f32> = None;
-        for x in 0..wu {
-            let v = y_of(f(x_inv(x as f32) * ceil) / ceil).round();
+        for x in self.columns() {
+            let v = self.y_of(f(self.x_inv(x as f32))).round();
             let (mut a, mut b) = (v, v);
             if let Some(p) = prev {
                 a = v.min(p + if p < v { 1.0 } else { 0.0 });
@@ -475,40 +532,110 @@ pub fn draw_curve(buf: &mut PixelBuf, params: &CurveParams, transfer: &Transfer)
             }
             prev = Some(v);
         }
-    };
-    plot(&sat, theme::SAT);
-    plot(&chain, theme::CLIP);
-    buf.hdash(y_of(1.0), theme::LIM, 3, 2);
-    buf.hdash(y_of(-1.0), theme::LIM, 3, 2);
-    buf.text(
-        "CEILING",
+    }
+}
+
+/// Draws a panel title: `parts` in their colours, one space apart, on the well colour.
+fn title(buf: &mut PixelBuf, x: f32, y: f32, parts: &[(&str, Color32)]) {
+    let mut x = x;
+    for (text, color) in parts {
+        buf.text(text, x, y, *color, Some(theme::WELL));
+        x += text_width(text) + 7.0;
+    }
+}
+
+/// Draws the CURVE display as two steps of the signal path, side by side on the same scale
+/// (ceiling units): `IN > SAT`, the saturation curve alone, then `SAT > CLIP`, the clipper
+/// fed by the saturation output, with its thresholds (red, vertical) and the limiter ceiling
+/// (blue). Drive changes only the first plot; SHAPE and SYMMETRY only the second.
+pub fn draw_curve(buf: &mut PixelBuf, params: &CurveParams, transfer: &Transfer) {
+    let (w, h) = (buf.width() as f32, buf.height() as f32);
+    buf.clear(theme::WELL);
+    if w < 24.0 || h < 16.0 {
+        return;
+    }
+    let gutter = 16.0;
+    let pw = ((w - gutter) / 2.0).floor();
+    let sat_panel = CurvePanel::new(0.0, pw, h);
+    let clip_panel = CurvePanel::new(w - pw, pw, h);
+    let ceil = params.ceiling();
+    let sat = |x: f32| (transfer.saturation)(x * ceil, params) / ceil;
+    let clip = |x: f32| (transfer.clipper)(x * ceil, params) / ceil;
+
+    for panel in [&sat_panel, &clip_panel] {
+        panel.background(buf);
+        panel.hdash(buf, panel.y_of(1.0), theme::LIM, 3, 2);
+        panel.hdash(buf, panel.y_of(-1.0), theme::LIM, 3, 2);
+    }
+    // Thresholds of the clipper: where a hard clip would start.
+    let (tp, tn) = params.clip_thresholds();
+    if params.clip_on {
+        for t in [tp / ceil, -tn / ceil] {
+            let x = clip_panel.x_of(t);
+            if x >= clip_panel.x0 && x < clip_panel.x0 + clip_panel.w {
+                CurvePanel::vdash(buf, x, theme::CLIP, 1, 2);
+            }
+        }
+    }
+    sat_panel.plot(buf, &sat, theme::SAT);
+    clip_panel.plot(buf, &clip, theme::CLIP);
+
+    // Gutter: panel edges and an arrow for the order.
+    buf.rect(pw, 0.0, 1.0, h, theme::CV_LANE_SEP);
+    buf.rect(w - pw - 1.0, 0.0, 1.0, h, theme::CV_LANE_SEP);
+    let (ax, ay) = ((pw + (gutter - 12.0) / 2.0).round(), (h / 2.0).floor());
+    buf.rect(ax, ay - 1.0, 7.0, 3.0, theme::CV_LABEL);
+    for i in 0..5 {
+        let fi = i as f32;
+        buf.rect(
+            ax + 7.0 + fi,
+            ay - 4.0 + fi,
+            1.0,
+            9.0 - 2.0 * fi,
+            theme::CV_LABEL,
+        );
+    }
+
+    // Labels.
+    title(
+        buf,
         2.0,
-        y_of(1.0).round() - 7.0,
+        2.0,
+        &[
+            ("IN", theme::CV_LABEL),
+            (">", theme::CV_LABEL),
+            ("SAT", theme::SAT),
+        ],
+    );
+    title(
+        buf,
+        clip_panel.x0 + 2.0,
+        2.0,
+        &[
+            ("SAT", theme::SAT),
+            (">", theme::CV_LABEL),
+            ("CLIP", theme::CLIP),
+        ],
+    );
+    let lim_y = clip_panel.y_of(1.0).round();
+    buf.text(
+        "LIM CEILING",
+        clip_panel.x0 + 2.0,
+        lim_y - 7.0,
         theme::LIM,
         Some(theme::WELL),
     );
-    buf.text(
-        "CLIPPER",
-        w - text_width("CLIPPER") - 2.0,
-        y_of(chain(xm * ceil) / ceil).round() + 3.0,
-        theme::CLIP,
-        Some(theme::WELL),
-    );
-    let mut xs = xm;
-    for i in 0..=200 {
-        let xi = i as f32 / 200.0 * xm;
-        if sat(xi * ceil) / ceil >= 1.35 {
-            xs = xi;
-            break;
-        }
+    if params.clip_on {
+        let x = clip_panel.x_of(tp / ceil).round();
+        let thr_x = (x + 2.0).min(w - text_width("THR") - 2.0);
+        buf.text(
+            "THR",
+            thr_x,
+            clip_panel.y_of(-1.0).round() + 3.0,
+            theme::CLIP,
+            Some(theme::WELL),
+        );
     }
-    buf.text(
-        "SAT",
-        (w - 20.0).min(x_of(xs).round() + 4.0),
-        y_of((sat(xs * ceil) / ceil).min(1.35)).round() + 1.0,
-        theme::SAT,
-        Some(theme::WELL),
-    );
 }
 
 #[cfg(test)]
@@ -599,8 +726,18 @@ mod tests {
             clip_on: true,
             clip_shape: 75.0,
             clip_symmetry: 0.0,
+            clip_offset_db: 0.0,
         };
         draw_curve(&mut buf, &params, &Transfer::default());
+        draw_curve(
+            &mut buf,
+            &CurveParams {
+                clip_offset_db: 3.0,
+                clip_symmetry: 60.0,
+                ..params
+            },
+            &Transfer::default(),
+        );
         // Tiny buffers must not panic either.
         let mut tiny = PixelBuf::new(2, 2);
         draw_history(&mut tiny, &h, 0.0);

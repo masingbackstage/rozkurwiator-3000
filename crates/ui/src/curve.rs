@@ -1,9 +1,9 @@
 //! Static transfer curve for the CURVE display, computed in the GUI from parameters with the
 //! same `dsp` functions the audio thread's stages are built on
 //! ([`rozkurwiator_dsp::saturation::transfer`], [`rozkurwiator_dsp::clipper::transfer`]):
-//! the steady-state, low-frequency curve of each stage (no tilt, memory or DETAIL ride),
-//! composed in chain order. The display draws the ceiling, which the limiter holds, as the
-//! blue lines.
+//! the steady-state, low-frequency curve of each stage (no tilt, memory or DETAIL ride).
+//! The display draws the stages as separate steps (saturation, then the clipper fed by the
+//! saturation) and the ceiling, which the limiter holds, as the blue lines.
 
 use rozkurwiator_dsp::clipper::{self, ClipperParams};
 use rozkurwiator_dsp::saturation::{self, SaturationParams};
@@ -27,12 +27,32 @@ pub struct CurveParams {
     pub clip_shape: f32,
     /// Clip symmetry, -100–100 %.
     pub clip_symmetry: f32,
+    /// Clipper threshold above the ceiling, dB; 0 puts it at the ceiling. The limiter catches
+    /// what the clipper leaves above the ceiling.
+    pub clip_offset_db: f32,
 }
 
 impl CurveParams {
     /// Linear ceiling.
     pub fn ceiling(&self) -> f32 {
         10f32.powf(self.ceiling_db / 20.0)
+    }
+
+    /// The clipper's settings for its static curve (DETAIL does not change it).
+    fn clipper(&self) -> ClipperParams {
+        ClipperParams {
+            on: self.clip_on,
+            ceiling_db: self.ceiling_db + self.clip_offset_db,
+            shape: self.clip_shape,
+            detail: 0.0,
+            symmetry: self.clip_symmetry,
+        }
+    }
+
+    /// Positive and negative clip thresholds after SYMMETRY and the offset, linear.
+    pub fn clip_thresholds(&self) -> (f32, f32) {
+        let (p, n) = self.clipper().symmetric_thresholds();
+        (p as f32, n as f32)
     }
 }
 
@@ -86,15 +106,9 @@ pub fn saturation_curve(x: f32, p: &CurveParams) -> f32 {
 }
 
 /// Clipper: the SHAPE curve with SYMMETRY's thresholds ([`rozkurwiator_dsp::clipper::transfer`]).
+/// The threshold is the ceiling raised by [`CurveParams::clip_offset_db`].
 pub fn clipper_curve(x: f32, p: &CurveParams) -> f32 {
-    let cp = ClipperParams {
-        on: p.clip_on,
-        ceiling_db: p.ceiling_db,
-        shape: p.clip_shape,
-        detail: 0.0,
-        symmetry: p.clip_symmetry,
-    };
-    clipper::transfer(x, &cp)
+    clipper::transfer(x, &p.clipper())
 }
 
 #[cfg(test)]
@@ -111,6 +125,7 @@ mod tests {
             clip_on: true,
             clip_shape: 75.0,
             clip_symmetry: 0.0,
+            clip_offset_db: 0.0,
         }
     }
 
@@ -143,6 +158,42 @@ mod tests {
         hard.clip_shape = 100.0;
         assert!((Transfer::CLIPPER(2.0, &hard) - hard.ceiling()).abs() < 1e-6);
         assert_eq!(Transfer::CLIPPER(0.5, &hard), 0.5);
+    }
+
+    /// Drive shapes only the saturation step; SHAPE and SYMMETRY only the clipper step (#17).
+    #[test]
+    fn each_step_depends_on_its_own_module() {
+        let p = params();
+        let mut driven = p;
+        driven.sat_amount = 90.0;
+        let mut shaped = p;
+        shaped.clip_shape = 10.0;
+        shaped.clip_symmetry = 50.0;
+        let mut differs = (false, false);
+        for i in -300..=300 {
+            let x = i as f32 / 100.0;
+            assert_eq!(Transfer::CLIPPER(x, &driven), Transfer::CLIPPER(x, &p));
+            assert_eq!(
+                Transfer::SATURATION(x, &shaped),
+                Transfer::SATURATION(x, &p)
+            );
+            differs.0 |= Transfer::SATURATION(x, &driven) != Transfer::SATURATION(x, &p);
+            differs.1 |= Transfer::CLIPPER(x, &shaped) != Transfer::CLIPPER(x, &p);
+        }
+        assert_eq!(differs, (true, true));
+    }
+
+    #[test]
+    fn clip_offset_raises_the_threshold() {
+        let mut p = params();
+        p.clip_shape = 100.0;
+        let (tp, tn) = p.clip_thresholds();
+        assert!((tp - p.ceiling()).abs() < 1e-6 && (tn - p.ceiling()).abs() < 1e-6);
+        p.clip_offset_db = 3.0;
+        let t = p.ceiling() * 10f32.powf(3.0 / 20.0);
+        assert!((p.clip_thresholds().0 - t).abs() < 1e-5);
+        assert!((Transfer::CLIPPER(4.0, &p) - t).abs() < 1e-5);
+        assert!((Transfer::CLIPPER(-4.0, &p) + t).abs() < 1e-5);
     }
 
     #[test]

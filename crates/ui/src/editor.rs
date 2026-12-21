@@ -93,7 +93,7 @@ const HINT_AUTO_FREEZE: Hint = (
 const HINT_SCOPE_ZOOM: Hint = ("ZOOM", "Time shown around the trigger.");
 const HINT_TAB_CURVE: Hint = (
     "CURVE",
-    "Transfer curve of saturation and clipper. Blue lines mark the ceiling.",
+    "Signal path step by step: saturation, then the clipper it feeds. Red marks clip thresholds, blue the ceiling.",
 );
 const HINT_M_IN: Hint = ("IN", "Input peak level.");
 const HINT_M_OUT: Hint = ("OUT", "Output peak level.");
@@ -1097,6 +1097,9 @@ impl EditorUi {
                     clip_on: plain(ParamId::ClipOn) >= 0.5,
                     clip_shape: plain(ParamId::ClipShape),
                     clip_symmetry: plain(ParamId::ClipSym),
+                    // The clipper threshold sits at the ceiling until a threshold offset
+                    // parameter exists.
+                    clip_offset_db: 0.0,
                 };
                 display::draw_curve(&mut self.display_buf, &params, &self.transfer);
             }
