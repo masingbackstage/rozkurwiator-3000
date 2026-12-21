@@ -1,0 +1,192 @@
+//! Factory presets and plain-value access to [`EngineParams`] by parameter ID.
+//!
+//! The editor (`crates/ui`) and the CLI share this table. Values are plain, keyed by the stable
+//! parameter IDs of the plugin (`push`, `sat_amt`, ...): dB, %, ms, toggles 0/1, choices by
+//! index (oversampling 1x/2x/4x/8x, dither Off/24-bit/16-bit TPDF/16-bit shaped). Parameters a
+//! preset does not list load at their defaults.
+
+use crate::params::{DitherMode, EngineParams, Oversampling};
+
+/// A compiled-in preset.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FactoryPreset {
+    /// Display name.
+    pub name: &'static str,
+    /// Target loudness for Learn, LUFS.
+    pub target_lufs: f32,
+    /// Plain values by parameter ID.
+    pub values: &'static [(&'static str, f32)],
+}
+
+impl FactoryPreset {
+    /// Default parameters with this preset's values applied.
+    pub fn params(&self) -> EngineParams {
+        let mut p = EngineParams::default();
+        for &(key, value) in self.values {
+            p.set_plain(key, value);
+        }
+        p
+    }
+}
+
+/// The factory presets from the mockup, in display order.
+pub const FACTORY: &[FactoryPreset] = &[
+    FactoryPreset {
+        name: "Default -4 LUFS",
+        target_lufs: -4.0,
+        values: &[],
+    },
+    FactoryPreset {
+        name: "Club smash -3",
+        target_lufs: -3.0,
+        values: &[
+            ("push", 17.0),
+            ("sat_amt", 45.0),
+            ("clip_shape", 90.0),
+            ("clip_detail", 85.0),
+            ("lim_rel", 60.0),
+        ],
+    },
+    FactoryPreset {
+        name: "Transparent -6",
+        target_lufs: -6.0,
+        values: &[
+            ("push", 10.0),
+            ("sat_amt", 15.0),
+            ("sat_tilt", 3.0),
+            ("clip_shape", 55.0),
+            ("clip_detail", 100.0),
+            ("lim_rel", 120.0),
+        ],
+    },
+    FactoryPreset {
+        name: "Wide sides -5",
+        target_lufs: -5.0,
+        values: &[
+            ("push", 12.0),
+            ("ms", 1.0),
+            ("sat_side", 4.0),
+            ("sat_amt", 35.0),
+            ("clip_detail", 100.0),
+        ],
+    },
+    FactoryPreset {
+        name: "Warm tape -5",
+        target_lufs: -5.0,
+        values: &[
+            ("push", 12.0),
+            ("sat_amt", 40.0),
+            ("sat_char", 50.0),
+            ("clip_shape", 50.0),
+            ("clip_sym", 30.0),
+            ("clip_detail", 90.0),
+        ],
+    },
+    FactoryPreset {
+        name: "Streaming -9",
+        target_lufs: -9.0,
+        values: &[
+            ("push", 6.0),
+            ("sat_amt", 10.0),
+            ("clip_shape", 40.0),
+            ("clip_detail", 100.0),
+            ("lim_rel", 150.0),
+            ("ceiling", -1.0),
+        ],
+    },
+    FactoryPreset {
+        name: "Init",
+        target_lufs: -4.0,
+        values: &[
+            ("push", 0.0),
+            ("sat_amt", 0.0),
+            ("clip_shape", 100.0),
+            ("clip_detail", 0.0),
+        ],
+    },
+];
+
+/// Finds a factory preset by name: exact match first, then case-insensitive prefix.
+pub fn find(name: &str) -> Option<&'static FactoryPreset> {
+    let lower = name.to_lowercase();
+    FACTORY.iter().find(|p| p.name == name).or_else(|| {
+        FACTORY
+            .iter()
+            .find(|p| p.name.to_lowercase().starts_with(&lower))
+    })
+}
+
+impl EngineParams {
+    /// Sets one parameter from its plain value. Returns `false` for an unknown key. Toggles
+    /// are on at `≥ 0.5`; choices take the index.
+    pub fn set_plain(&mut self, key: &str, value: f32) -> bool {
+        let on = value >= 0.5;
+        let index = value.round().max(0.0) as usize;
+        match key {
+            "push" => self.push_db = value,
+            "ceiling" => self.ceiling_db = value,
+            "out_trim" => self.out_trim_db = value,
+            "sat_on" => self.sat_on = on,
+            "sat_amt" => self.sat_amount = value,
+            "sat_tilt" => self.sat_tilt_db = value,
+            "sat_char" => self.sat_character = value,
+            "sat_mix" => self.sat_mix = value,
+            "sat_side" => self.sat_side_db = value,
+            "ms" => self.mid_side = on,
+            "clip_on" => self.clip_on = on,
+            "clip_shape" => self.clip_shape = value,
+            "clip_detail" => self.clip_detail = value,
+            "clip_sym" => self.clip_symmetry = value,
+            "lim_on" => self.lim_on = on,
+            "lim_look" => self.lim_lookahead_ms = value,
+            "lim_rel" => self.lim_release_ms = value,
+            "auto_rel" => self.auto_release = on,
+            "lim_link" => self.lim_link = value,
+            "true_peak" => self.true_peak = on,
+            "oversampling" => {
+                self.oversampling = [
+                    Oversampling::X1,
+                    Oversampling::X2,
+                    Oversampling::X4,
+                    Oversampling::X8,
+                ][index.min(3)]
+            }
+            "offline16" => self.offline16 = on,
+            "dither" => {
+                self.dither = [
+                    DitherMode::Off,
+                    DitherMode::Tpdf24,
+                    DitherMode::Tpdf16,
+                    DitherMode::Shaped16,
+                ][index.min(3)]
+            }
+            "delta" => self.delta = on,
+            "matched_bypass" => self.matched_bypass = on,
+            "bypass" => self.bypass = on,
+            _ => return false,
+        }
+        true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn presets_apply() {
+        let p = find("club").unwrap().params();
+        assert_eq!(p.push_db, 17.0);
+        assert_eq!(p.clip_shape, 90.0);
+        assert_eq!(
+            find("Default -4 LUFS").unwrap().params(),
+            EngineParams::default()
+        );
+        let mut q = EngineParams::default();
+        assert!(q.set_plain("oversampling", 1.0));
+        assert_eq!(q.oversampling, Oversampling::X2);
+        assert!(q.set_plain("dither", 3.0));
+        assert_eq!(q.dither, DitherMode::Shaped16);
+        assert!(!q.set_plain("nope", 1.0));
+    }
+}

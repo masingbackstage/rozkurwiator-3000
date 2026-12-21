@@ -5,14 +5,16 @@
 //! persisted state, carries meter data to the editor ([`telemetry`]) and exports the plugin. Framework-specific code stays in this crate and in `rozkurwiator-ui`, so moving away
 //! from nice-plug stays cheap.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use nice_plug::prelude::*;
 use nice_plug_egui::{EguiEditor, EguiEditorState};
+use rozkurwiator_dsp::clipper::ShapeTables;
 use rozkurwiator_dsp::{Engine, MeterFrame};
 
 mod editor;
 mod format;
+pub mod learn;
 pub mod params;
 pub mod telemetry;
 
@@ -20,10 +22,31 @@ pub use params::RkParams;
 
 use crate::telemetry::{AudioTelemetry, FRAME_SAMPLES, GuiTelemetry};
 
+/// Clipper SHAPE tables in flight between the audio thread and the background thread.
+const SHAPE_RING: usize = 8;
+
+/// Process calls after which an unanswered SHAPE build is requested again.
+const SHAPE_RETRY_CALLS: u32 = 2000;
+
+/// Work the audio thread hands to nice-plug's background thread.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Task {
+    /// Build clipper SHAPE tables for this σ and send them back; also drop retired tables.
+    BuildShape(f64),
+}
+
 /// The plugin instance.
 pub struct Rozkurwiator {
     params: Arc<RkParams>,
     engine: Engine,
+    /// SHAPE tables built on the background thread, waiting to be installed.
+    shapes_ready: rtrb::Consumer<ShapeTables>,
+    /// Replaced SHAPE tables, dropped on the background thread.
+    shapes_retired: rtrb::Producer<ShapeTables>,
+    /// The background thread's ends of both rings.
+    shape_worker: Arc<Mutex<(rtrb::Producer<ShapeTables>, rtrb::Consumer<ShapeTables>)>>,
+    /// A build is in flight, so it is requested once; process calls since the request.
+    shape_in_flight: Option<u32>,
     editor_state: Arc<EguiEditorState>,
     telemetry: AudioTelemetry,
     /// Moved into the editor by [`Plugin::editor`].
@@ -34,10 +57,19 @@ pub struct Rozkurwiator {
 
 impl Default for Rozkurwiator {
     fn default() -> Self {
-        let (telemetry, gui_telemetry) = telemetry::channel();
+        let params = Arc::new(RkParams::default());
+        let (telemetry, gui_telemetry) = telemetry::channel(params.clone());
+        let (ready_tx, ready_rx) = rtrb::RingBuffer::new(SHAPE_RING);
+        let (retired_tx, retired_rx) = rtrb::RingBuffer::new(SHAPE_RING);
+        let mut engine = Engine::new();
+        engine.set_external_shape_tables(true);
         Self {
-            params: Arc::new(RkParams::default()),
-            engine: Engine::new(),
+            params,
+            engine,
+            shapes_ready: ready_rx,
+            shapes_retired: retired_tx,
+            shape_worker: Arc::new(Mutex::new((ready_tx, retired_rx))),
+            shape_in_flight: None,
             editor_state: editor::default_state(),
             telemetry,
             gui_telemetry: Some(gui_telemetry),
@@ -60,11 +92,28 @@ impl Plugin for Rozkurwiator {
     }];
 
     type SysExMessage = ();
-    type BackgroundTask = ();
+    type BackgroundTask = Task;
     type Editor = EguiEditor<editor::EditorApp>;
 
     fn params(&self) -> Arc<dyn Params> {
         self.params.clone()
+    }
+
+    fn task_executor(&mut self) -> TaskExecutor<Self> {
+        let worker = self.shape_worker.clone();
+        Box::new(move |task| match task {
+            Task::BuildShape(sigma) => {
+                let tables = ShapeTables::new(sigma);
+                let mut ends = worker.lock().unwrap_or_else(PoisonError::into_inner);
+                let (ready, retired) = &mut *ends;
+                while let Ok(old) = retired.pop() {
+                    drop(old);
+                }
+                // A full ring means the audio thread is not running; the next request
+                // rebuilds.
+                let _ = ready.push(tables);
+            }
+        })
     }
 
     fn editor(&mut self, _async_executor: AsyncExecutor<Self>) -> Option<Self::Editor> {
@@ -88,6 +137,10 @@ impl Plugin for Rozkurwiator {
             buffer_config.max_buffer_size as usize,
             offline,
         );
+        // Start with the right SHAPE curve; later changes are built in the background.
+        self.engine.prime_shape_tables(&self.params.engine_params());
+        while self.shapes_ready.pop().is_ok() {}
+        self.shape_in_flight = None;
         // Constant per sample rate; never changes with oversampling or lookahead.
         let latency = self.engine.latency_samples();
         context.set_latency_samples(latency);
@@ -104,12 +157,14 @@ impl Plugin for Rozkurwiator {
         &mut self,
         buffer: &mut Buffer,
         _aux: &mut AuxiliaryBuffers,
-        _context: &mut impl ProcessContext<Self>,
+        context: &mut impl ProcessContext<Self>,
     ) -> ProcessStatus {
         let params = self.params.engine_params();
         if self.telemetry.take_reset_request() {
-            // TODO(M5): reset integrated loudness and true-peak max in the engine.
+            self.engine.reset_meters();
+            self.telemetry.reset_meters();
         }
+        self.update_shape_tables(context);
         let editor_open = self.editor_state.is_open();
         let push = 10f32.powf(params.push_db / 20.0);
         if let [left, right] = buffer.as_slice() {
@@ -118,6 +173,7 @@ impl Plugin for Rozkurwiator {
                 .chunks_mut(FRAME_SAMPLES)
                 .zip(right.chunks_mut(FRAME_SAMPLES))
             {
+                self.telemetry.capture_input(l, r);
                 let pushed = &mut self.pushed[..l.len()];
                 for ((p, &a), &b) in pushed.iter_mut().zip(l.iter()).zip(r.iter()) {
                     *p = 0.5 * (a + b) * push;
@@ -128,6 +184,37 @@ impl Plugin for Rozkurwiator {
             }
         }
         ProcessStatus::Normal
+    }
+}
+
+impl Rozkurwiator {
+    /// Installs SHAPE tables that arrived from the background thread and requests new ones
+    /// when SHAPE moved. Real-time safe: building and freeing happen on the background thread.
+    fn update_shape_tables(&mut self, context: &mut impl ProcessContext<Self>) {
+        // Only install when the retired tables have somewhere to go.
+        while self.shapes_retired.slots() > 0 {
+            let Ok(tables) = self.shapes_ready.pop() else {
+                break;
+            };
+            // One build at a time, so this is the one in flight.
+            self.shape_in_flight = None;
+            let old = self.engine.install_shape_tables(tables);
+            let _ = self.shapes_retired.push(old);
+        }
+        // The request reflects the parameters of the previous call; one block late is fine.
+        if let Some(calls) = &mut self.shape_in_flight {
+            *calls += 1;
+            // A task the host's queue dropped never answers: ask again after a while.
+            if *calls > SHAPE_RETRY_CALLS {
+                self.shape_in_flight = None;
+            }
+        }
+        if let Some(sigma) = self.engine.shape_request()
+            && self.shape_in_flight.is_none()
+        {
+            self.shape_in_flight = Some(0);
+            context.execute_background(Task::BuildShape(sigma));
+        }
     }
 }
 

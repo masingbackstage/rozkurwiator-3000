@@ -1,7 +1,10 @@
 //! `rk3k`: offline processing and analysis of WAV files with the Rozkurwiator 3000 engine.
 //!
-//! - `rk3k process in.wav out.wav [--push dB --ceiling dB ...]` renders through the engine
-//!   and prints loudness and true peak before and after.
+//! - `rk3k process in.wav out.wav [--preset name] [--target LUFS] [--push dB ...]` renders
+//!   through the engine (optionally after Learn) and prints loudness, true peak and gain
+//!   reduction before and after.
+//! - `rk3k render-corpus in_dir out_dir` renders every WAV in a folder with the Default preset
+//!   after Learn and prints an input/output table.
 //! - `rk3k analyze file.wav...` prints sample peak, true peak, loudness and LRA.
 //! - `rk3k gen out_dir` writes the synthetic test corpus.
 //! - `rk3k bench` times the engine and the oversampling cascade.
@@ -10,14 +13,9 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand, ValueEnum};
-use rozkurwiator_dsp::{DitherMode, Engine, EngineParams, Oversampling};
-
-mod analyze;
-mod bench;
-mod corpus;
-mod wav;
-
-use analyze::Analysis;
+use rozkurwiator_cli::analyze::{self, Analysis};
+use rozkurwiator_cli::{bench, corpus, render, wav};
+use rozkurwiator_dsp::{DitherMode, EngineParams, Oversampling, presets};
 
 #[derive(Parser)]
 #[command(name = "rk3k", version, about = "Rozkurwiator 3000 command-line tool")]
@@ -40,6 +38,23 @@ enum Command {
         #[arg(long, default_value_t = 1024, value_parser = clap::value_parser!(u32).range(1..=65536))]
         block_size: u32,
         /// Process as a real-time render instead of offline (disables 16x render).
+        #[arg(long)]
+        realtime: bool,
+    },
+    /// Render every WAV file in a folder with a preset (default: Default -4 LUFS) after
+    /// Learning Push towards the preset's target, and print input and output loudness.
+    RenderCorpus {
+        /// Folder with WAV files.
+        input_dir: PathBuf,
+        /// Output folder (created if missing).
+        output_dir: PathBuf,
+        /// Factory preset.
+        #[arg(long, default_value = "Default")]
+        preset: String,
+        /// Target loudness, LUFS (default: the preset's).
+        #[arg(long, allow_negative_numbers = true)]
+        target: Option<f32>,
+        /// Render as real time instead of offline (disables 16x render).
         #[arg(long)]
         realtime: bool,
     },
@@ -92,9 +107,17 @@ fn parse_seconds(s: &str) -> Result<f64, String> {
     }
 }
 
-/// Engine parameters. Defaults match the plugin defaults.
+/// Engine parameters: a preset (default "Default -4 LUFS", the plugin defaults), then the
+/// flags given. Ranges are the plugin's; values outside them are clamped.
 #[derive(clap::Args)]
 struct ParamArgs {
+    /// Factory preset to start from (name or unique prefix, case-insensitive).
+    #[arg(long)]
+    preset: Option<String>,
+    /// Learn Push on the whole file so the output reaches this integrated loudness, LUFS
+    /// (overrides --push).
+    #[arg(long, allow_negative_numbers = true)]
+    target: Option<f32>,
     /// Push (input gain), dB, 0 to 24.
     #[arg(long, allow_negative_numbers = true)]
     push: Option<f32>,
@@ -104,24 +127,90 @@ struct ParamArgs {
     /// Output trim, dB, -12 to 0.
     #[arg(long, allow_negative_numbers = true)]
     out_trim: Option<f32>,
+    /// Saturation on or off.
+    #[arg(long)]
+    sat: Option<Switch>,
+    /// Saturation drive, %, 0 to 100.
+    #[arg(long)]
+    sat_drive: Option<f32>,
+    /// Saturation tilt, dB, 0 to 6.
+    #[arg(long)]
+    sat_tilt: Option<f32>,
+    /// Saturation even/odd character, %, 0 to 100.
+    #[arg(long)]
+    sat_char: Option<f32>,
+    /// Saturation mix, %, 0 to 100.
+    #[arg(long)]
+    sat_mix: Option<f32>,
+    /// Saturation side drive (M/S only), dB, -12 to 12.
+    #[arg(long, allow_negative_numbers = true)]
+    sat_side: Option<f32>,
+    /// Saturate mid and side separately.
+    #[arg(long)]
+    ms: Option<Switch>,
+    /// Clipper on or off.
+    #[arg(long)]
+    clip: Option<Switch>,
+    /// Clipper shape (0 soft to 100 hard), %.
+    #[arg(long)]
+    clip_shape: Option<f32>,
+    /// Clipper detail preservation, %, 0 to 100.
+    #[arg(long)]
+    clip_detail: Option<f32>,
+    /// Clipper symmetry, %, -100 to 100.
+    #[arg(long, allow_negative_numbers = true)]
+    clip_sym: Option<f32>,
+    /// Limiter on or off (the ceiling holds either way).
+    #[arg(long)]
+    lim: Option<Switch>,
+    /// Limiter lookahead, ms, 0.5 to 5.
+    #[arg(long)]
+    lim_look: Option<f32>,
+    /// Limiter release, ms, 10 to 500.
+    #[arg(long)]
+    lim_rel: Option<f32>,
+    /// Limiter auto release.
+    #[arg(long)]
+    auto_rel: Option<Switch>,
+    /// Limiter stereo link, %, 0 to 100.
+    #[arg(long)]
+    lim_link: Option<f32>,
+    /// True-peak limiting.
+    #[arg(long)]
+    true_peak: Option<Switch>,
     /// Oversampling factor (relative to 48 kHz).
     #[arg(long, value_enum)]
     oversampling: Option<OsArg>,
+    /// 16x oversampling when rendering offline.
+    #[arg(long)]
+    offline16: Option<Switch>,
     /// Output dither.
     #[arg(long, value_enum)]
     dither: Option<DitherArg>,
-    /// Disable saturation.
-    #[arg(long)]
-    no_sat: bool,
-    /// Disable the clipper.
-    #[arg(long)]
-    no_clip: bool,
-    /// Disable the limiter (the ceiling still holds).
-    #[arg(long)]
-    no_lim: bool,
     /// Output only the difference the processing makes.
     #[arg(long)]
     delta: bool,
+    /// Disable saturation (same as --sat off).
+    #[arg(long)]
+    no_sat: bool,
+    /// Disable the clipper (same as --clip off).
+    #[arg(long)]
+    no_clip: bool,
+    /// Disable the limiter (same as --lim off).
+    #[arg(long)]
+    no_lim: bool,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum Switch {
+    On,
+    Off,
+}
+
+impl Switch {
+    fn on(self) -> bool {
+        matches!(self, Switch::On)
+    }
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -148,17 +237,48 @@ enum DitherArg {
 }
 
 impl ParamArgs {
-    fn to_engine_params(&self) -> EngineParams {
-        let mut p = EngineParams::default();
-        if let Some(v) = self.push {
-            p.push_db = v.clamp(0.0, 24.0);
-        }
-        if let Some(v) = self.ceiling {
-            p.ceiling_db = v.clamp(-3.0, 0.0);
-        }
-        if let Some(v) = self.out_trim {
-            p.out_trim_db = v.clamp(-12.0, 0.0);
-        }
+    /// The parameters and the Learn target (from --target, else none).
+    fn to_engine_params(&self) -> Result<EngineParams, String> {
+        let mut p = match &self.preset {
+            Some(name) => presets::find(name)
+                .ok_or_else(|| {
+                    let names: Vec<&str> = presets::FACTORY.iter().map(|f| f.name).collect();
+                    format!("unknown preset {name:?}; presets: {}", names.join(", "))
+                })?
+                .params(),
+            None => EngineParams::default(),
+        };
+        let float = |v: Option<f32>, lo: f32, hi: f32, field: &mut f32| {
+            if let Some(v) = v {
+                *field = v.clamp(lo, hi);
+            }
+        };
+        float(self.push, 0.0, 24.0, &mut p.push_db);
+        float(self.ceiling, -3.0, 0.0, &mut p.ceiling_db);
+        float(self.out_trim, -12.0, 0.0, &mut p.out_trim_db);
+        float(self.sat_drive, 0.0, 100.0, &mut p.sat_amount);
+        float(self.sat_tilt, 0.0, 6.0, &mut p.sat_tilt_db);
+        float(self.sat_char, 0.0, 100.0, &mut p.sat_character);
+        float(self.sat_mix, 0.0, 100.0, &mut p.sat_mix);
+        float(self.sat_side, -12.0, 12.0, &mut p.sat_side_db);
+        float(self.clip_shape, 0.0, 100.0, &mut p.clip_shape);
+        float(self.clip_detail, 0.0, 100.0, &mut p.clip_detail);
+        float(self.clip_sym, -100.0, 100.0, &mut p.clip_symmetry);
+        float(self.lim_look, 0.5, 5.0, &mut p.lim_lookahead_ms);
+        float(self.lim_rel, 10.0, 500.0, &mut p.lim_release_ms);
+        float(self.lim_link, 0.0, 100.0, &mut p.lim_link);
+        let switch = |v: Option<Switch>, field: &mut bool| {
+            if let Some(v) = v {
+                *field = v.on();
+            }
+        };
+        switch(self.sat, &mut p.sat_on);
+        switch(self.ms, &mut p.mid_side);
+        switch(self.clip, &mut p.clip_on);
+        switch(self.lim, &mut p.lim_on);
+        switch(self.auto_rel, &mut p.auto_release);
+        switch(self.true_peak, &mut p.true_peak);
+        switch(self.offline16, &mut p.offline16);
         if let Some(os) = self.oversampling {
             p.oversampling = match os {
                 OsArg::X1 => Oversampling::X1,
@@ -175,11 +295,11 @@ impl ParamArgs {
                 DitherArg::Shaped16 => DitherMode::Shaped16,
             };
         }
-        p.sat_on = !self.no_sat;
-        p.clip_on = !self.no_clip;
-        p.lim_on = !self.no_lim;
+        p.sat_on &= !self.no_sat;
+        p.clip_on &= !self.no_clip;
+        p.lim_on &= !self.no_lim;
         p.delta = self.delta;
-        p
+        Ok(p)
     }
 }
 
@@ -192,13 +312,23 @@ fn main() -> ExitCode {
             params,
             block_size,
             realtime,
-        } => process(
-            &input,
-            &output,
-            &params.to_engine_params(),
-            block_size as usize,
-            !realtime,
-        ),
+        } => params.to_engine_params().and_then(|p| {
+            process(
+                &input,
+                &output,
+                &p,
+                params.target,
+                block_size as usize,
+                !realtime,
+            )
+        }),
+        Command::RenderCorpus {
+            input_dir,
+            output_dir,
+            preset,
+            target,
+            realtime,
+        } => render_corpus(&input_dir, &output_dir, &preset, target, !realtime),
         Command::Analyze { inputs, json } => analyze(&inputs, json),
         Command::Gen {
             out_dir,
@@ -227,42 +357,48 @@ fn process(
     input: &Path,
     output: &Path,
     params: &EngineParams,
+    target: Option<f32>,
     block_size: usize,
     offline: bool,
 ) -> Result<(), String> {
     let audio = wav::read_stereo(input)?;
+    let sr = audio.sample_rate as f32;
     let frames = audio.left.len();
     let before = Analysis::measure(audio.sample_rate, &[&audio.left, &audio.right]);
 
-    let mut engine = Engine::new();
-    engine.prepare(audio.sample_rate as f32, block_size, offline);
-    let latency = engine.latency_samples() as usize;
-
-    // Feed `latency` frames of silence after the input and drop the first `latency` output
-    // frames, so the output lines up with the input sample for sample.
-    let mut left = audio.left;
-    let mut right = audio.right;
-    left.resize(frames + latency, 0.0);
-    right.resize(frames + latency, 0.0);
-    for (l, r) in left
-        .chunks_mut(block_size)
-        .zip(right.chunks_mut(block_size))
-    {
-        engine.process(l, r, params);
+    let mut params = *params;
+    if let Some(target) = target {
+        let r = render::learn(
+            &audio.left,
+            &audio.right,
+            sr,
+            &params,
+            target,
+            block_size,
+            offline,
+        )
+        .map_err(|e| format!("Learn failed: {e:?}"))?;
+        eprintln!(
+            "learn: push {:+.2} dB → {:.2} LUFS (target {target:.2}, {} steps{})",
+            r.push_db,
+            r.output_lufs,
+            r.steps,
+            if r.reached { "" } else { ", NOT REACHED" }
+        );
+        params.push_db = r.push_db;
     }
-    left.drain(..latency);
-    right.drain(..latency);
-
-    wav::write_stereo_f32(output, audio.sample_rate, &left, &right)?;
-    let after = Analysis::measure(audio.sample_rate, &[&left, &right]);
+    let out = render::render(&audio.left, &audio.right, sr, &params, block_size, offline);
+    wav::write_stereo_f32(output, audio.sample_rate, &out.left, &out.right)?;
+    let after = Analysis::measure(audio.sample_rate, &[&out.left, &out.right]);
     eprintln!(
-        "{} → {}: {} frames at {} Hz, latency {} samples, oversampling {}x",
+        "{} → {}: {} frames at {} Hz, latency {} samples, oversampling {}x, push {:+.2} dB",
         input.display(),
         output.display(),
         frames,
         audio.sample_rate,
-        latency,
-        engine.effective_oversampling(params),
+        out.latency,
+        out.oversampling,
+        params.push_db,
     );
     for (label, a) in [("before", &before), ("after", &after)] {
         eprintln!(
@@ -271,6 +407,85 @@ fn process(
             analyze::fmt(a.max_short_term, 2),
             analyze::fmt(a.sample_peak(), 2),
             analyze::fmt(a.true_peak(), 2),
+        );
+    }
+    eprintln!(
+        "  gain reduction max: clipper {:.2} dB, limiter {:.2} dB, TP safety {:.3} dB; clamp {} samples",
+        out.clip_gr_max_db, out.lim_gr_max_db, out.safety_gr_max_db, out.clamp_count
+    );
+    Ok(())
+}
+
+fn render_corpus(
+    input_dir: &Path,
+    output_dir: &Path,
+    preset: &str,
+    target: Option<f32>,
+    offline: bool,
+) -> Result<(), String> {
+    let preset = presets::find(preset).ok_or_else(|| format!("unknown preset {preset:?}"))?;
+    let target = target.unwrap_or(preset.target_lufs);
+    let params = preset.params();
+    let mut inputs: Vec<PathBuf> = std::fs::read_dir(input_dir)
+        .map_err(|e| format!("{}: {e}", input_dir.display()))?
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| p.extension().is_some_and(|x| x.eq_ignore_ascii_case("wav")))
+        .collect();
+    inputs.sort();
+    if inputs.is_empty() {
+        return Err(format!("no WAV files in {}", input_dir.display()));
+    }
+    std::fs::create_dir_all(output_dir).map_err(|e| format!("{}: {e}", output_dir.display()))?;
+    println!(
+        "preset {:?}, target {target:.1} LUFS, {} render",
+        preset.name,
+        if offline { "offline" } else { "real-time" }
+    );
+    println!(
+        "{:<28} {:>8} {:>8} {:>8} {:>8} {:>8} {:>8} {:>8} {:>8} {:>6}",
+        "file",
+        "push dB",
+        "in LUFS",
+        "in TP",
+        "out LUFS",
+        "out TP",
+        "out pk",
+        "clip GR",
+        "lim GR",
+        "clamp"
+    );
+    for input in &inputs {
+        let audio = wav::read_stereo(input)?;
+        let sr = audio.sample_rate as f32;
+        let before = Analysis::measure(audio.sample_rate, &[&audio.left, &audio.right]);
+        let mut p = params;
+        match render::learn(&audio.left, &audio.right, sr, &p, target, 1024, offline) {
+            Ok(r) => p.push_db = r.push_db,
+            Err(_) => p.push_db = 0.0,
+        }
+        let out = render::render(&audio.left, &audio.right, sr, &p, 1024, offline);
+        let name = input
+            .file_name()
+            .map_or_else(String::new, |f| f.to_string_lossy().into_owned());
+        wav::write_stereo_f32(
+            &output_dir.join(&name),
+            audio.sample_rate,
+            &out.left,
+            &out.right,
+        )?;
+        let after = Analysis::measure(audio.sample_rate, &[&out.left, &out.right]);
+        println!(
+            "{:<28} {:>8.2} {:>8} {:>8} {:>8} {:>8} {:>8} {:>8.2} {:>8.2} {:>6}",
+            name,
+            p.push_db,
+            analyze::fmt(before.integrated, 2),
+            analyze::fmt(before.true_peak(), 2),
+            analyze::fmt(after.integrated, 2),
+            analyze::fmt(after.true_peak(), 2),
+            analyze::fmt(after.sample_peak(), 2),
+            out.clip_gr_max_db,
+            out.lim_gr_max_db,
+            out.clamp_count,
         );
     }
     Ok(())

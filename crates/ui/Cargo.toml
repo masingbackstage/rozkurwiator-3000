@@ -11,6 +11,7 @@ publish.workspace = true
 # No plugin-framework dependency: the plugin crate implements `ParamHost` and
 # `TelemetrySource` and hosts `EditorUi` inside its nice-plug-egui window.
 [dependencies]
+rozkurwiator-dsp.workspace = true
 egui.workspace = true
 serde.workspace = true
 serde_json.workspace = true

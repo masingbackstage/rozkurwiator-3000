@@ -23,16 +23,21 @@
 //! Each stage lives in its own module so milestones M1–M4 can be built in parallel:
 //! [`oversampling`], [`saturation`], [`clipper`], [`limiter`], [`true_peak`], [`loudness`],
 //! [`dither`]. Shared helpers are in [`util`]; meter data for the GUI is in [`telemetry`].
+//! M5 adds the matched-bypass loudness match ([`matching`]), Learn ([`learn`]) and the
+//! factory presets shared by the editor and the CLI ([`presets`]).
 
 #![warn(missing_docs)]
 
 pub mod clipper;
 pub mod dither;
 pub mod engine;
+pub mod learn;
 pub mod limiter;
 pub mod loudness;
+pub mod matching;
 pub mod oversampling;
 pub mod params;
+pub mod presets;
 pub mod saturation;
 pub mod telemetry;
 pub mod true_peak;

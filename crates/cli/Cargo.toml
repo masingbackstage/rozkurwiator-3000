@@ -8,6 +8,10 @@ license.workspace = true
 repository.workspace = true
 publish.workspace = true
 
+[lib]
+name = "rozkurwiator_cli"
+path = "src/lib.rs"
+
 [[bin]]
 name = "rk3k"
 path = "src/main.rs"

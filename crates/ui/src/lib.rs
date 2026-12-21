@@ -30,7 +30,8 @@ pub mod undo;
 
 pub use editor::EditorUi;
 pub use host::{
-    HistoryFrame, MeterReadout, NO_VALUE, ParamHost, SCOPE_CAPACITY, ScopeSnapshot, TelemetrySource,
+    HistoryFrame, LearnStatus, MeterReadout, NO_VALUE, ParamHost, SCOPE_CAPACITY, ScopeSnapshot,
+    TelemetrySource,
 };
 pub use spec::{PARAM_COUNT, ParamId};
 pub use state::{AbSlot, AbState, ParamSnapshot, Snapshot};

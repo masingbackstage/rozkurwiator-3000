@@ -16,7 +16,7 @@ use egui::{
 
 use crate::curve::{CurveParams, Transfer};
 use crate::display::{self, History, Tab};
-use crate::host::{MeterReadout, ParamHost, ScopeSnapshot, TelemetrySource};
+use crate::host::{LearnStatus, MeterReadout, ParamHost, ScopeSnapshot, TelemetrySource};
 use crate::pixel::{CachedTexture, KnobSize, PixelBuf, draw_knob};
 use crate::presets::PresetStore;
 use crate::spec::{Kind, ParamId};
@@ -31,10 +31,16 @@ const HINT_LEARN: Hint = (
     "LEARN",
     "Listens for a few seconds and sets Push to reach the target loudness.",
 );
-const HINT_LEARN_TODO: Hint = (
+const HINT_LEARN_BUSY: Hint = (
     "LEARN",
-    "Listens for a few seconds and sets Push to reach the target loudness. Not available yet.",
+    "Learning Push for the target loudness. Click to cancel.",
 );
+const HINT_LEARN_OFF: Hint = (
+    "LEARN",
+    "Listens for a few seconds and sets Push to reach the target loudness. Start playback first.",
+);
+/// How long a Learn result stays in the hint line, seconds.
+const LEARN_NOTE_SECONDS: f64 = 8.0;
 const HINT_AB: Hint = ("A/B", "Two settings slots for comparison.");
 const HINT_COPY: Hint = ("COPY", "Copies the current slot to the other one.");
 const HINT_PRESET: Hint = ("PRESET", "Factory and user presets.");
@@ -264,6 +270,9 @@ pub struct EditorUi {
     grip_start: Option<(f32, f32)>,
     drag_value: Option<(ParamId, f32)>,
     menu_anchors: [Option<Rect>; 3],
+    learn: LearnStatus,
+    /// The last Learn result for the hint line, and when it arrived.
+    learn_note: Option<(String, f64)>,
 }
 
 impl EditorUi {
@@ -291,6 +300,8 @@ impl EditorUi {
             grip_start: None,
             drag_value: None,
             menu_anchors: [None; 3],
+            learn: LearnStatus::Idle,
+            learn_note: None,
         }
     }
 
@@ -536,7 +547,7 @@ impl EditorUi {
         id: ParamId,
         rect: (f32, f32, f32, f32),
         now: f64,
-    ) {
+    ) -> bool {
         let spec = id.spec();
         let on = ParamId::is_on(host.normalized(id));
         let resp = self.button(
@@ -553,6 +564,7 @@ impl EditorUi {
         if resp.clicked() {
             self.toggle_param(host, id, now);
         }
+        resp.hovered()
     }
 
     /// A pixel knob centred on `cx`, element top at `y`.
@@ -869,24 +881,62 @@ impl EditorUi {
             false,
             now,
         );
+        match telemetry.learn_status() {
+            LearnStatus::Finished {
+                push_db,
+                output_lufs,
+                reached,
+            } => {
+                let id = ParamId::Push;
+                self.set_param(host, id, id.normalize(push_db), now);
+                let text = if reached {
+                    format!(
+                        "Push set to {push_db:+.1} dB: the passage now reads {output_lufs:.1} LUFS."
+                    )
+                } else {
+                    format!(
+                        "Target out of reach. Push set to {push_db:+.1} dB: the passage reads {output_lufs:.1} LUFS."
+                    )
+                };
+                self.learn_note = Some((text, now));
+                self.learn = LearnStatus::Idle;
+            }
+            LearnStatus::Failed(why) => {
+                self.learn_note = Some((why.to_owned(), now));
+                self.learn = LearnStatus::Idle;
+            }
+            status => self.learn = status,
+        }
         let learn = telemetry.learn_available();
+        let busy = matches!(
+            self.learn,
+            LearnStatus::Listening(_) | LearnStatus::Searching(_)
+        );
+        let label = match self.learn {
+            LearnStatus::Listening(f) => format!("LISTEN {:.0}%", (f * 100.0).clamp(0.0, 99.0)),
+            LearnStatus::Searching(n) => format!("SEARCH {}", n + 1),
+            _ => "LEARN".to_owned(),
+        };
         let r = self.button(
             ui,
             draw,
             "learn",
             (20.0, 170.0, 100.0, 20.0),
-            "LEARN",
+            &label,
             Look {
-                on: None,
+                on: busy.then_some(theme::LOUD),
                 enabled: learn,
             },
         );
         if r.hovered() {
-            self.set_hint_pair(if learn { HINT_LEARN } else { HINT_LEARN_TODO });
+            self.set_hint_pair(match (learn, busy) {
+                (false, _) => HINT_LEARN_OFF,
+                (true, true) => HINT_LEARN_BUSY,
+                (true, false) => HINT_LEARN,
+            });
         }
         if r.clicked() {
-            // TODO(M5): Learn runs in the plugin; the editor only sends the request.
-            telemetry.request_learn();
+            telemetry.request_learn(host.target_lufs());
         }
         self.knob(
             ui,
@@ -1030,7 +1080,11 @@ impl EditorUi {
             (
                 "TRUE PEAK",
                 if r.true_peak_db.is_finite() && r.true_peak_db >= -60.0 {
-                    format!("{:.1} dB", r.true_peak_db)
+                    format!(
+                        "{:.1} dB{}",
+                        r.true_peak_db,
+                        if r.clamp_count > 0 { "!" } else { "" }
+                    )
                 } else {
                     "-".to_owned()
                 },
@@ -1070,7 +1124,12 @@ impl EditorUi {
                     self.toggle_menu(Menu::Target);
                 }
             } else {
-                draw.text_right(right, y + 3.0, value, 8.0, theme::TEXT);
+                let color = if *label == "TRUE PEAK" && r.clamp_count > 0 {
+                    theme::CLIP
+                } else {
+                    theme::TEXT
+                };
+                draw.text_right(right, y + 3.0, value, 8.0, color);
             }
         }
 
@@ -1126,6 +1185,15 @@ impl EditorUi {
         );
         if r.hovered() {
             self.set_hint_pair(HINT_RESET);
+            if m.readout.clamp_count > 0 {
+                self.hint = Some((
+                    HINT_RESET.0.to_owned(),
+                    format!(
+                        "{} The safety clamp engaged on {} samples.",
+                        HINT_RESET.1, m.readout.clamp_count
+                    ),
+                ));
+            }
         }
         if r.clicked() {
             telemetry.request_reset_integrated();
@@ -1376,7 +1444,7 @@ impl EditorUi {
         // Right side, from the right edge: MATCHED BYPASS, DELTA, LAT.
         let mut right = BASE_WIDTH - 10.0;
         let wb = Self::button_width(draw, "MATCHED BYPASS");
-        self.toggle(
+        let hovered = self.toggle(
             ui,
             draw,
             host,
@@ -1384,6 +1452,18 @@ impl EditorUi {
             (right - wb, y, wb, h),
             now,
         );
+        if hovered {
+            let r = self.meters.readout;
+            let text = if r.comparing {
+                format!(
+                    "Comparing: the wet signal plays {:.1} dB down, at the dry loudness. Any other change ends the comparison.",
+                    -r.match_gain_db
+                )
+            } else {
+                "Plays the dry input. Released, the wet signal plays at the dry loudness until you change a setting.".to_owned()
+            };
+            self.hint = Some(("MATCHED BYPASS".to_owned(), text));
+        }
         right -= wb + 8.0;
         let wd = Self::button_width(draw, "DELTA");
         self.toggle(ui, draw, host, ParamId::Delta, (right - wd, y, wd, h), now);
@@ -1414,7 +1494,19 @@ impl EditorUi {
         }
         draw.fill(2.0, 686.0, BASE_WIDTH - 4.0, 2.0, theme::EDGE);
         draw.fill(2.0, 688.0, BASE_WIDTH - 4.0, 20.0, theme::STRIP);
-        if let Some((name, text)) = &self.hint {
+        let now = ui.input(|i| i.time);
+        if self
+            .learn_note
+            .as_ref()
+            .is_some_and(|(_, t)| now - t > LEARN_NOTE_SECONDS)
+        {
+            self.learn_note = None;
+        }
+        let note = self
+            .learn_note
+            .as_ref()
+            .map(|(text, _)| ("LEARN".to_owned(), text.clone()));
+        if let Some((name, text)) = self.hint.as_ref().or(note.as_ref()) {
             let w = draw.text(10.0, 694.0, &name.to_uppercase(), 8.0, theme::WHITE);
             draw.text(10.0 + w + 8.0, 694.0, text, 8.0, theme::DIM);
         }

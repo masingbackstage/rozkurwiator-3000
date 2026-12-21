@@ -71,6 +71,12 @@ pub struct MeterReadout {
     pub integrated_lufs: f32,
     /// Maximum output true peak since the last reset, dBTP.
     pub true_peak_db: f32,
+    /// Samples the safety clamp changed since the last reset (should stay 0).
+    pub clamp_count: u32,
+    /// Attenuation of the wet signal for the matched bypass, dB (`≤ 0`).
+    pub match_gain_db: f32,
+    /// A matched-bypass comparison is running: the wet signal is heard at the dry loudness.
+    pub comparing: bool,
 }
 
 impl Default for MeterReadout {
@@ -84,8 +90,33 @@ impl Default for MeterReadout {
             short_term_lufs: NO_VALUE,
             integrated_lufs: NO_VALUE,
             true_peak_db: NO_VALUE,
+            clamp_count: 0,
+            match_gain_db: 0.0,
+            comparing: false,
         }
     }
+}
+
+/// Where Learn is, polled once per GUI frame with [`TelemetrySource::learn_status`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum LearnStatus {
+    /// Not running.
+    Idle,
+    /// Capturing input; the fraction of the capture window filled so far.
+    Listening(f32),
+    /// Searching for Push; the number of chain evaluations so far.
+    Searching(u32),
+    /// Done: the editor sets Push to `push_db` (as an undoable edit). Reported once.
+    Finished {
+        /// Push that reaches the target, dB.
+        push_db: f32,
+        /// Integrated loudness of the captured passage at that Push, LUFS.
+        output_lufs: f32,
+        /// Whether the target was reached within 0.1 LU (else Push is at the end of its range).
+        reached: bool,
+    },
+    /// Learn could not run. Reported once.
+    Failed(&'static str),
 }
 
 /// One column of the HISTORY display, produced by the audio thread about every 256 samples.
@@ -169,8 +200,11 @@ pub trait TelemetrySource {
     fn latency_samples(&self) -> Option<u32>;
     /// Asks the audio thread to reset integrated loudness and true peak.
     fn request_reset_integrated(&mut self);
-    /// Whether Learn is implemented. The button is disabled while this is `false`.
+    /// Whether Learn is available. The button is disabled while this is `false`.
     fn learn_available(&self) -> bool;
-    /// Asks the audio thread to start Learn.
-    fn request_learn(&mut self);
+    /// Starts Learn towards `target_lufs`: capture a few seconds of input, then search for
+    /// Push in the background. A second call while it runs cancels it.
+    fn request_learn(&mut self, target_lufs: f32);
+    /// Progress of Learn. `Finished` and `Failed` are reported once, then `Idle`.
+    fn learn_status(&mut self) -> LearnStatus;
 }
