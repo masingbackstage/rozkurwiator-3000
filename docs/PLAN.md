@@ -43,11 +43,17 @@ Latency is constant: the plugin always reports the worst case (16x, 5 ms lookahe
 
 ## 2. Saturation
 
-- `f(u) = (tanh(g·u + a) − t) / (g·(1 − t²))`, `t = tanh(a)`, `u = x / T`. `f(0) = 0` and `f'(0) = 1`, so small signals pass at unity gain.
-- Drive sets `g` from a target gain reduction at `u = 1`: about 3 dB at 100%, about 0.9 dB at the default 30%.
+Implemented in `crates/dsp/src/saturation/` (M2).
+
+- `f(u) = (tanh(g·u + a) − t) / (g·(1 − t²))`, `t = tanh(a)`, `u = x / T`. `f(0) = 0` and `f'(0) = 1`, so small signals pass at unity gain. Evaluated as `φ(g·u)/g` with `φ(v) = tanh v / (1 + t·tanh v)`, the same function without cancellation.
+- Drive sets `g` from a target gain reduction at `u = 1` that is linear in dB: `3 dB · drive`, so 0.9 dB at the default 30% and 3 dB at 100%. `g` solves `tanh(g)/g = 10^(−GR/20)` (bisection, only when Drive changes): 0.326, 0.579, 0.766 and 1.160 at 10, 30, 50 and 100%. `g` depends on Drive only. With Even/Odd the positive half-wave compresses more and the negative less: at the defaults -1.41 and -0.37 dB at `|u| = 1`, and at EO 100% with 30% drive -3.2 dB and +2.2 dB.
 - Even/Odd: `t = 0.577 · EO`.
-- Residual form: `y = x + mix · De(HP5Hz(↓[f(p↑) − p↑]))`, with `p = Pre(x)`. Dry audio never passes through the oversampling or tilt filters.
-- M/S: the side channel uses `g · 10^(SideDrive/20)`.
+- Tilt: first-order shelves centred on 3 kHz (bilinear, prewarped at the centre). Pre-emphasis has gain 1 at DC and `−TILT` at Nyquist; de-emphasis is the same design with `+TILT`, so the two are exact reciprocals. At 6 dB tilt the drive is -0.6 dB at 1 kHz, -3 dB at 3 kHz and -5.6 dB at 10 kHz.
+- Residual form: `y = x + mix · De(HP5Hz(↓[f(p↑) − p↑]))`, with `p = Pre(x)`. Dry audio never passes through the oversampling or tilt filters; it is only delayed by the oversampling latency (44 samples at 48k, 73 at 44.1k, the same for every factor). Only `h = f − id` is computed in the oversampled loop (M1 `process_up`/`process_down`). The 5 Hz high-pass is first order and removes the DC from the even harmonics.
+- ADAA1 runs in the `v = g·x/T` domain on `ψ(v) = φ(v) − v`, so the residual is `(T/g) · ADAA(ψ)(v)`. Drive and ceiling are only gains around a fixed shape and are interpolated per oversampled sample without touching the ADAA state; only Even/Odd re-bases it. The antiderivative `Ψ(v) = (ln cosh(a + v) − ln cosh a − t·v)/(1 − t²) − v²/2` is computed in `f64` from one `exp_m1` and one `ln_1p`, with an asymptotic form above `|v| = 20`. The midpoint fallback applies when `|Δu| ≤ 10⁻⁴`. The residual lags by half an oversampled sample (1/16 of a base sample at 8x).
+- M/S: `m = (L + R)/2`, `s = (L − R)/2`. The side channel uses `g · 10^(SideDrive/20)`, and the residuals are decoded and added to the delayed L/R.
+- Smoothing and bypass: parameters are smoothed by 20 ms one-poles updated every 32 samples, while drive, ceiling and mix are interpolated per sample. Turning the module on or off, switching the oversampling factor and toggling M/S fade the residual out and back in over 10 ms. The wet path is reset in between and its first 44 output samples are muted, so the stage handles its own bypass and the engine needs no crossfade for it. When the stage is off (or mix or drive is 0), the output is bit-exact delayed input.
+- Measured at 48 kHz with default settings, fixed tones at 5–19 kHz, 6 dB over `T`: worst aliasing -37 dBc at 1x, -67 at 2x, -123.5 at 4x, -123.0 at 8x and -122.8 at 16x. A -40 dBFS 1 kHz sine deviates from the delayed input by -69 dB at the defaults (the 2nd harmonic from EO 20%), and by -99 dB at EO 0. Scalar `f64` code runs at 55x real time at 8x (stereo, Ryzen 7 5700X), 29x at 16x and 368x at 1x. The transcendental functions dominate, so they are the first SIMD target.
 - Gain staging at -4 LUFS: saturation takes 1–2 dB, the clipper 3–6 dB and the limiter at most 1–2 dB.
 
 ## 3. Detail clipper
