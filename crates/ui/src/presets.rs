@@ -2,7 +2,8 @@
 //!
 //! Preset files store plain values (dB, %, ms; toggles 0/1, choices by index) keyed by the
 //! stable parameter IDs, so they stay readable and survive range changes. Parameters missing
-//! from a file load at their defaults. File IO happens only on the GUI thread.
+//! from a file load at their defaults; version 1 files are brought up to date (see
+//! [`PRESET_FORMAT`]). File IO happens only on the GUI thread.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -14,8 +15,9 @@ use serde::{Deserialize, Serialize};
 use crate::spec::ParamId;
 use crate::state::{DEFAULT_TARGET_LUFS, Snapshot};
 
-/// Version written into preset files.
-pub const PRESET_FORMAT: u32 = 1;
+/// Version written into preset files. 2 added BALANCE (#15) and dropped the module switches
+/// (#9); version 1 files are brought up to date when they load.
+pub const PRESET_FORMAT: u32 = 2;
 
 /// A preset: a name, a target loudness and plain parameter values.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -88,6 +90,12 @@ impl Preset {
             {
                 snapshot.set(id, id.normalize(plain));
             }
+        }
+        if self.format < 2 {
+            snapshot.apply_legacy(
+                !self.params.contains_key(ParamId::Balance.key()),
+                self.params.get("sat_on") == Some(&0.0),
+            );
         }
         snapshot.target_lufs = if self.target_lufs.is_finite() {
             self.target_lufs
@@ -312,6 +320,30 @@ mod tests {
             assert!((t.get(id) - s.get(id)).abs() < 1e-5, "{id:?}");
         }
         assert_eq!(t.target_lufs, -11.0);
+    }
+
+    /// A version 1 user preset (before BALANCE, with the module switches) loads as it
+    /// sounded: BALANCE 100 % and, with saturation off, drive 0. A current file missing
+    /// BALANCE gets the default.
+    #[test]
+    fn old_user_preset_loads_with_balance_100() {
+        let mut live = Snapshot::default();
+        live.set(ParamId::Balance, ParamId::Balance.normalize(40.0));
+        let old = Preset::from_json(
+            r#"{"name":"old","format":1,"params":{"push":12,"sat_on":0,"sat_amt":30,"clip_on":1}}"#,
+        )
+        .unwrap();
+        let s = old.snapshot(&live);
+        assert_eq!(ParamId::Balance.unnormalize(s.get(ParamId::Balance)), 100.0);
+        assert_eq!(ParamId::SatAmt.unnormalize(s.get(ParamId::SatAmt)), 0.0);
+
+        let new = Preset::from_json(r#"{"name":"new","format":2,"params":{"push":12}}"#).unwrap();
+        let s = new.snapshot(&live);
+        assert_eq!(
+            ParamId::Balance.unnormalize(s.get(ParamId::Balance)),
+            rozkurwiator_dsp::DEFAULT_BALANCE
+        );
+        assert!((ParamId::SatAmt.unnormalize(s.get(ParamId::SatAmt)) - 30.0).abs() < 1e-3);
     }
 
     #[test]

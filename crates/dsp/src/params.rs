@@ -148,6 +148,10 @@ pub fn clip_offset_db(push_db: f32, balance: f32) -> f32 {
 /// drum and bass 2.0 dB, kick and bass 1.0 dB) while the clipper does the rest.
 pub const DEFAULT_BALANCE: f32 = 93.0;
 
+/// BALANCE for settings saved before BALANCE existed (host state, A/B slots, user presets):
+/// the clipper sat at the ceiling, which is BALANCE 100 %.
+pub const LEGACY_BALANCE: f32 = 100.0;
+
 /// Every audio-relevant parameter, in plain units.
 ///
 /// `Default` matches the defaults in `design/ui-mockup.html`.

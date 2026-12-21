@@ -9,8 +9,11 @@
 use std::sync::{Arc, RwLock};
 
 use nice_plug::prelude::*;
+use std::collections::BTreeMap;
+
+use nice_plug::plugin::ParamValue;
 use rozkurwiator_dsp::{
-    Compare, DEFAULT_BALANCE, DeltaSolo, DitherMode, EngineParams, Oversampling,
+    Compare, DEFAULT_BALANCE, DeltaSolo, DitherMode, EngineParams, LEGACY_BALANCE, Oversampling,
 };
 use serde::{Deserialize, Serialize};
 
@@ -163,6 +166,38 @@ pub struct EditorSize {
 /// nice-plug skips unknown IDs in saved state anyway (with a warning in debug builds);
 /// `Plugin::filter_state` removes these first so old alpha projects load silently.
 pub const RETIRED_IDS: &[&str] = &["sat_on", "clip_on", "lim_on", "matched_bypass"];
+
+/// Brings saved parameter values from earlier versions up to date, before nice-plug loads
+/// them.
+///
+/// nice-plug saves every parameter and, on load, sets only the ones present: a missing one
+/// keeps whatever value the instance had. So a missing ID means the state predates it, and it
+/// gets the value that reproduces the old behaviour, not the current value:
+///
+/// - `balance` (#15): [`LEGACY_BALANCE`] (the clipper sat at the ceiling).
+/// - `compare` (#11) and `delta_solo` (#13): OFF and ALL.
+/// - `sat_on = false` (#9): `sat_amt = 0`, which makes saturation exactly transparent.
+///   `clip_on` and `lim_on` are dropped: the clipper and limiter always run now.
+///
+/// Retired IDs ([`RETIRED_IDS`]) are removed. The missing-ID rule applies only to a state
+/// that holds parameters at all (`push` exists in every version).
+pub fn migrate_state(params: &mut BTreeMap<String, ParamValue>) {
+    if params.contains_key("push") {
+        params
+            .entry("balance".to_owned())
+            .or_insert(ParamValue::F32(LEGACY_BALANCE));
+        params
+            .entry("compare".to_owned())
+            .or_insert(ParamValue::String("off".to_owned()));
+        params
+            .entry("delta_solo".to_owned())
+            .or_insert(ParamValue::String("all".to_owned()));
+    }
+    if matches!(params.get("sat_on"), Some(ParamValue::Bool(false))) {
+        params.insert("sat_amt".to_owned(), ParamValue::F32(0.0));
+    }
+    params.retain(|id, _| !RETIRED_IDS.contains(&id.as_str()));
+}
 
 /// All host parameters plus persisted non-parameter state.
 ///

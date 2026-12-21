@@ -2,6 +2,7 @@
 
 use std::collections::BTreeMap;
 
+use rozkurwiator_dsp::LEGACY_BALANCE;
 use serde::{Deserialize, Serialize};
 
 use crate::host::ParamHost;
@@ -167,6 +168,10 @@ impl Snapshot {
 
     /// Overwrites the values present in `map`. Unknown keys and non-snapshot parameters are
     /// ignored, values are clamped to 0..1.
+    ///
+    /// Slots always hold every snapshot parameter, so one saved before a parameter existed
+    /// is brought up to date ([`Snapshot::apply_legacy`]): a slot without `balance` gets
+    /// BALANCE 100 % instead of keeping the current value.
     pub fn apply_param_map(&mut self, map: &ParamSnapshot) {
         for (key, &value) in map {
             if let Some(id) = ParamId::from_key(key).filter(|id| id.in_snapshot())
@@ -174,6 +179,23 @@ impl Snapshot {
             {
                 self.set(id, value.clamp(0.0, 1.0));
             }
+        }
+        self.apply_legacy(
+            !map.contains_key(ParamId::Balance.key()),
+            map.get("sat_on").is_some_and(|&on| on < 0.5),
+        );
+    }
+
+    /// Settings saved by earlier versions, with the same rules as the plugin's saved state
+    /// (`rozkurwiator::params::migrate_state`): saved before BALANCE (#15) means BALANCE
+    /// [`LEGACY_BALANCE`] (the clipper sat at the ceiling); saturation switched off (#9) means
+    /// drive 0, which is exactly transparent.
+    pub fn apply_legacy(&mut self, before_balance: bool, sat_off: bool) {
+        if before_balance {
+            self.set(ParamId::Balance, ParamId::Balance.normalize(LEGACY_BALANCE));
+        }
+        if sat_off {
+            self.set(ParamId::SatAmt, ParamId::SatAmt.normalize(0.0));
         }
     }
 }
@@ -238,5 +260,28 @@ mod tests {
         assert_eq!(t.get(ParamId::Push), 0.25);
         assert_eq!(t.get(ParamId::Delta), 0.0);
         assert_eq!(t.get(ParamId::SatAmt), ParamId::SatAmt.default_normalized());
+    }
+
+    /// A slot saved before BALANCE and with saturation switched off loads as it sounded:
+    /// BALANCE 100 % (not the current value) and drive 0.
+    #[test]
+    fn old_ab_slot_loads_with_balance_100() {
+        let mut live = Snapshot::default();
+        live.set(ParamId::Balance, ParamId::Balance.normalize(40.0));
+        live.set(ParamId::SatAmt, ParamId::SatAmt.normalize(55.0));
+        let mut old = Snapshot::default().to_param_map();
+        old.remove("balance");
+        old.insert("sat_on".into(), 0.0);
+        old.insert("clip_on".into(), 1.0);
+        let mut t = live;
+        t.apply_param_map(&old);
+        assert_eq!(ParamId::Balance.unnormalize(t.get(ParamId::Balance)), 100.0);
+        assert_eq!(ParamId::SatAmt.unnormalize(t.get(ParamId::SatAmt)), 0.0);
+
+        // A current slot keeps its own values.
+        let mut t = live;
+        t.apply_param_map(&live.to_param_map());
+        assert_eq!(ParamId::Balance.unnormalize(t.get(ParamId::Balance)), 40.0);
+        assert_eq!(ParamId::SatAmt.unnormalize(t.get(ParamId::SatAmt)), 55.0);
     }
 }
