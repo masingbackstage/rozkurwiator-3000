@@ -1120,39 +1120,47 @@ mod tests {
         assert!(err < 1e-5, "SAT + CLIP + LIM differs from ALL by {err:e}");
     }
 
-    /// Changing DELTA SOLO while delta plays crossfades: no step in the output.
+    /// Changing DELTA SOLO while delta plays crossfades linearly over [`ROUTE_FADE_MS`]: the
+    /// output is exactly the blend of the two solo renders, with no step at the switch.
     #[test]
-    fn delta_solo_switch_is_smooth() {
+    fn delta_solo_switch_crossfades() {
         let x = busy_signal(48_000.0, 24_000, 0.5);
         let p = EngineParams {
             delta: true,
             ..EngineParams::default()
         };
+        let lim = delta_of(&x, &p, DeltaSolo::Lim);
+        let sat = delta_of(&x, &p, DeltaSolo::Sat);
+
+        let switch = 50 * 256;
         let mut e = Engine::new();
         let (mut l, mut r) = (x.clone(), x.clone());
         for (k, (a, b)) in l.chunks_mut(256).zip(r.chunks_mut(256)).enumerate() {
-            let delta_solo = if k < 50 {
+            let delta_solo = if k * 256 < switch {
                 DeltaSolo::Lim
             } else {
                 DeltaSolo::Sat
             };
             e.process(a, b, &EngineParams { delta_solo, ..p });
         }
-        // Around the switch (block 50), the largest sample-to-sample change stays in line
-        // with the rest of the signal.
-        let jump = |range: std::ops::Range<usize>| {
-            l[range]
-                .windows(2)
-                .map(|w| (w[1] - w[0]).abs())
-                .fold(0.0f32, f32::max)
-        };
-        let around = jump(50 * 256 - 64..50 * 256 + 1024);
-        let before = jump(30 * 256..48 * 256);
-        let after = jump(60 * 256..90 * 256);
-        eprintln!("jump around {around} before {before} after {after}");
+
+        let fade = ROUTE_FADE_MS * 1e-3 * 48_000.0;
+        let mut err = 0.0f32;
+        let mut moved = 0.0f32;
+        for i in 0..x.len() {
+            let t = ((i + 1).saturating_sub(switch) as f32 / fade).min(1.0);
+            let want = (1.0 - t) * lim[i] + t * sat[i];
+            err = err.max((l[i] - want).abs());
+            if t > 0.0 && t < 1.0 {
+                moved = moved.max((sat[i] - lim[i]).abs());
+            }
+        }
+        eprintln!("blend error {err:e}; solo deltas differ by up to {moved} during the fade");
+        // The two solos differ a lot during the fade, so a hard switch would be far off.
+        assert!(moved > 0.1, "{moved}");
         assert!(
-            around <= before.max(after) * 1.2,
-            "around {around} before {before} after {after}"
+            err < 1e-4,
+            "not a {fade}-sample linear crossfade: error {err}"
         );
     }
 
