@@ -4,7 +4,7 @@
 //! seconds. The full matrices are `#[ignore]`d; run them with
 //! `cargo test --release -p rozkurwiator-dsp --test clipper -- --ignored --nocapture`.
 
-use std::f64::consts::{FRAC_PI_2, FRAC_PI_4, PI, TAU};
+use std::f64::consts::{FRAC_PI_2, FRAC_PI_4, TAU};
 
 use rozkurwiator_dsp::clipper::{ClipperParams, DetailClipper, ShapeTables, transfer};
 use rozkurwiator_dsp::oversampling::{MAX_FACTOR_LOG2, Oversampler, RateFamily, latency_samples};
@@ -133,9 +133,9 @@ fn transparent_below_threshold() {
 // DETAIL 0% against a reference hard clipper
 
 /// A plain residual-form hard clipper on the same oversampler: ADAA1 of `clip(x) − x`,
-/// averaged over two consecutive outputs (centred on the sample), decimated, DC-blocked by
-/// the same one-pole high-pass and added to the delayed input. Written independently of the
-/// clipper module.
+/// averaged over two consecutive outputs (centred on the sample), decimated and added to the
+/// delayed input (symmetric clipping: no DC removal). Written independently of the clipper
+/// module.
 fn reference_hard_clip(x: &[f32], fs: f32, factor: u32, t: f64) -> Vec<f32> {
     let family = RateFamily::from_sample_rate(fs);
     let mut os = Oversampler::new(family, MAX_FACTOR_LOG2, x.len());
@@ -168,18 +168,12 @@ fn reference_hard_clip(x: &[f32], fs: f32, factor: u32, t: f64) -> Vec<f32> {
     }
     let mut err = vec![0.0f32; x.len()];
     os.process_down(&mut err);
-    let r = (-2.0 * PI * 5.0 / f64::from(fs)).exp();
     let lat = latency_samples(family);
-    let (mut x1, mut y1) = (0.0f64, 0.0f64);
     err.iter()
         .enumerate()
         .map(|(n, &e)| {
-            let e = f64::from(e);
-            let y = r * (y1 + e - x1);
-            x1 = e;
-            y1 = y;
             let dry = if n >= lat { x[n - lat] } else { 0.0 };
-            dry + y as f32
+            dry + e
         })
         .collect()
 }
@@ -524,6 +518,72 @@ fn ceiling_holds_full_matrix() {
 }
 
 // ---------------------------------------------------------------------------------------------
+// Flat tops and DC (#21)
+
+/// Largest spread (max/min, dB) of the clipped plateaus of `y`: runs of samples above
+/// `0.9·T` (positive) or below `−0.9·T`, each without `edge` samples at either end.
+fn plateau_spread_db(y: &[f32], t: f32, edge: usize) -> f32 {
+    let mut worst = 0.0f32;
+    let mut i = 0;
+    while i < y.len() {
+        let sign = if y[i] > 0.9 * t {
+            1.0
+        } else if y[i] < -0.9 * t {
+            -1.0
+        } else {
+            i += 1;
+            continue;
+        };
+        let start = i;
+        while i < y.len() && sign * y[i] > 0.9 * t {
+            i += 1;
+        }
+        if i < y.len() && i - start > 2 * edge + 4 {
+            let run = &y[start + edge..i - edge];
+            let hi = run.iter().fold(0.0f32, |m, v| m.max(sign * v));
+            let lo = run.iter().fold(f32::MAX, |m, v| m.min(sign * v));
+            worst = worst.max(lin_to_db(hi / lo));
+        }
+    }
+    worst
+}
+
+/// Symmetric clipping keeps flat tops on low tones: 30/60/100 Hz pushed 12 dB into a hard
+/// clip (SHAPE 100%, DETAIL 0%, SYMMETRY 0) at 8x, with the trim. Each plateau stays flat
+/// within 0.1 dB, apart from the decimation filter's ringing at its edges (0.5 ms). With
+/// the former 5 Hz high-pass on the error the tops rose by about 1.3 dB (0.85 → 0.98).
+#[test]
+fn clipped_bass_has_flat_tops() {
+    let fs = 48_000.0;
+    let p = params(100.0, 0.0, 0.0);
+    let t = db_to_lin(CEILING_DB);
+    for f in [30.0, 60.0, 100.0] {
+        let x = to_f32(&sine(fs, f, 4.0 * f64::from(t), 24_000));
+        let y = run(&x, fs as f32, 8, &p, true);
+        let spread = plateau_spread_db(&y[12_000..], t, 24);
+        println!("{f} Hz: plateau spread {spread:.4} dB");
+        assert!(spread < 0.1, "{f} Hz: plateau spread {spread:.3} dB");
+    }
+}
+
+/// Asymmetric clipping puts DC into the error; it is removed slowly: SYMMETRY ±50% on a
+/// 60 Hz sine pushed 12 dB, the output's mean over the third second is below -60 dBFS.
+#[test]
+fn asymmetric_clipping_dc_is_removed() {
+    let fs = 48_000.0;
+    let t = f64::from(db_to_lin(CEILING_DB));
+    let x = to_f32(&sine(fs, 60.0, 4.0 * t, 3 * 48_000));
+    for sym in [50.0, -50.0] {
+        let y = run(&x, fs as f32, 1, &params(100.0, 0.0, sym), true);
+        let tail = &y[2 * 48_000..];
+        let dc = tail.iter().map(|&v| f64::from(v)).sum::<f64>() / tail.len() as f64;
+        let dc_db = 20.0 * dc.abs().max(1e-12).log10();
+        println!("SYMMETRY {sym}%: DC {dc_db:.1} dBFS");
+        assert!(dc_db < -60.0, "SYMMETRY {sym}%: DC {dc_db:.1} dBFS");
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
 // Aliasing
 
 /// Alias power (bins 20 Hz–20 kHz that are not harmonics of `f0`) relative to the
@@ -630,7 +690,7 @@ fn sweep_alias_db(factor: u32, p: &ClipperParams) -> f64 {
     let mut planner = FftPlanner::new();
     let fft = planner.plan_fft_forward(N);
     let mut worst = f64::NEG_INFINITY;
-    // Skip the first 0.5 s: the onset's DC step decays through the 5 Hz high-pass.
+    // Skip the first 0.5 s (onset).
     let mut start = lat + 24_000;
     while start + N + 4800 < len {
         let tc = (start - lat + N / 2) as f64 / fs;
