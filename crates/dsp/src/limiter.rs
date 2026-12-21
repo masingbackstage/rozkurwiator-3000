@@ -36,11 +36,14 @@
 //!   (`Lmax − L`), so the gain still lands on the right sample. A change pre-rolls a second
 //!   lane from the stored peak history and crossfades to it over [`LOOKAHEAD_XFADE_MS`]; a
 //!   convex mix of two safe gains is safe.
-//! - **Release.** Manual: one-pole in the log domain with the user's time. Auto:
-//!   `G = min(h, max(F, S))`; F has instant attack and releases in `clamp(τ/4, 5, 60)` ms; S
-//!   attacks in 80 ms and releases in `min(4τ, 2 s)`. After a short transient S has barely
-//!   moved, so the gain returns to S (little reduction) as soon as the hold lets it; on
-//!   sustained material S sits near the program's reduction and only F's release is left.
+//! - **Release.** Manual: one-pole in the log domain with the user's time τ. Auto:
+//!   `G = min(h, F, S)`; F has instant attack and releases in `max(0.75·τ, 5 ms)`; S attacks
+//!   in 80 ms and releases in `min(4τ, 2 s)`. After a short transient S has barely moved, so
+//!   the gain recovers with F (a little faster than manual); on sustained limiting S has come
+//!   down to the program's reduction and holds the gain there, so recovery slows to S's
+//!   release. Recovery therefore follows the hit rather than snapping back, which keeps the
+//!   transient-to-sustain ratio of drums (an earlier `max(F, S)` returned to S right after
+//!   each hit and cost 1.2–1.4 dB of it at 2 dB average reduction).
 //! - **LF hold.** An onset is the first sample at which the hold constrains the gain (within
 //!   [`CONTACT_TOLERANCE_DB`]) after at least one sample where it did not. If the interval
 //!   since the previous onset is below 30 ms, the gain may not rise for `1.25 · interval`
@@ -77,8 +80,13 @@ pub const TP_MARGIN_DB: f32 = 0.03;
 pub const TP_SAFETY_MARGIN_DB: f32 = 0.005;
 /// Release of the TP safety stage, ms (manual release, LF hold on).
 pub const TP_SAFETY_RELEASE_MS: f32 = 20.0;
+/// Release of the fast envelope F in auto release, as a multiple of the release time τ
+/// (at least 5 ms).
+pub const FAST_RELEASE_FACTOR: f32 = 0.75;
 /// Attack of the slow envelope S in auto release, ms.
 pub const SLOW_ATTACK_MS: f32 = 80.0;
+/// Release of S in auto release, as a multiple of τ (at most 2 s).
+pub const SLOW_RELEASE_FACTOR: f32 = 4.0;
 /// LF hold engages when gain-reduction onsets are closer than this, ms.
 pub const LF_HOLD_MAX_INTERVAL_MS: f32 = 30.0;
 /// LF hold length as a multiple of the onset interval.
@@ -220,7 +228,7 @@ impl Env {
                 k.slow_rel
             };
             self.s_ln = snap(h_ln + (self.s_ln - h_ln) * a);
-            self.f_ln.max(self.s_ln)
+            self.f_ln.min(self.s_ln)
         } else {
             self.f_ln
         };
@@ -562,7 +570,7 @@ impl Limiter {
             (p.release_ms.max(1.0), p.auto_release)
         };
         let fast_ms = if auto {
-            (release_ms / 4.0).clamp(5.0, 60.0)
+            (FAST_RELEASE_FACTOR * release_ms).max(5.0)
         } else {
             release_ms
         };
@@ -570,7 +578,7 @@ impl Limiter {
             auto,
             fast_rel: pole(fast_ms, sr),
             slow_att: pole(SLOW_ATTACK_MS, sr),
-            slow_rel: pole((4.0 * release_ms).min(2000.0), sr),
+            slow_rel: pole((SLOW_RELEASE_FACTOR * release_ms).min(2000.0), sr),
             lf_hold: p.lf_hold,
             hold_max_interval: (LF_HOLD_MAX_INTERVAL_MS * 0.001 * sr) as u32,
             hold_cap: (LF_HOLD_CAP_MS * 0.001 * sr) as u32,
