@@ -33,48 +33,66 @@ use super::math::{exp_m1, ln_1p};
 /// cubic term of the curve.
 pub const EVEN_ODD_SCALE: f64 = 0.577;
 
-/// Gain reduction at `u = 1` for 100% drive, in dB. The mapping is linear in dB:
-/// `GR = 3 dB · drive`, so the default 30% gives 0.9 dB.
-pub const MAX_DRIVE_GR_DB: f64 = 3.0;
+/// Reference level of the Drive calibration: a sine peaking at `u = 4`, 12 dB over the
+/// ceiling. That is where a −2 dBFS sine lands at the default Push (+14 dB), and the middle of
+/// the `u ≈ 3–5` the peaks of dense material reach there.
+pub const DRIVE_REF_U: f64 = 4.0;
 
-/// Below this `g` the curve counts as the identity. At `g = 10⁻³` the residual at `u = 1` is
-/// about `g²/3 ≈ 3·10⁻⁷` (-130 dB). That drive is about 10⁻⁴ %.
-pub const MIN_G: f64 = 1e-3;
+/// Nominal THD at [`DRIVE_REF_U`] for 100% drive: 3%, the distortion that defines a tape's
+/// maximum output level.
+pub const MAX_DRIVE_THD: f64 = 0.03;
+
+/// Nominal THD follows `drive^DRIVE_EXPONENT`: 0.09 / 0.49 / 1.06 / 3% at 10 / 30 / 50 /
+/// 100%, about 10 dB of THD per doubling of the knob.
+pub const DRIVE_EXPONENT: f64 = 1.5;
+
+/// Below this `g` the curve counts as the identity. The residual is about `t·g·u²` there
+/// (-125 dB at `u = 1`, -101 dB at `u = 4`); the smallest drive that maps above it is about
+/// 0.1%.
+pub const MIN_G: f64 = 1e-6;
 
 /// ADAA falls back to the midpoint `h((u₀ + u₁)/2)` when `|u₁ − u₀|` is below this. The
 /// midpoint differs from the exact average of `h` by `h''·Δ²/24` (below -170 dB here), and
-/// above it the cancellation error of `(H₁ − H₀)/Δ` stays below about `10⁻¹²·u²`.
+/// above it the cancellation error of `(H₁ − H₀)/Δ` stays below about `10⁻¹²·u/g`.
 pub const ADAA_EPS: f64 = 1e-4;
 
-/// Gain reduction at `u = 1` in dB for a drive in percent (`0..=100`, clamped).
-pub fn drive_gain_reduction_db(drive_pct: f64) -> f64 {
-    MAX_DRIVE_GR_DB * (drive_pct / 100.0).clamp(0.0, 1.0)
+/// Nominal THD (a fraction) of a sine at [`DRIVE_REF_U`] for a drive in percent (`0..=100`,
+/// clamped): `MAX_DRIVE_THD · drive^DRIVE_EXPONENT`.
+pub fn drive_thd(drive_pct: f64) -> f64 {
+    let d = if drive_pct.is_nan() {
+        0.0
+    } else {
+        (drive_pct / 100.0).clamp(0.0, 1.0)
+    };
+    MAX_DRIVE_THD * d.powf(DRIVE_EXPONENT)
 }
 
-/// The `g` whose symmetric curve (`t = 0`) has gain reduction `gr_db` at `u = 1`, i.e.
-/// `tanh(g)/g = 10^(−gr_db/20)`. Solved by bisection (`tanh(g)/g` decreases monotonically);
-/// about 1 µs, so call it when the drive changes, never per sample.
-pub fn g_for_gain_reduction(gr_db: f64) -> f64 {
-    if gr_db.is_nan() || gr_db <= 0.0 {
+/// The `g` at which a sine of amplitude [`DRIVE_REF_U`] has nominal THD `thd` with bias `t`.
+///
+/// Nominal THD is the low-order estimate from the Taylor series
+/// `f(u) = u − t·g·u² − (1/3 − t²)·g²·u³ + …`: a sine of amplitude `A` gets `H2/H1 = t·g·A/2`
+/// and `H3/H1 = (1/3 − t²)·(g·A)²/4`, so with `x = (g·A)²`,
+/// `THD² = (t/2)²·x + ((1/3 − t²)/4)²·x²`, solved in closed form. With `t > 0` the 2nd
+/// harmonic dominates at low drive and the estimate is within a few percent of the measured
+/// THD; at `t = 0` (pure 3rd harmonic) the higher-order terms make the real THD up to about
+/// 20% lower at 100% drive. Cheap enough to call per GUI curve point.
+pub fn g_for_thd(thd: f64, t: f64) -> f64 {
+    if thd.is_nan() || thd <= 0.0 {
         return 0.0;
     }
-    let target = 10f64.powf(-gr_db / 20.0);
-    let (mut lo, mut hi) = (0.0_f64, 64.0_f64);
-    for _ in 0..64 {
-        let mid = 0.5 * (lo + hi);
-        if mid.tanh() / mid > target {
-            lo = mid;
-        } else {
-            hi = mid;
-        }
-    }
-    0.5 * (lo + hi)
+    let t = if t.is_nan() { 0.0 } else { t.clamp(0.0, 0.9) };
+    let a2 = 0.25 * t * t;
+    let b2 = (0.25 * (1.0 / 3.0 - t * t)).powi(2);
+    // x = (−a² + √(a⁴ + 4b²·THD²)) / (2b²), in the form without cancellation.
+    let x = 2.0 * thd * thd / (a2 + (a2 * a2 + 4.0 * b2 * thd * thd).sqrt());
+    x.sqrt() / DRIVE_REF_U
 }
 
-/// `g` for a drive in percent (`0..=100`). `g` depends on the drive only, not on Even/Odd:
-/// see [`Curve`] for what the bias does to the two half-waves.
-pub fn drive_to_g(drive_pct: f64) -> f64 {
-    g_for_gain_reduction(drive_gain_reduction_db(drive_pct))
+/// `g` for a drive in percent (`0..=100`) and bias `t`: the curve has the same nominal THD at
+/// [`DRIVE_REF_U`] for every Even/Odd setting, so Drive sets the amount and Even/Odd the
+/// character. Drive 0 gives `g = 0` (the identity).
+pub fn drive_to_g(drive_pct: f64, t: f64) -> f64 {
+    g_for_thd(drive_thd(drive_pct), t)
 }
 
 /// `t = tanh(a)` for an Even/Odd setting in percent (`0..=100`, clamped).
@@ -241,11 +259,11 @@ impl Shape {
 
 /// One instance of the normalized curve `f` for a given drive `g` and bias `t`.
 ///
-/// `g` is chosen for the symmetric curve, so with `t > 0` the gain reduction at `u = 1` is
-/// larger than nominal on the positive half-wave and smaller (or negative, i.e. a slight
-/// expansion) on the negative one. At the default drive (30%, `g ≈ 0.58`) and Even/Odd
-/// (20%, `t ≈ 0.115`) the half-waves get -1.41 dB and -0.37 dB at `|u| = 1`. The DC that the
-/// asymmetry creates is removed after the nonlinearity.
+/// With `t > 0` the positive half-wave is compressed and the negative one slightly expanded
+/// (`f(u) ≈ u − t·g·u²` at the small `g` the Drive range uses), which is what makes the 2nd
+/// harmonic. At the default drive (30%) and Even/Odd (50%, `t ≈ 0.289`), `g ≈ 0.0085`:
+/// `f(±4) = ±4 − 0.039`, about 1%. The DC that the asymmetry creates is removed after the
+/// nonlinearity.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Curve {
     g: f64,
@@ -281,7 +299,8 @@ impl Curve {
 
     /// The curve for a drive and Even/Odd in percent.
     pub fn from_settings(drive_pct: f64, even_odd_pct: f64) -> Self {
-        Self::new(drive_to_g(drive_pct), even_odd_to_t(even_odd_pct))
+        let t = even_odd_to_t(even_odd_pct);
+        Self::new(drive_to_g(drive_pct, t), t)
     }
 
     /// Drive `g`.

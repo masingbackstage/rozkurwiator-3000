@@ -356,7 +356,7 @@ impl Default for RkParams {
 
             sat_amt: float("Sat Drive", 30.0, linear(0.0, 100.0), PCT, 0, false),
             sat_tilt: float("Sat Tilt", 2.0, linear(0.0, 6.0), DB, 1, false),
-            sat_char: float("Sat Even/Odd", 20.0, linear(0.0, 100.0), PCT, 0, false),
+            sat_char: float("Sat Even/Odd", 50.0, linear(0.0, 100.0), PCT, 0, false),
             sat_mix: float("Sat Mix", 100.0, linear(0.0, 100.0), PCT, 0, false),
             sat_side: float("Sat Side Drive", 0.0, linear(-12.0, 12.0), DB, 1, true),
             ms: BoolParam::new("Sat M/S", false),

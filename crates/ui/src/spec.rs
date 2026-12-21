@@ -164,7 +164,7 @@ static SPECS: [ParamSpec; PARAM_COUNT] = [
         kind: float(0.0, 100.0, "%", 0, false, false),
         default: 30.0,
         color: theme::SAT,
-        hint: "Saturation amount. Rounds off the first 1-2 dB of peaks before the clipper. 0% leaves the signal untouched.",
+        hint: "Tape saturation amount. 30% is subtle, 100% is about 3% distortion on hot peaks. 0% leaves the signal untouched.",
     },
     ParamSpec {
         key: "sat_tilt",
@@ -178,9 +178,9 @@ static SPECS: [ParamSpec; PARAM_COUNT] = [
         key: "sat_char",
         label: "EVEN/ODD",
         kind: float(0.0, 100.0, "%", 0, false, false),
-        default: 20.0,
+        default: 50.0,
         color: theme::SAT,
-        hint: "Balance of even (warmer) and odd (harder) harmonics.",
+        hint: "Harmonic character. Higher is warmer and more tape-like (2nd harmonic), 0% is odd only.",
     },
     ParamSpec {
         key: "sat_mix",

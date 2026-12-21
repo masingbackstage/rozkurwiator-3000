@@ -1,9 +1,11 @@
 //! Saturation (M2, PLAN.md §2).
 //!
 //! Normalized biased tanh: `f(u) = (tanh(g·u + a) − t) / (g·(1 − t²))`, `t = tanh(a)`,
-//! `u = x / T`, so `f(0) = 0` and `f'(0) = 1` ([`curve`]). Drive sets `g` from a target gain
-//! reduction at `u = 1` (3 dB × drive: 0.9 dB at the default 30%, 3 dB at 100%); Even/Odd
-//! sets `t = 0.577 · EO`. Tilt uses exactly reciprocal pre/de-emphasis shelves ([`filters`]).
+//! `u = x / T`, so `f(0) = 0` and `f'(0) = 1` ([`curve`]). Tape-style: Drive is calibrated
+//! by THD at the level the signal actually reaches after Push (a sine peaking at `u = 4`):
+//! 3% × drive^1.5, so 0.49% at the default 30% and 3% at 100%; Even/Odd sets
+//! `t = 0.577 · EO` and the default 50% keeps the 2nd harmonic 20–50 dB above the 3rd. Tilt
+//! uses exactly reciprocal pre/de-emphasis shelves ([`filters`]).
 //!
 //! # Signal flow
 //!
@@ -52,8 +54,8 @@
 //!
 //! | | |
 //! |---|---|
-//! | Drive → GR at `u = 1` | `3 dB · drive`, `g` solved from `tanh(g)/g = 10^(−GR/20)` ([`curve::drive_to_g`]) |
-//! | `g` at 10/30/50/100% | 0.326 / 0.579 / 0.766 / 1.160 |
+//! | Drive → nominal THD at `u = 4` | `3% · drive^1.5` ([`curve::drive_thd`]), `g` from the closed-form low-order THD ([`curve::drive_to_g`]), for every Even/Odd |
+//! | `g` at 10/30/50/100%, EO 50% | 0.0016 / 0.0085 / 0.0184 / 0.0518 |
 //! | Even/Odd | `t = 0.577 · EO` |
 //! | Tilt shelf | first order, centred on 3 kHz ([`filters::TILT_SHELF_HZ`]) |
 //! | DC blocker | first-order high-pass at 5 Hz on the residual |
@@ -87,7 +89,8 @@ const G_FLOOR: f64 = 1e-9;
 pub struct SaturationParams {
     /// Module on. Off fades the residual out; the output is then the delayed input.
     pub on: bool,
-    /// Drive, percent, `0..=100`. Gain reduction at the ceiling is `3 dB · drive`.
+    /// Drive, percent, `0..=100`. Nominal THD of a sine 12 dB over the ceiling is
+    /// `3% · drive^1.5` ([`curve::drive_thd`]).
     pub drive: f32,
     /// Highs saturate less by this amount, dB, `0..=6`.
     pub tilt_db: f32,
@@ -298,8 +301,8 @@ pub struct Saturation {
     /// Per-sample decay of the one-pole smoothers, and gate increment per sample.
     smooth_decay: f64,
     gate_step: f64,
-    /// Cache of the drive → g solve.
-    drive_cache: (f32, f64),
+    /// Cache of the (drive, Even/Odd) → g solve.
+    drive_cache: (f32, f32, f64),
 }
 
 impl Saturation {
@@ -339,7 +342,7 @@ impl Saturation {
             warmup: 0,
             smooth_decay: (-1.0 / (SMOOTH_MS * 1e-3 * fs)).exp(),
             gate_step: 1.0 / (FADE_MS * 1e-3 * fs),
-            drive_cache: (f32::NAN, 0.0),
+            drive_cache: (f32::NAN, f32::NAN, 0.0),
         };
         s.set_params(&defaults);
         s
@@ -367,12 +370,9 @@ impl Saturation {
         self.factor
     }
 
-    /// Sets the targets. Cheap and real-time safe: the drive is re-solved only when it
-    /// changes.
+    /// Sets the targets. Cheap and real-time safe: `g` is recomputed only when Drive or
+    /// Even/Odd change.
     pub fn set_params(&mut self, p: &SaturationParams) {
-        if p.drive.to_bits() != self.drive_cache.0.to_bits() {
-            self.drive_cache = (p.drive, curve::drive_to_g(f64::from(p.drive)));
-        }
         let finite = |v: f32, fallback: f64| {
             if v.is_finite() {
                 f64::from(v)
@@ -380,10 +380,16 @@ impl Saturation {
                 fallback
             }
         };
+        let t = curve::even_odd_to_t(finite(p.even_odd, 0.0));
+        let (drive, eo, _) = self.drive_cache;
+        if p.drive.to_bits() != drive.to_bits() || p.even_odd.to_bits() != eo.to_bits() {
+            let g = curve::drive_to_g(finite(p.drive, 0.0), t);
+            self.drive_cache = (p.drive, p.even_odd, g);
+        }
         self.target = Controls {
-            g: self.drive_cache.1,
+            g: self.drive_cache.2,
             side: 10f64.powf(finite(p.side_db, 0.0).clamp(-24.0, 24.0) / 20.0),
-            t: curve::even_odd_to_t(finite(p.even_odd, 0.0)),
+            t,
             ceiling: 10f64.powf(finite(p.ceiling_db, 0.0).clamp(-60.0, 24.0) / 20.0),
             tilt_db: finite(p.tilt_db, 0.0).clamp(0.0, 12.0),
             mix: (finite(p.mix, 0.0) / 100.0).clamp(0.0, 1.0),

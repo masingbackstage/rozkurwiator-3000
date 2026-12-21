@@ -110,34 +110,92 @@ fn curve_basics() {
     }
 }
 
+/// THD and the 2nd/3rd harmonics of the static curve for a sine of amplitude `amp` (in `u`
+/// units), from a 4096-point DFT of one period.
+fn static_harmonics(c: &Curve, amp: f64) -> (f64, f64, f64) {
+    const N: usize = 4096;
+    let y: Vec<f32> = (0..N)
+        .map(|i| c.f(amp * (TAU * i as f64 / N as f64).sin()) as f32)
+        .collect();
+    let a = amplitudes(&y);
+    let thd = (2..=20).map(|k| a[k] * a[k]).sum::<f64>().sqrt() / a[1];
+    (thd, a[2] / a[1], a[3] / a[1])
+}
+
 #[test]
-fn gain_reduction_follows_drive() {
-    for drive in (0..=100).step_by(10) {
-        let c = Curve::from_settings(f64::from(drive), 0.0);
-        let gr = -db(c.f(1.0));
-        let want = 3.0 * f64::from(drive) / 100.0;
-        assert!((gr - want).abs() < 1e-9, "{drive}%: {gr} dB");
-        eprintln!("drive {drive:>3}%: g = {:.4}, GR at u=1 {gr:.4} dB", c.g());
+fn drive_is_calibrated_by_thd() {
+    for eo in [0.0, 20.0, 50.0, 100.0] {
+        let mut line = format!("EO {eo:>3}%:");
+        for drive in (10..=100).step_by(10) {
+            let drive = f64::from(drive);
+            let c = Curve::from_settings(drive, eo);
+            let (thd, _, _) = static_harmonics(&c, curve::DRIVE_REF_U);
+            let nominal = curve::drive_thd(drive);
+            let ratio = thd / nominal;
+            line += &format!(" {drive}%: {:.2}%", 100.0 * thd);
+            // The low-order estimate reads a little high where the 3rd harmonic matters
+            // (symmetric curve, high drive); the higher-order terms lower the real THD.
+            assert!(
+                ratio > 0.9 && ratio < 1.02,
+                "EO {eo} drive {drive}: {ratio}"
+            );
+        }
+        eprintln!("static THD at u = {}: {line}", curve::DRIVE_REF_U);
     }
-    // Through the processor: 50 Hz sine peaking exactly at the ceiling, EO 0, no tilt.
-    for (drive, want) in [(30.0, 0.9), (100.0, 3.0)] {
-        let p = SaturationParams {
-            drive,
-            even_odd: 0.0,
-            tilt_db: 0.0,
-            ceiling_db: -0.1,
-            ..params()
-        };
-        let t = f64::from(db_to_lin(-0.1));
-        let x = sine(50.0, t, 96_000);
-        let (y, _, _) = run(&p, 8, &x, &x);
-        let peak = y[48_000..]
-            .iter()
-            .fold(0.0f64, |m, &v| m.max(f64::from(v).abs()));
-        let gr = -db(peak / t);
-        eprintln!("processed: drive {drive}% → GR {gr:.3} dB (want {want})");
-        assert!((gr - want).abs() < 0.05, "{gr}");
+    assert_eq!(curve::drive_to_g(0.0, 0.3), 0.0);
+    assert!(Curve::from_settings(0.0, 50.0).is_identity());
+    assert!(!Curve::from_settings(0.2, 50.0).is_identity());
+    assert!((curve::drive_thd(30.0) - 0.03 * 0.3f64.powf(1.5)).abs() < 1e-12);
+}
+
+/// Measured through the stage (8x, default tilt): THD, H2 and H3 of a coherent ~1 kHz sine.
+fn stage_harmonics(p: &SaturationParams, u: f64) -> (f64, f64, f64) {
+    const N: usize = 16_384;
+    const SETTLE: usize = 24_000;
+    let bin = 341; // ≈ 999 Hz
+    let t = f64::from(db_to_lin(p.ceiling_db));
+    let f0 = bin as f64 * f64::from(FS) / N as f64;
+    let x = sine(f0, u * t, SETTLE + N + 64);
+    let (y, _, lat) = run(p, 8, &x, &x);
+    let a = amplitudes(&y[SETTLE + lat..SETTLE + lat + N]);
+    let h = |k: usize| a[k * bin];
+    let thd = (2..=10).map(|k| h(k) * h(k)).sum::<f64>().sqrt() / h(1);
+    (thd, h(2) / h(1), h(3) / h(1))
+}
+
+/// Issue #16 acceptance: at the default Push (+14 dB) and Even/Odd, a 1 kHz sine at −14, −6
+/// and 0 dBFS (`u` = 1, 2.5 and 5) gets a 2nd harmonic at least 10 dB above the 3rd at every
+/// drive, 100% drive stays a few percent of THD, and 30% stays subtle.
+#[test]
+fn tape_harmonics_at_default_push() {
+    let push_db = f64::from(EngineParams::default().push_db);
+    let mut table = String::from("input   u     | drive:  THD      H2 dBc   H3 dBc  (H2 − H3)\n");
+    for input_dbfs in [-14.0, -6.0, 0.0] {
+        let u = 10f64.powf((input_dbfs + push_db) / 20.0);
+        for drive in [0.0f32, 10.0, 30.0, 50.0, 100.0] {
+            let p = SaturationParams { drive, ..params() };
+            let (thd, h2, h3) = stage_harmonics(&p, u);
+            table += &format!(
+                "{input_dbfs:>4} dBFS {u:.2} | {drive:>3}%: {:>7.3}%  {:>7.1}  {:>7.1}  ({:>5.1} dB)\n",
+                100.0 * thd,
+                db(h2),
+                db(h3),
+                db(h2) - db(h3)
+            );
+            if drive == 0.0 {
+                assert!(db(thd) < -120.0, "drive 0: {}", db(thd));
+                continue;
+            }
+            assert!(db(h2) - db(h3) >= 10.0, "{input_dbfs} dBFS {drive}%");
+            if drive <= 30.0 {
+                assert!(thd < 0.01, "{input_dbfs} dBFS {drive}%: {thd}");
+            }
+            if drive == 100.0 {
+                assert!(thd < 0.05, "{input_dbfs} dBFS: {thd}");
+            }
+        }
     }
+    eprintln!("1 kHz sine, Push +{push_db} dB, default Even/Odd and tilt, 8x:\n{table}");
 }
 
 /// ADAA1 returns the average of `h` between consecutive inputs. On slowly varying input that
@@ -376,28 +434,35 @@ fn even_odd_harmonics_and_dc() {
     let bin = 341; // ≈ 999 Hz
     let f0 = bin as f64 * 48_000.0 / N as f64;
     let t = f64::from(db_to_lin(-0.1));
-    let x = sine(f0, 2.0 * t, 48_000 + N + 64);
-    for (eo, check) in [(0.0, "none"), (20.0, "some"), (100.0, "some")] {
+    let x = sine(f0, 4.0 * t, 48_000 + N + 64);
+    for eo in [0.0, 20.0, 50.0, 100.0] {
         let p = SaturationParams {
             even_odd: eo,
+            drive: 100.0,
             ..params()
         };
         let (y, _, lat) = run(&p, 8, &x, &x);
         let seg = &y[48_000 + lat..48_000 + lat + N];
         let a = amplitudes(seg);
         let (h1, h2, h3) = (a[bin], a[2 * bin], a[3 * bin]);
+        let (h2, h3) = (db(h2 / h1), db(h3 / h1));
         let mean = seg.iter().map(|&v| f64::from(v)).sum::<f64>() / N as f64;
         eprintln!(
-            "EO {eo:>3}%: H2 {:.1} dBc, H3 {:.1} dBc, DC {:.1} dB re T",
-            db(h2 / h1),
-            db(h3 / h1),
+            "drive 100%, u = 4, EO {eo:>3}%: H2 {h2:.1} dBc, H3 {h3:.1} dBc, DC {:.1} dB re T",
             db(mean.abs() / t)
         );
-        assert!(db(h3 / h1) > -60.0);
-        if check == "none" {
-            assert!(db(h2 / h1) < -120.0, "{}", db(h2 / h1));
+        if eo == 0.0 {
+            assert!(h2 < -120.0, "{h2}");
+            assert!(h3 > -40.0, "{h3}");
         } else {
-            assert!(db(h2 / h1) > -50.0, "{}", db(h2 / h1));
+            assert!(h2 > -40.0, "{h2}");
+        }
+        if eo >= 50.0 {
+            // Even dominates at full drive from 50% up; the cubic term vanishes at 100%.
+            assert!(h2 - h3 > 10.0, "{h2} {h3}");
+        }
+        if eo == 100.0 {
+            assert!(h2 - h3 > 60.0, "{h2} {h3}");
         }
         assert!(db(mean.abs() / t) < -100.0, "DC {}", db(mean.abs() / t));
     }
@@ -561,7 +626,8 @@ fn transfer_curve_matches_static_saturation() {
     let x = 1.5 * t;
     assert!((transfer(x, &half) - 0.5 * (x + transfer(x, &p))).abs() < 1e-6);
     assert_eq!(SaturationParams::from(&EngineParams::default()), p);
-    assert!((curve::drive_to_g(30.0) - 0.5786).abs() < 1e-3);
+    let t50 = curve::even_odd_to_t(50.0);
+    assert!((curve::drive_to_g(30.0, t50) - 0.0085).abs() < 1e-4);
 }
 
 /// Release-mode CPU measurement: `cargo test --release -p rozkurwiator-dsp --test saturation
