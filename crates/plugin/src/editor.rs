@@ -4,7 +4,7 @@
 //! persisted fields of [`RkParams`]. The window size follows the persisted zoom: the editor
 //! sends a resize on its first frame, because `Plugin::editor` runs before the host restores
 //! the state. If the host keeps the window smaller, the editor scales down to fit
-//! ([`rozkurwiator_ui::theme::fit_zoom`]).
+//! ([`rozkurwiator_ui::theme::window_zoom`]).
 //!
 //! Display scaling (#19): hosts ask for the window size before the window exists, and
 //! nice-plug-egui 0.6.0 answers with the logical size × 1.0 until baseview reports the real
@@ -14,6 +14,14 @@
 //! Windows the initial size is given in physical pixels at the system DPI, read before the
 //! window is created; once the window has opened, nice-plug-egui keeps the size baseview
 //! reports.
+//!
+//! That guess can still be wrong (a host on a monitor with another scale, or one that ignores
+//! resizes), and then egui still sees the whole child window although the host's window
+//! clips it. So on Windows every frame reads the host window's client area that the editor
+//! window can be seen in ([`parent_visible_size`]) and the editor fits that. This only reads
+//! window sizes: resizing baseview's window to the parent (`SetWindowPos`) would also work, but
+//! baseview and nice-plug-egui would take it as a size the user chose and persist it, and a
+//! host that later grows its window would find the editor stuck at the smaller size.
 
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -196,6 +204,71 @@ fn system_scale_factor() -> Option<f64> {
     None
 }
 
+/// The part of the host's window the editor window can be seen in: the parent's client area
+/// right and below the editor window's origin, in physical pixels. Polled every frame, which is
+/// three cheap user32 calls.
+///
+/// Both sizes are in the pixels of this thread's DPI context, which is also what baseview sizes
+/// the editor window in, so the editor converts them with its own scale; the parent's DPI
+/// (`GetDpiForWindow`) is not needed, and would be wrong where it differs from the scale
+/// baseview draws at.
+#[cfg(windows)]
+fn parent_visible_size(frame: &Frame) -> Option<(f32, f32)> {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use std::ffi::c_void;
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct Rect {
+        left: i32,
+        top: i32,
+        right: i32,
+        bottom: i32,
+    }
+    #[repr(C)]
+    #[derive(Default)]
+    struct Point {
+        x: i32,
+        y: i32,
+    }
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn GetParent(hwnd: *mut c_void) -> *mut c_void;
+        fn GetClientRect(hwnd: *mut c_void, rect: *mut Rect) -> i32;
+        fn MapWindowPoints(from: *mut c_void, to: *mut c_void, points: *mut Point, n: u32) -> i32;
+    }
+
+    let handle = frame.baseview_window().window_handle().ok()?;
+    let RawWindowHandle::Win32(win32) = handle.as_raw() else {
+        return None;
+    };
+    let child = win32.hwnd.get() as *mut c_void;
+    let mut client = Rect::default();
+    let mut origin = Point::default();
+    // SAFETY: `child` is baseview's live window, and the parent of a live child window is
+    // alive too. The out pointers are valid for the calls.
+    unsafe {
+        // No parent: a standalone window, nothing clips it.
+        let parent = GetParent(child);
+        if parent.is_null() || GetClientRect(parent, &raw mut client) == 0 {
+            return None;
+        }
+        // The editor window's origin in the parent's client coordinates. It is usually 0, 0,
+        // which is also what is left in `origin` if the call fails.
+        MapWindowPoints(child, parent, &raw mut origin, 1);
+    }
+    let width = client.right - client.left.max(origin.x);
+    let height = client.bottom - client.top.max(origin.y);
+    (width > 0 && height > 0).then_some((width as f32, height as f32))
+}
+
+/// Other systems: the editor window is not known to be clipped (X11 hosts size the parent from
+/// the editor; on macOS sizes are logical).
+#[cfg(not(windows))]
+fn parent_visible_size(_frame: &Frame) -> Option<(f32, f32)> {
+    None
+}
+
 /// Creates the editor. `telemetry` is the GUI end of the bridge.
 pub fn create(
     params: Arc<RkParams>,
@@ -232,8 +305,9 @@ impl NiceEguiApp for EditorApp {
         Ok(())
     }
 
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut Frame) {
+    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut Frame) {
         let Some(gui) = &self.gui else { return };
+        self.ui.set_parent_size(parent_visible_size(frame));
         let mut host = PluginHost {
             params: &self.params,
             setter: gui.param_setter(),

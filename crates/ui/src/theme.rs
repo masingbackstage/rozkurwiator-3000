@@ -153,9 +153,97 @@ pub fn fit_zoom(requested: f32, available: (f32, f32), pixels_per_point: f32) ->
     (physical / ppp).min(requested)
 }
 
+/// The zoom the editor draws at: [`fit_zoom`] against the part of the editor window that can be
+/// seen.
+///
+/// - `child`: the editor window, in points (what egui lays out in).
+/// - `parent`: the visible part of the host's parent window, in physical pixels (the same
+///   pixels as the editor window's), or `None` if not known. The editor window is a child of
+///   the host's window and is clipped to it: on Windows baseview creates it at the display
+///   scale, so a host that sized its window before knowing the scale, or ignores the resize,
+///   shows only part of it, while egui still sees the whole child (#19).
+/// - `pixels_per_point`: the editor window's scale, which converts `parent` to points.
+pub fn window_zoom(
+    requested: f32,
+    child: (f32, f32),
+    parent: Option<(f32, f32)>,
+    pixels_per_point: f32,
+) -> f32 {
+    let ppp = if pixels_per_point.is_finite() && pixels_per_point > 0.0 {
+        pixels_per_point
+    } else {
+        1.0
+    };
+    let available = match parent {
+        Some((w, h)) if w.is_finite() && h.is_finite() && w > 0.0 && h > 0.0 => {
+            (child.0.min(w / ppp), child.1.min(h / ppp))
+        }
+        _ => child,
+    };
+    fit_zoom(requested, available, ppp)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The review case on #19: at 150 % baseview made a 1650 × 1065 child (1100 × 710 points,
+    /// which fit the requested zoom), but the host's parent is 1100 × 710 physical pixels.
+    #[test]
+    fn fits_the_visible_part_of_the_parent() {
+        let ppp = 1.5;
+        let child = (1650.0 / ppp, 1065.0 / ppp);
+        // Without the parent the child seems big enough: this was the bug.
+        assert_eq!(window_zoom(1.0, child, None, ppp), 1.0);
+        let z = window_zoom(1.0, child, Some((1100.0, 710.0)), ppp);
+        assert!((z * ppp - 1.0).abs() < 1e-6, "{z}");
+        assert!(BASE_WIDTH * z * ppp <= 1100.0 + 0.5 && BASE_HEIGHT * z * ppp <= 710.0 + 0.5);
+    }
+
+    #[test]
+    fn the_smaller_of_child_and_parent_wins() {
+        // Parent larger than the child: the child decides.
+        assert_eq!(
+            window_zoom(1.0, (1100.0, 710.0), Some((3000.0, 2000.0)), 1.0),
+            1.0
+        );
+        let small_child = window_zoom(1.0, (733.0, 473.0), Some((3000.0, 2000.0)), 1.5);
+        assert_eq!(small_child, fit_zoom(1.0, (733.0, 473.0), 1.5));
+        // Parent narrower than the child but tall enough: width-limited.
+        let z = window_zoom(1.0, (1100.0, 710.0), Some((880.0, 2000.0)), 1.0);
+        assert_eq!(z, 0.5);
+        // Parent shorter only: height-limited, 1.25 physical px per mockup px available.
+        let z = window_zoom(2.0, (2200.0, 1420.0), Some((4000.0, 887.5)), 1.0);
+        assert_eq!(z, 1.0);
+        // 125 % child at 2x zoom (2750 × 1775 physical) in a 1375 × 888 parent: 1 physical
+        // pixel per mockup pixel.
+        let ppp = 1.25;
+        let z = window_zoom(2.0, (2200.0, 1420.0), Some((1375.0, 888.0)), ppp);
+        assert!((z * ppp - 1.0).abs() < 1e-6, "{z}");
+        // A parent that fits the requested zoom changes nothing.
+        let z = window_zoom(1.5, (1100.0, 710.0), Some((1650.0, 1065.0)), 1.0);
+        assert_eq!(z, 1.0);
+        assert_eq!(
+            window_zoom(1.0, (1100.0, 710.0), Some((1650.0, 1065.0)), 1.5),
+            1.0
+        );
+    }
+
+    #[test]
+    fn bad_parent_sizes_are_ignored() {
+        let child = (1100.0, 710.0);
+        for parent in [
+            Some((0.0, 0.0)),
+            Some((f32::NAN, 500.0)),
+            Some((-5.0, 700.0)),
+        ] {
+            assert_eq!(window_zoom(1.0, child, parent, 1.0), 1.0, "{parent:?}");
+        }
+        assert_eq!(
+            window_zoom(1.0, child, Some((1100.0, 710.0)), f32::NAN),
+            1.0
+        );
+    }
 
     #[test]
     fn requested_zoom_when_it_fits() {

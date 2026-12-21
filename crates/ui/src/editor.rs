@@ -21,7 +21,7 @@ use crate::pixel::{CachedTexture, KnobSize, PixelBuf, draw_knob};
 use crate::presets::PresetStore;
 use crate::spec::{Kind, ParamId};
 use crate::state::{AbSlot, Snapshot, TARGET_CHOICES};
-use crate::theme::{self, BASE_HEIGHT, BASE_WIDTH, U, fit_zoom, snap_zoom};
+use crate::theme::{self, BASE_HEIGHT, BASE_WIDTH, U, snap_zoom, window_zoom};
 use crate::undo::{Edit, UndoHistory};
 
 /// Hint for a control that is not a parameter: name and help text.
@@ -281,6 +281,9 @@ pub struct EditorUi {
     learn: LearnStatus,
     /// The last Learn result for the hint line, and when it arrived.
     learn_note: Option<(String, f64)>,
+    /// Visible size of the host's parent window, physical pixels (see
+    /// [`set_parent_size`](Self::set_parent_size)).
+    parent_size: Option<(f32, f32)>,
 }
 
 impl EditorUi {
@@ -310,7 +313,16 @@ impl EditorUi {
             menu_anchors: [None; 3],
             learn: LearnStatus::Idle,
             learn_note: None,
+            parent_size: None,
         }
+    }
+
+    /// The part of the host's parent window the editor can be seen in, in physical pixels
+    /// (the editor window's own pixels), or `None` where that is not known. Call it before
+    /// every [`ui`](Self::ui): a host can make its window smaller than the editor's, and the
+    /// editor then scales down to fit it ([`window_zoom`](crate::theme::window_zoom)).
+    pub fn set_parent_size(&mut self, size: Option<(f32, f32)>) {
+        self.parent_size = size;
     }
 
     /// Replaces the transfer functions used by the CURVE display.
@@ -373,11 +385,16 @@ impl EditorUi {
                 z
             }
         };
-        // Draw at the requested zoom, or smaller if the window the host gave us is too small
-        // for it (#19): scaled down beats cropped.
+        // Draw at the requested zoom, or smaller if the window the host gave us, or the part
+        // of it inside the host's window, is too small for it (#19): scaled down beats cropped.
         let ppp = ui.ctx().pixels_per_point();
         let area = ui.max_rect();
-        let z = fit_zoom(requested, (area.width(), area.height()), ppp);
+        let z = window_zoom(
+            requested,
+            (area.width(), area.height()),
+            self.parent_size,
+            ppp,
+        );
         let px = Px {
             origin: area.min,
             z,
