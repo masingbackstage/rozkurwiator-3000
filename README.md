@@ -8,9 +8,9 @@ Signal chain: saturation → detail-preserving clipper → true-peak limiter.
 
 ## Status
 
-Planning. The UI mockup is in [`design/ui-mockup.html`](design/ui-mockup.html). Open it in a browser. It runs a simplified signal simulation, so the knobs, meters and displays respond.
+Planning. See [`docs/PLAN.md`](docs/PLAN.md). The UI mockup is in [`design/ui-mockup.html`](design/ui-mockup.html). Open it in a browser. It runs a simplified signal simulation, so the knobs, meters and displays respond.
 
 ## Planned stack
 
-- Rust with [nih-plug](https://github.com/robbert-vdh/nih-plug)
+- Rust with [nice-plug](https://codeberg.org/RustAudio/nice-plug), the maintained fork of nih-plug, and egui for the GUI
 - VST3 and CLAP builds for Windows and Linux
