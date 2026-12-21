@@ -13,5 +13,14 @@ crate-type = ["cdylib", "lib"]
 
 [dependencies]
 rozkurwiator-dsp.workspace = true
+rozkurwiator-ui.workspace = true
 nice-plug.workspace = true
+nice-plug-egui.workspace = true
 serde.workspace = true
+rtrb.workspace = true
+triple_buffer.workspace = true
+
+[dev-dependencies]
+# The allocator nice-plug installs in debug builds (`assert_process_allocs`); its
+# `assert_no_alloc` aborts on any allocation.
+nice-assert-no-alloc = { version = "=1.0.0", features = ["backtrace", "log"] }

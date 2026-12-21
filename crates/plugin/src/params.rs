@@ -5,7 +5,6 @@
 //!
 //! Ranges, defaults and units follow `design/ui-mockup.html`.
 
-use std::collections::BTreeMap;
 use std::sync::{Arc, RwLock};
 
 use nice_plug::prelude::*;
@@ -15,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use crate::format::{s2v, v2s};
 
 /// Default target loudness for the meters and Learn, LUFS.
-pub const DEFAULT_TARGET_LUFS: f32 = -4.0;
+pub use rozkurwiator_ui::state::DEFAULT_TARGET_LUFS;
 
 /// Oversampling choice shown to the user. Relative to 48 kHz, see
 /// [`Oversampling::effective_factor`].
@@ -82,29 +81,8 @@ impl From<DitherChoice> for DitherMode {
     }
 }
 
-/// Which A/B slot is active.
-#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum AbSlot {
-    /// Slot A.
-    #[default]
-    A,
-    /// Slot B.
-    B,
-}
-
-/// Parameter values of one A/B slot: parameter ID → normalized value.
-pub type ParamSnapshot = BTreeMap<String, f32>;
-
-/// A/B comparison state. Slots are empty until the user switches or copies (M5).
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Default)]
-pub struct AbState {
-    /// The slot the live parameters belong to.
-    pub active: AbSlot,
-    /// Stored snapshot for slot A.
-    pub a: Option<ParamSnapshot>,
-    /// Stored snapshot for slot B.
-    pub b: Option<ParamSnapshot>,
-}
+// A/B slots are edited by the editor, so their types live in the ui crate.
+pub use rozkurwiator_ui::{AbSlot, AbState, ParamSnapshot};
 
 /// Editor window size in logical pixels.
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]

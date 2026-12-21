@@ -35,14 +35,14 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      # M0 needs no system libraries to build. xvfb is for pluginval. The egui editor (M6)
-      # will add: pkg-config libgl-dev libx11-xcb-dev libxcb1-dev libxcb-dri2-0-dev
-      # libxcb-icccm4-dev libxcursor-dev libxkbcommon-dev libxcb-shape0-dev libxcb-xfixes0-dev
+      # X11/OpenGL headers for the egui editor (baseview), xvfb for pluginval.
       - name: Install Linux packages
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends xvfb
+          sudo apt-get install -y --no-install-recommends xvfb pkg-config libgl-dev \
+            libx11-xcb-dev libxcb1-dev libxcb-dri2-0-dev libxcb-icccm4-dev libxcursor-dev \
+            libxkbcommon-dev libxcb-shape0-dev libxcb-xfixes0-dev
 
       - name: Install toolchain (rust-toolchain.toml)
         run: |

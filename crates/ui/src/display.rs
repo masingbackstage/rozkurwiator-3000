@@ -1,0 +1,419 @@
+//! The HISTORY, SCOPE and CURVE displays, drawn into an art-resolution [`PixelBuf`].
+//!
+//! Ported from the mockup's `drawHist`, `drawScope` and `drawCurve`.
+
+use egui::Color32;
+
+use crate::curve::{CurveParams, Transfer};
+use crate::host::{HistoryFrame, ScopeSnapshot};
+use crate::pixel::{PixelBuf, text_width};
+use crate::theme;
+
+/// Which display tab is shown.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Tab {
+    /// Scrolling peak and gain-reduction history.
+    #[default]
+    History,
+    /// Waveform snapshot around a transient.
+    Scope,
+    /// Static transfer curve.
+    Curve,
+}
+
+/// One column of the history display.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HistoryColumn {
+    /// Peak of the input after Push, dBFS.
+    pub pushed_peak_db: f32,
+    /// Output peak, dBFS.
+    pub out_peak_db: f32,
+    /// Clipper gain reduction, dB.
+    pub clip_gr_db: f32,
+    /// Limiter gain reduction, dB.
+    pub lim_gr_db: f32,
+    /// Short-term loudness, LUFS (NaN if unknown).
+    pub short_term_lufs: f32,
+}
+
+impl Default for HistoryColumn {
+    fn default() -> Self {
+        Self {
+            pushed_peak_db: -120.0,
+            out_peak_db: -120.0,
+            clip_gr_db: 0.0,
+            lim_gr_db: 0.0,
+            short_term_lufs: f32::NAN,
+        }
+    }
+}
+
+impl HistoryColumn {
+    fn merge(&mut self, f: &HistoryFrame) {
+        self.pushed_peak_db = self.pushed_peak_db.max(f.pushed_peak_db);
+        self.out_peak_db = self.out_peak_db.max(f.out_peak_db);
+        self.clip_gr_db = self.clip_gr_db.max(f.clip_gr_db);
+        self.lim_gr_db = self.lim_gr_db.max(f.lim_gr_db);
+        if f.short_term_lufs.is_finite() {
+            self.short_term_lufs = f.short_term_lufs;
+        }
+    }
+}
+
+/// Columns kept; more than the display is wide at any zoom.
+pub const HISTORY_COLUMNS: usize = 512;
+
+/// Ring of history columns. Each column covers [`History::COLUMN_SECONDS`] of audio, so the
+/// scroll speed does not depend on the sample rate or the host's block size.
+#[derive(Debug, Clone)]
+pub struct History {
+    columns: Vec<HistoryColumn>,
+    /// Number of finished columns ever written.
+    written: usize,
+    current: HistoryColumn,
+    current_samples: u32,
+}
+
+impl Default for History {
+    fn default() -> Self {
+        Self {
+            columns: vec![HistoryColumn::default(); HISTORY_COLUMNS],
+            written: 0,
+            current: HistoryColumn::default(),
+            current_samples: 0,
+        }
+    }
+}
+
+impl History {
+    /// Audio time per display column, seconds (the mockup's 2 × 800 samples at 48 kHz).
+    pub const COLUMN_SECONDS: f32 = 1600.0 / 48000.0;
+
+    /// Adds a frame from the audio thread.
+    pub fn push(&mut self, frame: &HistoryFrame, sample_rate: f32) {
+        self.current.merge(frame);
+        self.current_samples = self.current_samples.saturating_add(frame.samples);
+        let per_column = (Self::COLUMN_SECONDS * sample_rate.max(1.0)).max(1.0) as u32;
+        if self.current_samples >= per_column {
+            let short_term = self.current.short_term_lufs;
+            self.columns[self.written % HISTORY_COLUMNS] = self.current;
+            self.written += 1;
+            self.current = HistoryColumn {
+                short_term_lufs: short_term,
+                ..HistoryColumn::default()
+            };
+            self.current_samples = 0;
+        }
+    }
+
+    /// Number of finished columns available (at most [`HISTORY_COLUMNS`]).
+    pub fn len(&self) -> usize {
+        self.written.min(HISTORY_COLUMNS)
+    }
+
+    /// Whether no column was finished yet.
+    pub fn is_empty(&self) -> bool {
+        self.written == 0
+    }
+
+    /// The `age`-th newest column (0 = newest).
+    pub fn newest(&self, age: usize) -> Option<&HistoryColumn> {
+        (age < self.len()).then(|| &self.columns[(self.written - 1 - age) % HISTORY_COLUMNS])
+    }
+
+    /// Forgets everything.
+    pub fn clear(&mut self) {
+        *self = Self::default();
+    }
+}
+
+fn shade(alpha: f32) -> Color32 {
+    Color32::from_black_alpha((alpha * 255.0).round() as u8)
+}
+
+/// Draws the history display (the mockup's `drawHist`).
+pub fn draw_history(buf: &mut PixelBuf, history: &History, ceiling_db: f32) {
+    let (w, h) = (buf.width() as f32, buf.height() as f32);
+    buf.clear(theme::WELL);
+    let top = 18.0;
+    let (lo, hi) = (-30.0_f32, 12.0_f32);
+    let span = h - top - 1.0;
+    let y = |db: f32| (top + (1.0 - (db.clamp(lo, hi) - lo) / (hi - lo)) * span).round();
+    let cols = (buf.width()).min(history.len());
+    for i in 0..cols {
+        let Some(col) = history.newest(i) else { break };
+        let x = w - 1.0 - i as f32;
+        let yi = y(col.pushed_peak_db);
+        let yo = y(col.out_peak_db);
+        buf.rect(x, yi, 1.0, h - yi, theme::CV_HIST_IN);
+        buf.rect(x, yo, 1.0, h - yo, theme::CV_HIST_OUT);
+        let lane = |gr: f32| ((gr / 8.0).clamp(0.0, 1.0) * 7.0).round();
+        let (ch, lh) = (lane(col.clip_gr_db), lane(col.lim_gr_db));
+        if ch > 0.0 {
+            buf.rect(x, 1.0, 1.0, ch, theme::CLIP);
+        }
+        if lh > 0.0 {
+            buf.rect(x, 9.0, 1.0, lh, theme::LIM);
+        }
+    }
+    buf.rect(0.0, 17.0, w, 1.0, theme::CV_LANE_SEP);
+    for (db, label) in [
+        (6.0, "+6"),
+        (0.0, "0"),
+        (-6.0, "-6"),
+        (-12.0, "-12"),
+        (-18.0, "-18"),
+    ] {
+        buf.hdash(y(db), shade(0.45), 1, 1);
+        buf.text(label, 2.0, y(db) - 6.0, theme::CV_LABEL, Some(theme::WELL));
+    }
+    buf.hdash(y(ceiling_db), theme::LIM, 3, 2);
+    buf.text(
+        "CLIP",
+        w - text_width("CLIP") - 2.0,
+        2.0,
+        theme::CV_LABEL,
+        Some(theme::WELL),
+    );
+    buf.text(
+        "LIM",
+        w - text_width("LIM") - 2.0,
+        10.0,
+        theme::CV_LABEL,
+        Some(theme::WELL),
+    );
+}
+
+/// Min and max row of `samples` mapped through `map` over display column `x` of `width`.
+fn column_span(samples: &[f32], x: usize, width: usize, map: impl Fn(f32) -> f32) -> (f32, f32) {
+    let n = samples.len();
+    if n == 0 {
+        let v = map(0.0).round();
+        return (v, v);
+    }
+    let a = x * n / width;
+    let b = ((x + 1) * n / width).max(a + 1);
+    let (mut lo, mut hi) = (f32::INFINITY, f32::NEG_INFINITY);
+    for &s in &samples[a.min(n - 1)..b.min(n)] {
+        let v = map(s);
+        lo = lo.min(v);
+        hi = hi.max(v);
+    }
+    (lo.round(), hi.round())
+}
+
+/// Draws the scope display (the mockup's `drawScope`): input after Push in grey, output in white
+/// (yellow in delta mode), the ceiling as dashed lines.
+pub fn draw_scope(buf: &mut PixelBuf, scope: &ScopeSnapshot, ceiling_db: f32, delta: bool) {
+    let (wu, w, h) = (buf.width(), buf.width() as f32, buf.height() as f32);
+    buf.clear(theme::WELL);
+    let ceil = 10f32.powf(ceiling_db / 20.0);
+    let sc = 1.7 * ceil;
+    let mid = (h / 2.0).floor();
+    let yy = |v: f32| mid - v.clamp(-sc * 1.1, sc * 1.1) / sc * (h / 2.0 - 4.0);
+    buf.hdash(mid, theme::CV_ZERO, 1, 1);
+    buf.hdash(yy(ceil).round(), theme::LIM, 3, 2);
+    buf.hdash(yy(-ceil).round(), theme::LIM, 3, 2);
+
+    let mut trace = |samples: &[f32], color: Color32| {
+        let mut prev: Option<(f32, f32)> = None;
+        for x in 0..wu {
+            let span = column_span(samples, x, wu, yy);
+            let (mut a, mut b) = span;
+            if let Some((pa, pb)) = prev {
+                a = a.min(pb);
+                b = b.max(pa);
+            }
+            buf.rect(x as f32, a, 1.0, b - a + 1.0, color);
+            prev = Some(span);
+        }
+    };
+    if !delta {
+        trace(scope.input(), theme::CV_SCOPE_IN);
+    }
+    trace(
+        scope.output(),
+        if delta {
+            theme::DELTA
+        } else {
+            theme::CV_SCOPE_OUT
+        },
+    );
+    buf.text(
+        "25 MS",
+        w - text_width("25 MS") - 2.0,
+        h - 7.0,
+        theme::CV_LABEL,
+        Some(theme::WELL),
+    );
+}
+
+/// Draws the transfer curve (the mockup's `drawCurve`).
+pub fn draw_curve(buf: &mut PixelBuf, params: &CurveParams, transfer: &Transfer) {
+    let (wu, w, h) = (buf.width(), buf.width() as f32, buf.height() as f32);
+    buf.clear(theme::WELL);
+    let (xm, ym) = (3.0_f32, 1.5_f32);
+    let (cx, cy) = ((w / 2.0).floor(), (h / 2.0).floor());
+    let x_of = |v: f32| cx + v / xm * (w / 2.0 - 4.0);
+    let y_of = |v: f32| cy - v / ym * (h / 2.0 - 4.0);
+    let x_inv = |px: f32| (px - cx) / (w / 2.0 - 4.0) * xm;
+
+    let mut v = -xm;
+    while v <= xm + 1e-4 {
+        let x = x_of(v).round();
+        let mut yy = 0.0;
+        while yy < h {
+            buf.rect(x, yy, 1.0, 1.0, theme::CV_GRID);
+            yy += 2.0;
+        }
+        v += 0.5;
+    }
+    let mut v = -1.5_f32;
+    while v <= 1.5 + 1e-4 {
+        buf.hdash(y_of(v), theme::CV_GRID, 1, 1);
+        v += 0.5;
+    }
+    buf.rect(0.0, cy, w, 1.0, theme::CV_AXIS);
+    buf.rect(cx, 0.0, 1.0, h, theme::CV_AXIS);
+    let mut x = 0.0;
+    while x < w {
+        let yv = y_of(x_inv(x)).round();
+        if yv >= 0.0 && yv < h {
+            buf.rect(x, yv, 1.0, 1.0, theme::CV_IDENTITY);
+        }
+        x += 2.0;
+    }
+
+    let ceil = params.ceiling();
+    let sat = |x: f32| (transfer.saturation)(x, params);
+    let chain = |x: f32| transfer.chain(x, params);
+    let mut plot = |f: &dyn Fn(f32) -> f32, color: Color32| {
+        let mut prev: Option<f32> = None;
+        for x in 0..wu {
+            let v = y_of(f(x_inv(x as f32) * ceil) / ceil).round();
+            let (mut a, mut b) = (v, v);
+            if let Some(p) = prev {
+                a = v.min(p + if p < v { 1.0 } else { 0.0 });
+                b = v.max(p - if p > v { 1.0 } else { 0.0 });
+            }
+            let (a, b) = (a.clamp(-1.0, h), b.clamp(-1.0, h));
+            if b >= 0.0 && a < h {
+                buf.rect(x as f32, a, 1.0, b - a + 1.0, color);
+            }
+            prev = Some(v);
+        }
+    };
+    plot(&sat, theme::SAT);
+    plot(&chain, theme::CLIP);
+    buf.hdash(y_of(1.0), theme::LIM, 3, 2);
+    buf.hdash(y_of(-1.0), theme::LIM, 3, 2);
+    buf.text(
+        "CEILING",
+        2.0,
+        y_of(1.0).round() - 7.0,
+        theme::LIM,
+        Some(theme::WELL),
+    );
+    buf.text(
+        "CLIPPER",
+        w - text_width("CLIPPER") - 2.0,
+        y_of(chain(xm * ceil) / ceil).round() + 3.0,
+        theme::CLIP,
+        Some(theme::WELL),
+    );
+    let mut xs = xm;
+    for i in 0..=200 {
+        let xi = i as f32 / 200.0 * xm;
+        if sat(xi * ceil) / ceil >= 1.35 {
+            xs = xi;
+            break;
+        }
+    }
+    buf.text(
+        "SAT",
+        (w - 20.0).min(x_of(xs).round() + 4.0),
+        y_of((sat(xs * ceil) / ceil).min(1.35)).round() + 1.0,
+        theme::SAT,
+        Some(theme::WELL),
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn frame(samples: u32, peak: f32) -> HistoryFrame {
+        HistoryFrame {
+            samples,
+            pushed_peak_db: peak,
+            out_peak_db: peak - 3.0,
+            clip_gr_db: 1.0,
+            lim_gr_db: 0.5,
+            short_term_lufs: f32::NAN,
+        }
+    }
+
+    #[test]
+    fn history_aggregates_frames_into_columns() {
+        let mut h = History::default();
+        // 1600 samples per column at 48 kHz: 256-sample frames, the 7th finishes a column.
+        for i in 0..6 {
+            h.push(&frame(256, -10.0 + i as f32), 48000.0);
+        }
+        assert!(h.is_empty());
+        h.push(&frame(256, -20.0), 48000.0);
+        assert_eq!(h.len(), 1);
+        let col = h.newest(0).unwrap();
+        assert_eq!(col.pushed_peak_db, -5.0);
+        assert_eq!(col.out_peak_db, -8.0);
+        assert!(h.newest(1).is_none());
+    }
+
+    #[test]
+    fn history_wraps() {
+        let mut h = History::default();
+        for i in 0..(HISTORY_COLUMNS + 10) {
+            h.push(&frame(4000, i as f32), 48000.0);
+        }
+        assert_eq!(h.len(), HISTORY_COLUMNS);
+        assert_eq!(
+            h.newest(0).unwrap().pushed_peak_db,
+            (HISTORY_COLUMNS + 9) as f32
+        );
+    }
+
+    #[test]
+    fn displays_draw_without_panicking() {
+        let mut buf = PixelBuf::new(394, 197);
+        let mut h = History::default();
+        for i in 0..1000 {
+            h.push(&frame(800, (i % 40) as f32 - 30.0), 48000.0);
+        }
+        draw_history(&mut buf, &h, -0.1);
+        let mut scope = ScopeSnapshot {
+            len: 1200,
+            ..ScopeSnapshot::default()
+        };
+        for i in 0..1200 {
+            scope.input[i] = (i as f32 * 0.05).sin() * 1.5;
+            scope.output[i] = scope.input[i].clamp(-0.98, 0.98);
+        }
+        draw_scope(&mut buf, &scope, -0.1, false);
+        draw_scope(&mut buf, &ScopeSnapshot::default(), -0.1, true);
+        let params = CurveParams {
+            ceiling_db: -0.1,
+            sat_on: true,
+            sat_amount: 30.0,
+            sat_character: 20.0,
+            sat_mix: 100.0,
+            clip_on: true,
+            clip_shape: 75.0,
+            clip_symmetry: 0.0,
+        };
+        draw_curve(&mut buf, &params, &Transfer::default());
+        // Tiny buffers must not panic either.
+        let mut tiny = PixelBuf::new(2, 2);
+        draw_history(&mut tiny, &h, 0.0);
+        draw_curve(&mut tiny, &params, &Transfer::default());
+    }
+}

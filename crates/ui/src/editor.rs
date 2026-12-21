@@ -1,0 +1,1834 @@
+//! The editor: layout, widgets and interaction, reproducing `design/ui-mockup.html`.
+//!
+//! Coordinates below are mockup CSS pixels at 100% zoom (the mockup's `.plugin` box is
+//! 1100 × 710 with the hint line filled). [`Px`] scales them by the zoom factor and snaps to
+//! whole pixels. Flat parts (panels, buttons, meters, text) are egui rectangles and Silkscreen
+//! text; knobs and the display are art-resolution pixel buffers shown as nearest-neighbour
+//! textures.
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+
+use egui::{
+    Color32, Context, CursorIcon, Event, FontId, Id, Key, Modifiers, Painter, Pos2, Rect, Response,
+    Sense, Ui, ViewportCommand, pos2, vec2,
+};
+
+use crate::curve::{CurveParams, Transfer};
+use crate::display::{self, History, Tab};
+use crate::host::{MeterReadout, ParamHost, ScopeSnapshot, TelemetrySource};
+use crate::pixel::{CachedTexture, KnobSize, PixelBuf, draw_knob};
+use crate::presets::PresetStore;
+use crate::spec::{Kind, ParamId};
+use crate::state::{AbSlot, Snapshot, TARGET_CHOICES};
+use crate::theme::{self, BASE_HEIGHT, BASE_WIDTH, U, snap_zoom};
+use crate::undo::{Edit, UndoHistory};
+
+/// Hint for a control that is not a parameter: name and help text.
+type Hint = (&'static str, &'static str);
+
+const HINT_LEARN: Hint = (
+    "LEARN",
+    "Listens for a few seconds and sets Push to reach the target loudness.",
+);
+const HINT_LEARN_TODO: Hint = (
+    "LEARN",
+    "Listens for a few seconds and sets Push to reach the target loudness. Not available yet.",
+);
+const HINT_AB: Hint = ("A/B", "Two settings slots for comparison.");
+const HINT_COPY: Hint = ("COPY", "Copies the current slot to the other one.");
+const HINT_PRESET: Hint = ("PRESET", "Factory and user presets.");
+const HINT_SAVE: Hint = ("SAVE", "Saves the current settings as a user preset.");
+const HINT_UNDO: Hint = ("UNDO", "Undo the last change.");
+const HINT_REDO: Hint = ("REDO", "Redo the last undone change.");
+const HINT_RESIZE: Hint = (
+    "RESIZE",
+    "Drag to resize the window. Double-click resets to 100%.",
+);
+const HINT_TARGET: Hint = (
+    "TARGET LOUDNESS",
+    "Target loudness for the meters and Learn.",
+);
+const HINT_RESET: Hint = ("RESET", "Resets integrated loudness and true peak.");
+const HINT_LATENCY: Hint = (
+    "LATENCY",
+    "Latency reported to the host. The host compensates for it.",
+);
+const HINT_TAB_HIST: Hint = (
+    "HISTORY",
+    "Peak history. Red is what the clipper removed. The top lanes show clipper and limiter gain reduction.",
+);
+const HINT_TAB_SCOPE: Hint = (
+    "SCOPE",
+    "Waveform around a kick hit. Gray is the input after Push, white is the output.",
+);
+const HINT_TAB_CURVE: Hint = (
+    "CURVE",
+    "Transfer curve of saturation and clipper. Blue lines mark the ceiling.",
+);
+const HINT_M_IN: Hint = ("IN", "Input peak level.");
+const HINT_M_OUT: Hint = ("OUT", "Output peak level.");
+const HINT_M_CLIP: Hint = ("CLP", "Clipper gain reduction.");
+const HINT_M_LIM: Hint = ("LIM", "Limiter gain reduction.");
+
+/// Mockup-pixel to screen mapping for one frame.
+#[derive(Debug, Clone, Copy)]
+struct Px {
+    origin: Pos2,
+    z: f32,
+}
+
+impl Px {
+    fn x(&self, x: f32) -> f32 {
+        (self.origin.x + x * self.z).round()
+    }
+
+    fn y(&self, y: f32) -> f32 {
+        (self.origin.y + y * self.z).round()
+    }
+
+    fn rect(&self, x: f32, y: f32, w: f32, h: f32) -> Rect {
+        Rect::from_min_max(
+            pos2(self.x(x), self.y(y)),
+            pos2(self.x(x + w), self.y(y + h)),
+        )
+    }
+
+    fn font(&self, size: f32) -> FontId {
+        FontId::proportional(size * self.z)
+    }
+}
+
+/// Where the cap top of Silkscreen sits below the top of a CSS line box, as a fraction of the
+/// font size (8 px text: cap rows 2–6 of the 8-pixel line).
+const CAP_TOP: f32 = 0.25;
+
+/// Text helpers on a painter.
+struct Draw<'a> {
+    painter: &'a Painter,
+    px: Px,
+}
+
+impl Draw<'_> {
+    fn fill(&self, x: f32, y: f32, w: f32, h: f32, color: Color32) {
+        self.painter
+            .rect_filled(self.px.rect(x, y, w, h), 0.0, color);
+    }
+
+    /// A box with a `border`-wide outline in `edge` and a `fill` inside (CSS border-box).
+    #[allow(clippy::too_many_arguments)] // a rectangle plus its style, mirroring the CSS
+    fn boxed(&self, x: f32, y: f32, w: f32, h: f32, border: f32, edge: Color32, fill: Color32) {
+        self.fill(x, y, w, h, edge);
+        self.fill(
+            x + border,
+            y + border,
+            w - 2.0 * border,
+            h - 2.0 * border,
+            fill,
+        );
+    }
+
+    /// Width of `text` at `size` in mockup pixels.
+    fn text_width(&self, text: &str, size: f32) -> f32 {
+        let galley =
+            self.painter
+                .layout_no_wrap(text.to_owned(), self.px.font(size), Color32::WHITE);
+        galley.size().x / self.px.z
+    }
+
+    /// Draws `text` with the CSS line box's top-left at (x, y). Returns the width.
+    fn text(&self, x: f32, y: f32, text: &str, size: f32, color: Color32) -> f32 {
+        let galley = self
+            .painter
+            .layout_no_wrap(text.to_owned(), self.px.font(size), color);
+        let width = galley.size().x / self.px.z;
+        let ascent = galley
+            .rows
+            .first()
+            .map(|r| r.row.glyphs.first().map_or(0.0, |g| g.font_ascent))
+            .unwrap_or(0.0);
+        // Put the baseline where the cap bottom of a CSS line box would be: cap top at
+        // CAP_TOP × size, cap height 5/8 × size.
+        let baseline = self.px.y(y + size * (CAP_TOP + 0.625));
+        let top = baseline - ascent;
+        self.painter
+            .galley(pos2(self.px.x(x), top.round()), galley, color);
+        width
+    }
+
+    fn text_centered(&self, cx: f32, y: f32, text: &str, size: f32, color: Color32) {
+        let w = self.text_width(text, size);
+        self.text((cx - w / 2.0).round(), y, text, size, color);
+    }
+
+    fn text_right(&self, right: f32, y: f32, text: &str, size: f32, color: Color32) {
+        let w = self.text_width(text, size);
+        self.text(right - w, y, text, size, color);
+    }
+}
+
+/// Button look.
+#[derive(Debug, Clone, Copy)]
+struct Look {
+    /// Lit with this colour.
+    on: Option<Color32>,
+    enabled: bool,
+}
+
+impl Look {
+    const PLAIN: Look = Look {
+        on: None,
+        enabled: true,
+    };
+
+    fn lit(on: bool, color: Color32) -> Look {
+        Look {
+            on: on.then_some(color),
+            enabled: true,
+        }
+    }
+}
+
+/// Which dropdown is open.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Menu {
+    Preset,
+    Target,
+    Dither,
+}
+
+/// Displayed meter values with hold and decay.
+#[derive(Debug, Clone, Copy)]
+struct MeterDisplay {
+    in_db: f32,
+    out_db: f32,
+    in_hold: f32,
+    out_hold: f32,
+    clip: f32,
+    lim: f32,
+    readout: MeterReadout,
+}
+
+impl Default for MeterDisplay {
+    fn default() -> Self {
+        Self {
+            in_db: -120.0,
+            out_db: -120.0,
+            in_hold: -120.0,
+            out_hold: -120.0,
+            clip: 0.0,
+            lim: 0.0,
+            readout: MeterReadout::default(),
+        }
+    }
+}
+
+impl MeterDisplay {
+    fn update(&mut self, r: MeterReadout, dt: f32) {
+        let or_floor = |v: f32| if v.is_finite() { v } else { -120.0 };
+        let chunks = dt / (800.0 / 48000.0); // the mockup decays once per 800-sample chunk
+        self.in_db = or_floor(r.in_peak_db).max(self.in_db - 30.0 * dt);
+        self.out_db = or_floor(r.out_peak_db).max(self.out_db - 30.0 * dt);
+        self.in_hold = self.in_db.max(self.in_hold - 0.25 * chunks);
+        self.out_hold = self.out_db.max(self.out_hold - 0.25 * chunks);
+        let decay = 0.9_f32.powf(chunks);
+        self.clip = r.clip_gr_db.max(0.0).max(self.clip * decay);
+        self.lim = r.lim_gr_db.max(0.0).max(self.lim * decay);
+        self.readout = r;
+    }
+}
+
+/// A knob's texture and the state it was drawn with.
+struct KnobCache {
+    buf: PixelBuf,
+    texture: CachedTexture,
+    drawn: Option<(u32, bool)>,
+}
+
+/// The whole editor. Create once per plugin instance; it survives closing the window.
+pub struct EditorUi {
+    tab: Tab,
+    hint: Option<(String, String)>,
+    undo: UndoHistory,
+    presets: PresetStore,
+    menu: Option<Menu>,
+    knobs: HashMap<ParamId, KnobCache>,
+    display_buf: PixelBuf,
+    display_tex: CachedTexture,
+    history: History,
+    scope: ScopeSnapshot,
+    meters: MeterDisplay,
+    transfer: Transfer,
+    last_time: Option<f64>,
+    zoom: Option<f32>,
+    grip_start: Option<(f32, f32)>,
+    drag_value: Option<(ParamId, f32)>,
+    menu_anchors: [Option<Rect>; 3],
+}
+
+impl EditorUi {
+    /// Base window size at 100% zoom, logical pixels.
+    pub const BASE_SIZE: (f32, f32) = (BASE_WIDTH, BASE_HEIGHT);
+
+    /// A new editor. `preset_dir` is the user preset folder
+    /// (usually [`presets::default_user_dir`](crate::presets::default_user_dir)).
+    pub fn new(preset_dir: Option<PathBuf>) -> Self {
+        Self {
+            tab: Tab::History,
+            hint: None,
+            undo: UndoHistory::new(),
+            presets: PresetStore::new(preset_dir),
+            menu: None,
+            knobs: HashMap::new(),
+            display_buf: PixelBuf::new(1, 1),
+            display_tex: CachedTexture::new("rk-display"),
+            history: History::default(),
+            scope: ScopeSnapshot::default(),
+            meters: MeterDisplay::default(),
+            transfer: Transfer::default(),
+            last_time: None,
+            zoom: None,
+            grip_start: None,
+            drag_value: None,
+            menu_anchors: [None; 3],
+        }
+    }
+
+    /// Replaces the transfer functions used by the CURVE display.
+    pub fn set_transfer(&mut self, transfer: Transfer) {
+        self.transfer = transfer;
+    }
+
+    /// Shows `tab` in the display.
+    pub fn set_tab(&mut self, tab: Tab) {
+        self.tab = tab;
+    }
+
+    /// One-time egui setup when a window opens: fonts and crisp tessellation.
+    pub fn setup(&mut self, ctx: &Context) {
+        // Textures belong to the previous window's context.
+        self.closed();
+        ctx.set_fonts(crate::fonts::definitions());
+        ctx.tessellation_options_mut(|o| {
+            o.feathering = false;
+            o.round_text_to_pixels = true;
+        });
+        // Re-read the persisted zoom and rescan presets each time the window opens.
+        self.zoom = None;
+        self.presets.reload();
+    }
+
+    /// Releases textures when the window closes.
+    pub fn closed(&mut self) {
+        self.display_tex.clear();
+        self.knobs.clear();
+        self.menu = None;
+        self.drag_value = None;
+        self.grip_start = None;
+    }
+
+    /// Sets the hint line text, as when the pointer is over a control.
+    pub fn set_hint(&mut self, name: &str, text: &str) {
+        self.hint = Some((name.to_owned(), text.to_owned()));
+    }
+
+    /// Draws one frame and handles input.
+    pub fn ui(
+        &mut self,
+        ui: &mut Ui,
+        host: &mut dyn ParamHost,
+        telemetry: &mut dyn TelemetrySource,
+    ) {
+        let now = ui.input(|i| i.time);
+        let dt = self
+            .last_time
+            .map_or(1.0 / 60.0, |t| (now - t).clamp(0.0, 0.5) as f32);
+        self.last_time = Some(now);
+
+        // Zoom: on the first frame after opening, apply the persisted zoom to the window.
+        let z = match self.zoom {
+            Some(z) => z,
+            None => {
+                let z = snap_zoom(host.zoom());
+                self.apply_zoom(ui, host, z);
+                z
+            }
+        };
+        let px = Px {
+            origin: ui.max_rect().min,
+            z,
+        };
+
+        // Telemetry.
+        let sample_rate = telemetry.sample_rate().unwrap_or(48000.0);
+        let history = &mut self.history;
+        telemetry.drain_history(&mut |frame| history.push(&frame, sample_rate));
+        if let Some(scope) = telemetry.new_scope() {
+            self.scope.clone_from(scope);
+        }
+        self.meters.update(telemetry.read_meters(), dt);
+
+        self.keyboard(ui, host, now);
+
+        let painter = ui.painter().clone();
+        let draw = Draw {
+            painter: &painter,
+            px,
+        };
+        // Everything outside the plugin box (if the window is larger) and the box itself.
+        painter.rect_filled(ui.max_rect(), 0.0, theme::EDGE);
+        draw.boxed(
+            0.0,
+            0.0,
+            BASE_WIDTH,
+            BASE_HEIGHT,
+            2.0,
+            theme::EDGE,
+            theme::BG,
+        );
+
+        self.header(ui, &draw, host, now);
+        self.left_panel(ui, &draw, host, telemetry, now);
+        self.display_panel(ui, &draw, host);
+        self.meter_panel(ui, &draw, host, telemetry);
+        self.modules(ui, &draw, host, now);
+        self.footer(ui, &draw, host, telemetry, now);
+        self.grip(ui, &draw, host);
+        self.hint_line(ui, &draw);
+        self.menus(ui, px, host, now);
+
+        // Meters move continuously.
+        ui.ctx().request_repaint();
+    }
+
+    // ----------------------------------------------------------------------------------------
+    // Shared widgets
+
+    fn set_hint_pair(&mut self, (name, text): Hint) {
+        self.hint = Some((name.to_owned(), text.to_owned()));
+    }
+
+    fn param_hint(&mut self, id: ParamId, name: &str) {
+        self.hint = Some((name.to_owned(), id.spec().hint.to_owned()));
+    }
+
+    fn interact(
+        &self,
+        ui: &Ui,
+        draw: &Draw,
+        id: &str,
+        rect: (f32, f32, f32, f32),
+        sense: Sense,
+    ) -> Response {
+        let r = draw.px.rect(rect.0, rect.1, rect.2, rect.3);
+        ui.interact(r, Id::unique(("rk", id)), sense)
+    }
+
+    /// A `.btn`: 2-px outline, 4/6 padding, upper-case 8-px label.
+    fn button(
+        &mut self,
+        ui: &Ui,
+        draw: &Draw,
+        key: &str,
+        (x, y, w, h): (f32, f32, f32, f32),
+        label: &str,
+        look: Look,
+    ) -> Response {
+        let sense = if look.enabled {
+            Sense::click()
+        } else {
+            Sense::hover()
+        };
+        let resp = self.interact(ui, draw, key, (x, y, w, h), sense);
+        let fill = match look.on {
+            Some(c) if look.enabled => c,
+            _ if !look.enabled => theme::BTN_DISABLED,
+            _ if resp.hovered() => theme::BTN_HOVER,
+            _ => theme::BTN,
+        };
+        let text = if !look.enabled {
+            theme::FAINT
+        } else if look.on.is_some() {
+            theme::BTN_ON_TEXT
+        } else {
+            theme::TEXT
+        };
+        draw.boxed(x, y, w, h, 2.0, theme::EDGE, fill);
+        draw.text_centered(
+            x + w / 2.0,
+            y + (h - 8.0) / 2.0,
+            &label.to_uppercase(),
+            8.0,
+            text,
+        );
+        if look.enabled && resp.hovered() {
+            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+        }
+        resp
+    }
+
+    /// Button width for `label` with the standard 6-px side padding.
+    fn button_width(draw: &Draw, label: &str) -> f32 {
+        draw.text_width(&label.to_uppercase(), 8.0) + 16.0
+    }
+
+    /// A `<select>`: dark face, arrow icon at the right.
+    #[allow(clippy::too_many_arguments)]
+    fn select(
+        &mut self,
+        ui: &Ui,
+        draw: &Draw,
+        key: &str,
+        (x, y, w, h): (f32, f32, f32, f32),
+        border: f32,
+        pad_left: f32,
+        text: &str,
+    ) -> Response {
+        let resp = self.interact(ui, draw, key, (x, y, w, h), Sense::click());
+        let fill = if resp.hovered() {
+            theme::BTN_HOVER
+        } else {
+            theme::SELECT
+        };
+        draw.boxed(x, y, w, h, border, theme::EDGE, fill);
+        draw.text(
+            x + border + pad_left,
+            y + (h - 8.0) / 2.0,
+            text,
+            8.0,
+            theme::TEXT,
+        );
+        // 10 × 6 arrow, 4 px from the right padding edge.
+        let ax = x + w - border - 4.0 - 10.0;
+        let ay = (y + (h - 6.0) / 2.0).round();
+        draw.fill(ax, ay, 10.0, 2.0, theme::SELECT_ARROW);
+        draw.fill(ax + 2.0, ay + 2.0, 6.0, 2.0, theme::SELECT_ARROW);
+        draw.fill(ax + 4.0, ay + 4.0, 2.0, 2.0, theme::SELECT_ARROW);
+        if resp.hovered() {
+            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+        }
+        resp
+    }
+
+    /// Toggles a boolean parameter as one gesture, with undo where applicable.
+    fn toggle_param(&mut self, host: &mut dyn ParamHost, id: ParamId, now: f64) {
+        let before = host.normalized(id);
+        let after = if ParamId::is_on(before) { 0.0 } else { 1.0 };
+        self.set_param(host, id, after, now);
+    }
+
+    /// Sets a parameter as one gesture and records undo.
+    fn set_param(&mut self, host: &mut dyn ParamHost, id: ParamId, after: f32, now: f64) {
+        let before = host.normalized(id);
+        if before == after {
+            return;
+        }
+        host.set_with_gesture(id, after);
+        self.undo.record_param(id, before, after, now);
+    }
+
+    /// A toggle button bound to a boolean parameter.
+    fn toggle(
+        &mut self,
+        ui: &Ui,
+        draw: &Draw,
+        host: &mut dyn ParamHost,
+        id: ParamId,
+        rect: (f32, f32, f32, f32),
+        now: f64,
+    ) {
+        let spec = id.spec();
+        let on = ParamId::is_on(host.normalized(id));
+        let resp = self.button(
+            ui,
+            draw,
+            spec.key,
+            rect,
+            spec.label,
+            Look::lit(on, spec.color),
+        );
+        if resp.hovered() {
+            self.param_hint(id, spec.label);
+        }
+        if resp.clicked() {
+            self.toggle_param(host, id, now);
+        }
+    }
+
+    /// A pixel knob centred on `cx`, element top at `y`.
+    #[allow(clippy::too_many_arguments)]
+    fn knob(
+        &mut self,
+        ui: &Ui,
+        draw: &Draw,
+        host: &mut dyn ParamHost,
+        id: ParamId,
+        size: KnobSize,
+        cx: f32,
+        y: f32,
+        dim: bool,
+        now: f64,
+    ) {
+        let spec = id.spec();
+        let Kind::Float { bipolar, .. } = spec.kind else {
+            return;
+        };
+        let label_size = if size == KnobSize::Large { 16.0 } else { 8.0 };
+        let canvas = size.art_pixels() as f32 * U;
+        let mut value = host.normalized(id);
+        if let Some((drag_id, v)) = self.drag_value
+            && drag_id == id
+        {
+            value = v;
+        }
+        let value_text = id.format(value);
+        let width = draw
+            .text_width(spec.label, label_size)
+            .max(canvas)
+            .max(draw.text_width(&value_text, 8.0));
+        let height = label_size + 4.0 + canvas + 4.0 + 8.0;
+        let x = (cx - width / 2.0).round();
+        let resp = self.interact(
+            ui,
+            draw,
+            spec.key,
+            (x, y, width, height),
+            Sense::click_and_drag(),
+        );
+
+        // Interaction.
+        let z = draw.px.z;
+        if resp.hovered() || resp.dragged() {
+            ui.ctx().set_cursor_icon(CursorIcon::ResizeVertical);
+            self.param_hint(id, spec.label);
+        }
+        let fine = ui.input(|i| i.modifiers.shift);
+        let reset = resp.double_clicked() || (resp.clicked() && ui.input(|i| i.modifiers.alt));
+        if reset {
+            self.set_param(host, id, id.default_normalized(), now);
+            value = host.normalized(id);
+        } else if resp.drag_started() {
+            self.undo.begin(id, value);
+            host.begin_edit(id);
+            self.drag_value = Some((id, value));
+        }
+        if resp.dragged()
+            && let Some((drag_id, v)) = self.drag_value
+            && drag_id == id
+        {
+            let next = knob_drag(v, resp.drag_delta().y / z, size, fine);
+            if next != v {
+                host.set_normalized(id, next);
+            }
+            self.drag_value = Some((id, next));
+            value = next;
+        }
+        if resp.drag_stopped()
+            && let Some((drag_id, v)) = self.drag_value.take()
+            && drag_id == id
+        {
+            host.end_edit(id);
+            self.undo.end(id, v, now);
+        }
+        if resp.hovered() && !resp.dragged() {
+            let steps = wheel_steps(ui);
+            if steps != 0.0 {
+                let next = knob_wheel(value, steps, fine);
+                self.set_param(host, id, next, now);
+                value = host.normalized(id);
+            }
+        }
+
+        // Drawing.
+        let painter = if dim {
+            let mut p = draw.painter.clone();
+            p.multiply_opacity(0.4);
+            p
+        } else {
+            draw.painter.clone()
+        };
+        let d = Draw {
+            painter: &painter,
+            px: draw.px,
+        };
+        let label_color = if size == KnobSize::Large {
+            theme::BRIGHT
+        } else if resp.hovered() || resp.dragged() {
+            theme::WHITE
+        } else {
+            theme::DIM
+        };
+        d.text_centered(cx, y, spec.label, label_size, label_color);
+        let cache = self.knobs.entry(id).or_insert_with(|| KnobCache {
+            buf: PixelBuf::new(1, 1),
+            texture: CachedTexture::new(format!("rk-knob-{}", spec.key)),
+            drawn: None,
+        });
+        let key = (value.to_bits(), bipolar);
+        if cache.drawn != Some(key) || cache.texture.texture().is_none() {
+            draw_knob(&mut cache.buf, size, value, bipolar, spec.color);
+            cache.texture.upload(ui.ctx(), &cache.buf);
+            cache.drawn = Some(key);
+        }
+        if let Some(tex) = cache.texture.texture() {
+            let r = draw.px.rect(
+                (cx - canvas / 2.0).round(),
+                y + label_size + 4.0,
+                canvas,
+                canvas,
+            );
+            painter.image(
+                tex.id(),
+                r,
+                Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+                Color32::WHITE,
+            );
+        }
+        d.text_centered(
+            cx,
+            y + label_size + 4.0 + canvas + 4.0,
+            &value_text,
+            8.0,
+            theme::TEXT,
+        );
+    }
+
+    // ----------------------------------------------------------------------------------------
+    // Regions
+
+    fn header(&mut self, ui: &Ui, draw: &Draw, host: &mut dyn ParamHost, now: f64) {
+        draw.fill(2.0, 2.0, BASE_WIDTH - 4.0, 34.0, theme::EDGE);
+        draw.fill(2.0, 2.0, BASE_WIDTH - 4.0, 32.0, theme::STRIP);
+        let w = draw.text(10.0, 10.0, "ROZKURWIATOR ", 16.0, theme::BRIGHT);
+        draw.text(10.0 + w, 10.0, "3000", 16.0, theme::CLIP);
+
+        // Right-aligned groups, laid out from the right edge.
+        let (y, h) = (8.0, 20.0);
+        let mut right = BASE_WIDTH - 10.0;
+        let mut take = |w: f32, gap: f32| {
+            let x = right - w;
+            right = x - gap;
+            x
+        };
+        let copy_w = Self::button_width(draw, "COPY");
+        let copy_x = take(copy_w, 4.0);
+        let b_w = Self::button_width(draw, "B");
+        let a_w = Self::button_width(draw, "A");
+        let b_x = take(b_w, -2.0);
+        let a_x = take(a_w, 8.0);
+        let save_w = Self::button_width(draw, "SAVE");
+        let save_x = take(save_w, 4.0);
+        let next_w = Self::button_width(draw, ">");
+        let next_x = take(next_w, 4.0);
+        let sel_w = self
+            .presets
+            .presets()
+            .iter()
+            .map(|p| draw.text_width(&p.name, 8.0))
+            .fold(0.0, f32::max)
+            + 28.0;
+        let sel_x = take(sel_w, 4.0);
+        let prev_w = Self::button_width(draw, "<");
+        let prev_x = take(prev_w, 8.0);
+        let redo_w = Self::button_width(draw, "REDO");
+        let redo_x = take(redo_w, 4.0);
+        let undo_w = Self::button_width(draw, "UNDO");
+        let undo_x = take(undo_w, 0.0);
+
+        let look = |enabled| Look { on: None, enabled };
+        let r = self.button(
+            ui,
+            draw,
+            "undo",
+            (undo_x, y, undo_w, h),
+            "UNDO",
+            look(self.undo.can_undo()),
+        );
+        if r.hovered() {
+            self.set_hint_pair(HINT_UNDO);
+        }
+        if r.clicked() {
+            self.do_undo(host);
+        }
+        let r = self.button(
+            ui,
+            draw,
+            "redo",
+            (redo_x, y, redo_w, h),
+            "REDO",
+            look(self.undo.can_redo()),
+        );
+        if r.hovered() {
+            self.set_hint_pair(HINT_REDO);
+        }
+        if r.clicked() {
+            self.do_redo(host);
+        }
+
+        let r = self.button(ui, draw, "prev", (prev_x, y, prev_w, h), "<", Look::PLAIN);
+        if r.hovered() {
+            self.set_hint_pair(HINT_PRESET);
+        }
+        if r.clicked() {
+            self.step_preset(host, -1, now);
+        }
+        let name = host.last_preset();
+        let shown = if name.is_empty() {
+            self.presets.presets()[0].name.clone()
+        } else {
+            name
+        };
+        let r = self.select(ui, draw, "preset", (sel_x, y, sel_w, h), 2.0, 6.0, &shown);
+        if r.hovered() {
+            self.set_hint_pair(HINT_PRESET);
+        }
+        self.menu_anchors[Menu::Preset as usize] = Some(r.rect);
+        if r.clicked() {
+            self.toggle_menu(Menu::Preset);
+        }
+        let r = self.button(ui, draw, "next", (next_x, y, next_w, h), ">", Look::PLAIN);
+        if r.hovered() {
+            self.set_hint_pair(HINT_PRESET);
+        }
+        if r.clicked() {
+            self.step_preset(host, 1, now);
+        }
+        let r = self.button(
+            ui,
+            draw,
+            "save",
+            (save_x, y, save_w, h),
+            "SAVE",
+            Look::PLAIN,
+        );
+        if r.hovered() {
+            self.set_hint_pair(HINT_SAVE);
+        }
+        if r.clicked() {
+            self.save_preset(host);
+        }
+
+        let active = host.ab_state().active;
+        for (slot, x, w, label) in [(AbSlot::A, a_x, a_w, "A"), (AbSlot::B, b_x, b_w, "B")] {
+            let key = if slot == AbSlot::A { "ab-a" } else { "ab-b" };
+            let r = self.button(
+                ui,
+                draw,
+                key,
+                (x, y, w, h),
+                label,
+                Look::lit(active == slot, theme::NEUTRAL),
+            );
+            if r.hovered() {
+                self.set_hint_pair(HINT_AB);
+            }
+            if r.clicked() {
+                self.switch_ab(host, slot, now);
+            }
+        }
+        let r = self.button(
+            ui,
+            draw,
+            "copy",
+            (copy_x, y, copy_w, h),
+            "COPY",
+            Look::PLAIN,
+        );
+        if r.hovered() {
+            self.set_hint_pair(HINT_COPY);
+        }
+        if r.clicked() {
+            let current = Snapshot::capture(host).to_param_map();
+            let mut ab = host.ab_state();
+            ab.copy_to_other(current);
+            host.set_ab_state(ab);
+        }
+    }
+
+    fn panel(draw: &Draw, x: f32, y: f32, w: f32, h: f32) {
+        draw.boxed(x, y, w, h, 2.0, theme::EDGE, theme::PANEL);
+    }
+
+    fn left_panel(
+        &mut self,
+        ui: &Ui,
+        draw: &Draw,
+        host: &mut dyn ParamHost,
+        telemetry: &mut dyn TelemetrySource,
+        now: f64,
+    ) {
+        Self::panel(draw, 10.0, 44.0, 120.0, 420.0);
+        self.knob(
+            ui,
+            draw,
+            host,
+            ParamId::Push,
+            KnobSize::Large,
+            70.0,
+            54.0,
+            false,
+            now,
+        );
+        let learn = telemetry.learn_available();
+        let r = self.button(
+            ui,
+            draw,
+            "learn",
+            (20.0, 170.0, 100.0, 20.0),
+            "LEARN",
+            Look {
+                on: None,
+                enabled: learn,
+            },
+        );
+        if r.hovered() {
+            self.set_hint_pair(if learn { HINT_LEARN } else { HINT_LEARN_TODO });
+        }
+        if r.clicked() {
+            // TODO(M5): Learn runs in the plugin; the editor only sends the request.
+            telemetry.request_learn();
+        }
+        self.knob(
+            ui,
+            draw,
+            host,
+            ParamId::Ceiling,
+            KnobSize::Small,
+            46.0,
+            198.0,
+            false,
+            now,
+        );
+        self.knob(
+            ui,
+            draw,
+            host,
+            ParamId::OutTrim,
+            KnobSize::Small,
+            94.0,
+            198.0,
+            false,
+            now,
+        );
+    }
+
+    fn display_panel(&mut self, ui: &Ui, draw: &Draw, host: &mut dyn ParamHost) {
+        Self::panel(draw, 138.0, 44.0, 792.0, 420.0);
+        // Tabs: three equal buttons with 2-px separators, then a 2-px bottom edge.
+        draw.fill(140.0, 46.0, 788.0, 22.0, theme::EDGE);
+        draw.fill(140.0, 46.0, 788.0, 20.0, theme::STRIP);
+        let tab_w = 788.0 / 3.0;
+        for (i, (tab, label, hint)) in [
+            (Tab::History, "HISTORY", HINT_TAB_HIST),
+            (Tab::Scope, "SCOPE", HINT_TAB_SCOPE),
+            (Tab::Curve, "CURVE", HINT_TAB_CURVE),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let x0 = (140.0 + i as f32 * tab_w).round();
+            let x1 = (140.0 + (i + 1) as f32 * tab_w).round();
+            let sep = if i < 2 { 2.0 } else { 0.0 };
+            let r = self.interact(ui, draw, label, (x0, 46.0, x1 - x0, 20.0), Sense::click());
+            let on = self.tab == tab;
+            if on {
+                draw.fill(x0, 46.0, x1 - x0 - sep, 20.0, theme::TAB_ON);
+            }
+            if sep > 0.0 {
+                draw.fill(x1 - sep, 46.0, sep, 20.0, theme::EDGE);
+            }
+            let color = if on { theme::WHITE } else { theme::DIM };
+            draw.text_centered((x0 + x1 - sep) / 2.0, 52.0, label, 8.0, color);
+            if r.hovered() {
+                self.set_hint_pair(hint);
+                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+            }
+            if r.clicked() {
+                self.tab = tab;
+            }
+        }
+
+        // Canvas: one texel per art pixel.
+        let (cw, ch) = (788.0, 394.0);
+        let (aw, ah) = ((cw / U).floor() as usize, (ch / U).floor() as usize);
+        self.display_buf.resize(aw, ah);
+        let plain = |id: ParamId| id.unnormalize(host.normalized(id));
+        let ceiling_db = plain(ParamId::Ceiling);
+        match self.tab {
+            Tab::History => display::draw_history(&mut self.display_buf, &self.history, ceiling_db),
+            Tab::Scope => display::draw_scope(
+                &mut self.display_buf,
+                &self.scope,
+                ceiling_db,
+                ParamId::is_on(host.normalized(ParamId::Delta)),
+            ),
+            Tab::Curve => {
+                let params = CurveParams {
+                    ceiling_db,
+                    sat_on: plain(ParamId::SatOn) >= 0.5,
+                    sat_amount: plain(ParamId::SatAmt),
+                    sat_character: plain(ParamId::SatChar),
+                    sat_mix: plain(ParamId::SatMix),
+                    clip_on: plain(ParamId::ClipOn) >= 0.5,
+                    clip_shape: plain(ParamId::ClipShape),
+                    clip_symmetry: plain(ParamId::ClipSym),
+                };
+                display::draw_curve(&mut self.display_buf, &params, &self.transfer);
+            }
+        }
+        let tex = self.display_tex.upload(ui.ctx(), &self.display_buf);
+        draw.fill(140.0, 68.0, cw, ch, theme::WELL);
+        draw.painter.image(
+            tex.id(),
+            draw.px.rect(140.0, 68.0, aw as f32 * U, ah as f32 * U),
+            Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+            Color32::WHITE,
+        );
+    }
+
+    fn meter_panel(
+        &mut self,
+        ui: &Ui,
+        draw: &Draw,
+        host: &mut dyn ParamHost,
+        telemetry: &mut dyn TelemetrySource,
+    ) {
+        Self::panel(draw, 938.0, 44.0, 152.0, 420.0);
+        let (x, right) = (948.0, 1080.0);
+        let m = self.meters;
+        let r = m.readout;
+        let fmt = |v: f32| {
+            if v.is_finite() && v >= -60.0 {
+                format!("{v:.1}")
+            } else {
+                "-".to_owned()
+            }
+        };
+        draw.text(x, 54.0, "SHORT-TERM", 8.0, theme::DIM);
+        let target = host.target_lufs();
+        let over = r.short_term_lufs.is_finite() && r.short_term_lufs > target + 0.5;
+        let big_w = draw.text(
+            x,
+            70.0,
+            &fmt(r.short_term_lufs),
+            32.0,
+            if over { theme::CLIP } else { theme::LOUD },
+        );
+        // Small "LUFS" on the big text's baseline (cap bottom at 70 + 8 + 20).
+        draw.text(
+            x + big_w + 4.0,
+            70.0 + 8.0 + 20.0 - 5.0 - 2.0,
+            "LUFS",
+            8.0,
+            theme::DIM,
+        );
+
+        let rows = [
+            ("TARGET", String::new()),
+            ("MOMENTARY", fmt(r.momentary_lufs)),
+            ("INTEGRATED", fmt(r.integrated_lufs)),
+            (
+                "TRUE PEAK",
+                if r.true_peak_db.is_finite() && r.true_peak_db >= -60.0 {
+                    format!("{:.1} dB", r.true_peak_db)
+                } else {
+                    "-".to_owned()
+                },
+            ),
+            (
+                "PLR",
+                if r.integrated_lufs.is_finite()
+                    && r.integrated_lufs > -60.0
+                    && r.true_peak_db.is_finite()
+                {
+                    format!("{:.1} dB", r.true_peak_db - r.integrated_lufs)
+                } else {
+                    "-".to_owned()
+                },
+            ),
+        ];
+        for (i, (label, value)) in rows.iter().enumerate() {
+            let y = 110.0 + i as f32 * 14.0;
+            draw.text(x, y + 3.0, label, 8.0, theme::DIM);
+            if i == 0 {
+                let text = format!("{target}");
+                let w = draw.text_width(&text, 8.0) + 22.0;
+                let resp = self.select(
+                    ui,
+                    draw,
+                    "target",
+                    (right - w, y + 1.0, w, 12.0),
+                    1.0,
+                    4.0,
+                    &text,
+                );
+                if resp.hovered() {
+                    self.set_hint_pair(HINT_TARGET);
+                }
+                self.menu_anchors[Menu::Target as usize] = Some(resp.rect);
+                if resp.clicked() {
+                    self.toggle_menu(Menu::Target);
+                }
+            } else {
+                draw.text_right(right, y + 3.0, value, 8.0, theme::TEXT);
+            }
+        }
+
+        // Bars: IN, OUT, CLP, LIM.
+        let pct = |db: f32| ((db + 36.0) / 36.0).clamp(0.0, 1.0) * 100.0;
+        let q = |v: f32| (v / 3.0).round() * 3.0;
+        let bars = [
+            ("IN", theme::DIM, HINT_M_IN),
+            ("OUT", theme::DIM, HINT_M_OUT),
+            ("CLP", theme::CLIP, HINT_M_CLIP),
+            ("LIM", theme::LIM, HINT_M_LIM),
+        ];
+        for (i, (label, label_color, hint)) in bars.into_iter().enumerate() {
+            let bx = x + i as f32 * 34.5;
+            let cx = bx + 14.25;
+            let tx = (cx - 6.0).round();
+            let resp = self.interact(ui, draw, label, (bx, 188.0, 28.5, 238.0), Sense::hover());
+            if resp.hovered() {
+                self.set_hint_pair(hint);
+            }
+            draw.boxed(tx, 188.0, 12.0, 226.0, 2.0, theme::EDGE, theme::WELL);
+            let inner = 222.0;
+            let (fill_pct, hold_pct, gr_color) = match i {
+                0 => (q(pct(m.in_db)), Some(q(pct(m.in_hold))), None),
+                1 => (q(pct(m.out_db)), Some(q(pct(m.out_hold))), None),
+                2 => (
+                    q((m.clip / 12.0).clamp(0.0, 1.0) * 100.0),
+                    None,
+                    Some(theme::CLIP),
+                ),
+                _ => (
+                    q((m.lim / 12.0).clamp(0.0, 1.0) * 100.0),
+                    None,
+                    Some(theme::LIM),
+                ),
+            };
+            let fill_rows = (fill_pct / 100.0 * inner).round() as i32;
+            meter_column(draw, tx + 2.0, 190.0, inner as i32, fill_rows, gr_color);
+            if let Some(hold) = hold_pct {
+                let d = (hold / 100.0 * inner).round();
+                draw.fill(tx + 2.0, 190.0 + inner - d - 2.0, 8.0, 2.0, theme::WHITE);
+            }
+            draw.text_centered(cx, 418.0, label, 8.0, label_color);
+        }
+
+        let r = self.button(
+            ui,
+            draw,
+            "reset",
+            (948.0, 434.0, 132.0, 20.0),
+            "RESET",
+            Look::PLAIN,
+        );
+        if r.hovered() {
+            self.set_hint_pair(HINT_RESET);
+        }
+        if r.clicked() {
+            telemetry.request_reset_integrated();
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn module_header(
+        &mut self,
+        ui: &Ui,
+        draw: &Draw,
+        host: &mut dyn ParamHost,
+        x: f32,
+        w: f32,
+        power: ParamId,
+        now: f64,
+    ) -> bool {
+        let spec = power.spec();
+        let on = ParamId::is_on(host.normalized(power));
+        Self::panel(draw, x, 472.0, w, 178.0);
+        draw.fill(x + 2.0, 474.0, w - 4.0, 22.0, theme::EDGE);
+        draw.fill(x + 2.0, 474.0, w - 4.0, 20.0, theme::STRIP);
+        let r = self.interact(
+            ui,
+            draw,
+            spec.key,
+            (x + 8.0, 478.0, 12.0, 12.0),
+            Sense::click(),
+        );
+        draw.boxed(
+            x + 8.0,
+            478.0,
+            12.0,
+            12.0,
+            2.0,
+            theme::EDGE,
+            if on { spec.color } else { theme::BTN },
+        );
+        draw.text(x + 26.0, 480.0, spec.label, 8.0, theme::MODULE_NAME);
+        if r.hovered() {
+            self.hint = Some((format!("{} ON/OFF", spec.label), spec.hint.to_owned()));
+            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+        }
+        if r.clicked() {
+            self.toggle_param(host, power, now);
+        }
+        on
+    }
+
+    fn modules(&mut self, ui: &Ui, draw: &Draw, host: &mut dyn ParamHost, now: f64) {
+        // Saturation: 3 × 2 grid, 123.67-px cells, 4-px column gap, 8-px row gap.
+        let sat_on = self.module_header(ui, draw, host, 10.0, 399.0, ParamId::SatOn, now);
+        let cell = 371.0 / 3.0;
+        let col = |x0: f32, i: usize| x0 + i as f32 * (cell + 4.0) + cell / 2.0;
+        let ms = ParamId::is_on(host.normalized(ParamId::Ms));
+        for (i, id) in [
+            ParamId::SatAmt,
+            ParamId::SatTilt,
+            ParamId::SatChar,
+            ParamId::SatMix,
+            ParamId::SatSide,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let dim = !sat_on || (id == ParamId::SatSide && !ms);
+            let y = 504.0 + (i / 3) as f32 * 72.0;
+            self.knob(
+                ui,
+                draw,
+                host,
+                id,
+                KnobSize::Small,
+                col(20.0, i % 3),
+                y,
+                dim,
+                now,
+            );
+        }
+        self.dimmed_toggle(
+            ui,
+            draw,
+            host,
+            ParamId::Ms,
+            (277.0, 598.0, 120.0, 20.0),
+            !sat_on,
+            now,
+        );
+
+        // Detail clipper: three medium knobs, centred vertically.
+        let clip_on = self.module_header(ui, draw, host, 417.0, 399.0, ParamId::ClipOn, now);
+        for (i, id) in [ParamId::ClipShape, ParamId::ClipDetail, ParamId::ClipSym]
+            .into_iter()
+            .enumerate()
+        {
+            self.knob(
+                ui,
+                draw,
+                host,
+                id,
+                KnobSize::Medium,
+                col(427.0, i),
+                534.0,
+                !clip_on,
+                now,
+            );
+        }
+
+        // Limiter: 2 × 2 grid of 121-px cells.
+        let lim_on = self.module_header(ui, draw, host, 824.0, 266.0, ParamId::LimOn, now);
+        let lcol = |i: usize| 834.0 + i as f32 * 125.0 + 60.5;
+        self.knob(
+            ui,
+            draw,
+            host,
+            ParamId::LimLook,
+            KnobSize::Small,
+            lcol(0),
+            504.0,
+            !lim_on,
+            now,
+        );
+        self.knob(
+            ui,
+            draw,
+            host,
+            ParamId::LimRel,
+            KnobSize::Small,
+            lcol(1),
+            504.0,
+            !lim_on,
+            now,
+        );
+        self.knob(
+            ui,
+            draw,
+            host,
+            ParamId::LimLink,
+            KnobSize::Small,
+            lcol(0),
+            576.0,
+            !lim_on,
+            now,
+        );
+        self.dimmed_toggle(
+            ui,
+            draw,
+            host,
+            ParamId::AutoRel,
+            (961.0, 586.0, 117.0, 20.0),
+            !lim_on,
+            now,
+        );
+        self.dimmed_toggle(
+            ui,
+            draw,
+            host,
+            ParamId::TruePeak,
+            (961.0, 610.0, 117.0, 20.0),
+            !lim_on,
+            now,
+        );
+    }
+
+    /// A toggle inside a module that may be switched off (drawn at 40% opacity).
+    #[allow(clippy::too_many_arguments)]
+    fn dimmed_toggle(
+        &mut self,
+        ui: &Ui,
+        draw: &Draw,
+        host: &mut dyn ParamHost,
+        id: ParamId,
+        rect: (f32, f32, f32, f32),
+        dim: bool,
+        now: f64,
+    ) {
+        if dim {
+            let mut p = draw.painter.clone();
+            p.multiply_opacity(0.4);
+            let d = Draw {
+                painter: &p,
+                px: draw.px,
+            };
+            self.toggle(ui, &d, host, id, rect, now);
+        } else {
+            self.toggle(ui, draw, host, id, rect, now);
+        }
+    }
+
+    fn footer(
+        &mut self,
+        ui: &Ui,
+        draw: &Draw,
+        host: &mut dyn ParamHost,
+        telemetry: &mut dyn TelemetrySource,
+        now: f64,
+    ) {
+        let (y, h) = (658.0, 20.0);
+        draw.text(10.0, y + 6.0, "OS", 8.0, theme::DIM);
+        let os = host.normalized(ParamId::Oversampling);
+        let os_index = ParamId::Oversampling.unnormalize(os) as usize;
+        let mut x = 10.0 + draw.text_width("OS", 8.0) + 4.0;
+        for (i, label) in crate::spec::OVERSAMPLING_CHOICES.iter().enumerate() {
+            let w = Self::button_width(draw, label);
+            let key = format!("os{i}");
+            let r = self.button(
+                ui,
+                draw,
+                &key,
+                (x, y, w, h),
+                label,
+                Look::lit(os_index == i, theme::NEUTRAL),
+            );
+            if r.hovered() {
+                self.param_hint(ParamId::Oversampling, "OVERSAMPLING");
+            }
+            if r.clicked() {
+                self.set_param(
+                    host,
+                    ParamId::Oversampling,
+                    ParamId::Oversampling.normalize(i as f32),
+                    now,
+                );
+            }
+            x += w - 2.0;
+        }
+        x += 2.0 + 4.0;
+        let w16 = Self::button_width(draw, "16x RENDER");
+        self.toggle(ui, draw, host, ParamId::Offline16, (x, y, w16, h), now);
+        x += w16 + 8.0;
+        let dw = draw.text(x, y + 6.0, "DITHER", 8.0, theme::DIM);
+        x += dw + 4.0;
+        let dither = ParamId::Dither.format(host.normalized(ParamId::Dither));
+        let sel_w = crate::spec::DITHER_CHOICES
+            .iter()
+            .map(|c| draw.text_width(c, 8.0))
+            .fold(0.0, f32::max)
+            + 28.0;
+        let r = self.select(ui, draw, "dither", (x, y, sel_w, h), 2.0, 6.0, &dither);
+        if r.hovered() {
+            self.param_hint(ParamId::Dither, "DITHER");
+        }
+        self.menu_anchors[Menu::Dither as usize] = Some(r.rect);
+        if r.clicked() {
+            self.toggle_menu(Menu::Dither);
+        }
+
+        // Right side, from the right edge: MATCHED BYPASS, DELTA, LAT.
+        let mut right = BASE_WIDTH - 10.0;
+        let wb = Self::button_width(draw, "MATCHED BYPASS");
+        self.toggle(
+            ui,
+            draw,
+            host,
+            ParamId::MatchedBypass,
+            (right - wb, y, wb, h),
+            now,
+        );
+        right -= wb + 8.0;
+        let wd = Self::button_width(draw, "DELTA");
+        self.toggle(ui, draw, host, ParamId::Delta, (right - wd, y, wd, h), now);
+        right -= wd + 8.0;
+        let lat = match (telemetry.latency_samples(), telemetry.sample_rate()) {
+            (Some(samples), Some(rate)) if rate > 0.0 => {
+                format!("LAT {:.1} ms", samples as f32 / rate * 1000.0)
+            }
+            _ => "LAT -".to_owned(),
+        };
+        let lw = draw.text_width(&lat, 8.0);
+        draw.text(right - lw, y + 6.0, &lat, 8.0, theme::DIM);
+        let r = self.interact(
+            ui,
+            draw,
+            "lat",
+            (right - lw, y + 6.0, lw, 8.0),
+            Sense::hover(),
+        );
+        if r.hovered() {
+            self.set_hint_pair(HINT_LATENCY);
+        }
+    }
+
+    fn hint_line(&mut self, ui: &Ui, draw: &Draw) {
+        if ui.input(|i| i.pointer.hover_pos().is_none()) && self.grip_start.is_none() {
+            self.hint = None;
+        }
+        draw.fill(2.0, 686.0, BASE_WIDTH - 4.0, 2.0, theme::EDGE);
+        draw.fill(2.0, 688.0, BASE_WIDTH - 4.0, 20.0, theme::STRIP);
+        if let Some((name, text)) = &self.hint {
+            let w = draw.text(10.0, 694.0, &name.to_uppercase(), 8.0, theme::WHITE);
+            draw.text(10.0 + w + 8.0, 694.0, text, 8.0, theme::DIM);
+        }
+    }
+
+    fn grip(&mut self, ui: &Ui, draw: &Draw, host: &mut dyn ParamHost) {
+        let (gx, gy) = (BASE_WIDTH - 16.0, BASE_HEIGHT - 16.0);
+        for (dx, dy) in [
+            (10.0, 2.0),
+            (6.0, 6.0),
+            (10.0, 6.0),
+            (2.0, 10.0),
+            (6.0, 10.0),
+            (10.0, 10.0),
+        ] {
+            draw.fill(gx + dx, gy + dy, 2.0, 2.0, theme::GRIP);
+        }
+        let r = self.interact(
+            ui,
+            draw,
+            "grip",
+            (gx, gy, 12.0, 12.0),
+            Sense::click_and_drag(),
+        );
+        if r.hovered() || r.dragged() {
+            ui.ctx().set_cursor_icon(CursorIcon::ResizeNwSe);
+            self.set_hint_pair(HINT_RESIZE);
+        }
+        let z = self.zoom.unwrap_or(1.0);
+        if r.double_clicked() {
+            self.apply_zoom(ui, host, 1.0);
+            return;
+        }
+        if r.drag_started()
+            && let Some(p) = r.interact_pointer_pos()
+        {
+            self.grip_start = Some((z, p.x));
+        }
+        if r.dragged()
+            && let (Some((z0, x0)), Some(p)) =
+                (self.grip_start, ui.input(|i| i.pointer.latest_pos()))
+        {
+            let start_w = BASE_WIDTH * z0;
+            let target = snap_zoom(z0 * (start_w + p.x - x0) / start_w);
+            if target != z {
+                self.apply_zoom(ui, host, target);
+            }
+        }
+        if r.drag_stopped() {
+            self.grip_start = None;
+        }
+    }
+
+    fn apply_zoom(&mut self, ui: &Ui, host: &mut dyn ParamHost, zoom: f32) {
+        let zoom = snap_zoom(zoom);
+        self.zoom = Some(zoom);
+        let (w, h) = ((BASE_WIDTH * zoom).round(), (BASE_HEIGHT * zoom).round());
+        if (host.zoom() - zoom).abs() > f32::EPSILON {
+            host.set_zoom(zoom, w as u32, h as u32);
+        }
+        let current = ui.ctx().content_rect().size();
+        if (current.x - w).abs() > 0.5 || (current.y - h).abs() > 0.5 {
+            ui.ctx()
+                .send_viewport_cmd(ViewportCommand::InnerSize(vec2(w, h)));
+        }
+    }
+
+    // ----------------------------------------------------------------------------------------
+    // Menus
+
+    fn toggle_menu(&mut self, menu: Menu) {
+        self.menu = if self.menu == Some(menu) {
+            None
+        } else {
+            Some(menu)
+        };
+    }
+
+    fn menus(&mut self, ui: &Ui, px: Px, host: &mut dyn ParamHost, now: f64) {
+        let Some(menu) = self.menu else { return };
+        let Some(anchor) = self.menu_anchors[menu as usize] else {
+            return;
+        };
+        // Items: (label, selected, is_header).
+        let mut items: Vec<(String, bool, bool)> = Vec::new();
+        match menu {
+            Menu::Preset => {
+                let current = host.last_preset();
+                let presets = self.presets.presets();
+                items.push(("FACTORY".to_owned(), false, true));
+                for p in presets.iter().filter(|p| !p.user) {
+                    items.push((p.name.clone(), p.name == current, false));
+                }
+                if presets.iter().any(|p| p.user) {
+                    items.push(("USER".to_owned(), false, true));
+                    for p in presets.iter().filter(|p| p.user) {
+                        items.push((p.name.clone(), p.name == current, false));
+                    }
+                }
+            }
+            Menu::Target => {
+                let target = host.target_lufs();
+                for t in TARGET_CHOICES {
+                    items.push((format!("{t}"), t == target, false));
+                }
+            }
+            Menu::Dither => {
+                let current =
+                    ParamId::Dither.unnormalize(host.normalized(ParamId::Dither)) as usize;
+                for (i, c) in crate::spec::DITHER_CHOICES.iter().enumerate() {
+                    items.push(((*c).to_owned(), i == current, false));
+                }
+            }
+        }
+        let painter = ui.painter();
+        let measure = |s: &str| {
+            painter
+                .layout_no_wrap(s.to_owned(), px.font(8.0), Color32::WHITE)
+                .size()
+                .x
+                / px.z
+        };
+        let indent = 14.0;
+        let width = items
+            .iter()
+            .map(|(s, _, _)| measure(s))
+            .fold(anchor.width() / px.z - indent - 8.0, f32::max)
+            + indent
+            + 8.0;
+        let row = 16.0;
+        let height = items.len() as f32 * row + 8.0;
+        let pos = match menu {
+            Menu::Preset => pos2(anchor.min.x, anchor.max.y + 2.0 * px.z),
+            Menu::Target => pos2(anchor.max.x - width * px.z, anchor.max.y + 2.0 * px.z),
+            Menu::Dither => pos2(anchor.min.x, anchor.min.y - (height + 2.0) * px.z),
+        };
+        let area = egui::Area::new(Id::unique("rk-menu"))
+            .order(egui::Order::Foreground)
+            .fade_in(false)
+            .fixed_pos(pos)
+            .show(ui.ctx(), |ui| {
+                let (rect, _) =
+                    ui.allocate_exact_size(vec2(width * px.z, height * px.z), Sense::hover());
+                let local = Px {
+                    origin: rect.min,
+                    z: px.z,
+                };
+                let painter = ui.painter().clone();
+                let d = Draw {
+                    painter: &painter,
+                    px: local,
+                };
+                d.boxed(0.0, 0.0, width, height, 2.0, theme::EDGE, theme::SELECT);
+                let mut chosen = None;
+                for (i, (label, selected, header)) in items.iter().enumerate() {
+                    let iy = 4.0 + i as f32 * row;
+                    if *header {
+                        d.text(6.0, iy + 4.0, label, 8.0, theme::FAINT);
+                        continue;
+                    }
+                    let r = ui.interact(
+                        local.rect(2.0, iy, width - 4.0, row),
+                        Id::unique(("rk-menu-item", i)),
+                        Sense::click(),
+                    );
+                    if r.hovered() {
+                        d.fill(2.0, iy, width - 4.0, row, theme::BTN_HOVER);
+                        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                    }
+                    if *selected {
+                        d.fill(6.0, iy + 7.0, 4.0, 2.0, theme::NEUTRAL);
+                    }
+                    let color = if *selected { theme::WHITE } else { theme::TEXT };
+                    d.text(indent, iy + 4.0, label, 8.0, color);
+                    if r.clicked() {
+                        chosen = Some(label.clone());
+                    }
+                }
+                chosen
+            });
+        if let Some(label) = area.inner {
+            self.menu = None;
+            match menu {
+                Menu::Preset => self.load_preset(host, &label, now),
+                Menu::Target => {
+                    if let Ok(t) = label.parse::<f32>() {
+                        host.set_target_lufs(t);
+                    }
+                }
+                Menu::Dither => {
+                    if let Some(i) = crate::spec::DITHER_CHOICES.iter().position(|c| *c == label) {
+                        self.set_param(
+                            host,
+                            ParamId::Dither,
+                            ParamId::Dither.normalize(i as f32),
+                            now,
+                        );
+                    }
+                }
+            }
+            return;
+        }
+        // Close on a press outside the menu and its opener (the opener toggles it itself),
+        // or on Escape.
+        let close = ui.input(|i| {
+            let outside = i.pointer.any_pressed()
+                && i.pointer
+                    .interact_pos()
+                    .is_some_and(|p| !area.response.rect.contains(p) && !anchor.contains(p));
+            outside || i.key_pressed(Key::Escape)
+        });
+        if close {
+            self.menu = None;
+        }
+    }
+
+    // ----------------------------------------------------------------------------------------
+    // Actions
+
+    fn keyboard(&mut self, ui: &Ui, host: &mut dyn ParamHost, _now: f64) {
+        let (redo, undo) = ui.input_mut(|i| {
+            let redo = i.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::Z)
+                || i.consume_key(Modifiers::COMMAND, Key::Y);
+            let undo = i.consume_key(Modifiers::COMMAND, Key::Z);
+            (redo, undo)
+        });
+        if redo {
+            self.do_redo(host);
+        } else if undo {
+            self.do_undo(host);
+        }
+    }
+
+    fn do_undo(&mut self, host: &mut dyn ParamHost) {
+        if let Some(edit) = self.undo.undo() {
+            apply_edit(host, &edit, false);
+        }
+    }
+
+    fn do_redo(&mut self, host: &mut dyn ParamHost) {
+        if let Some(edit) = self.undo.redo() {
+            apply_edit(host, &edit, true);
+        }
+    }
+
+    fn load_preset(&mut self, host: &mut dyn ParamHost, name: &str, now: f64) {
+        let Some(index) = self.presets.position(name) else {
+            return;
+        };
+        let before = Snapshot::capture(host);
+        let after = self.presets.presets()[index].snapshot(&before);
+        after.apply(host);
+        self.undo.record_snapshot(before, after, now);
+        host.set_last_preset(name);
+    }
+
+    fn step_preset(&mut self, host: &mut dyn ParamHost, step: isize, now: f64) {
+        let n = self.presets.presets().len() as isize;
+        let current = self.presets.position(&host.last_preset()).unwrap_or(0) as isize;
+        let next = (current + step).rem_euclid(n) as usize;
+        let name = self.presets.presets()[next].name.clone();
+        self.load_preset(host, &name, now);
+    }
+
+    fn save_preset(&mut self, host: &mut dyn ParamHost) {
+        let snapshot = Snapshot::capture(host);
+        match self.presets.save_user(&snapshot) {
+            Ok(name) => {
+                host.set_last_preset(&name);
+                self.hint = Some(("SAVE".to_owned(), format!("Saved as {name}.")));
+            }
+            Err(err) => {
+                self.hint = Some((
+                    "SAVE".to_owned(),
+                    format!("Could not save the preset: {err}"),
+                ));
+            }
+        }
+    }
+
+    fn switch_ab(&mut self, host: &mut dyn ParamHost, slot: AbSlot, now: f64) {
+        let before = Snapshot::capture(host);
+        let mut ab = host.ab_state();
+        if let Some(values) = ab.switch_to(slot, before.to_param_map()) {
+            let mut after = before;
+            after.apply_param_map(&values);
+            after.apply(host);
+            self.undo.record_snapshot(before, after, now);
+        }
+        host.set_ab_state(ab);
+    }
+}
+
+/// Applies an undo step: `before` values for undo, `after` values for redo.
+fn apply_edit(host: &mut dyn ParamHost, edit: &Edit, redo: bool) {
+    match edit {
+        Edit::Param { id, before, after } => {
+            host.set_with_gesture(*id, if redo { *after } else { *before });
+        }
+        Edit::Snapshot { before, after } => {
+            if redo { after } else { before }.apply(host);
+        }
+    }
+}
+
+/// Wheel notches this frame: positive is up. Pixel deltas count 50 px per notch.
+/// Knob value after a vertical drag of `dy` mockup pixels (down is positive). A full turn
+/// takes 260 px on the large knob, 180 px on the others and 1000 px with Shift.
+fn knob_drag(value: f32, dy: f32, size: KnobSize, fine: bool) -> f32 {
+    let sensitivity = if fine {
+        1000.0
+    } else if size == KnobSize::Large {
+        260.0
+    } else {
+        180.0
+    };
+    (value - dy / sensitivity).clamp(0.0, 1.0)
+}
+
+/// Knob value after `steps` wheel notches (up is positive): 2 % per notch, 0.5 % with Shift.
+fn knob_wheel(value: f32, steps: f32, fine: bool) -> f32 {
+    let step = if fine { 0.005 } else { 0.02 };
+    (value + steps * step).clamp(0.0, 1.0)
+}
+
+fn wheel_steps(ui: &Ui) -> f32 {
+    ui.input(|i| {
+        i.events
+            .iter()
+            .map(|e| match e {
+                Event::MouseWheel { unit, delta, .. } => match unit {
+                    egui::MouseWheelUnit::Point => -delta.y / 50.0,
+                    _ => -delta.y.signum(),
+                },
+                _ => 0.0,
+            })
+            .sum::<f32>()
+    })
+    .round()
+}
+
+/// Draws one meter column inside a track: `fill_rows` lit rows from the bottom (peak meters,
+/// green/yellow/red bands) or from the top (`gr` colour), masked into 4-on/2-off segments.
+fn meter_column(draw: &Draw, x: f32, y: f32, rows: i32, fill_rows: i32, gr: Option<Color32>) {
+    let color_at = |d: i32| -> Option<Color32> {
+        if d % 6 >= 4 {
+            return None; // segment gap
+        }
+        match gr {
+            Some(c) => (d >= rows - fill_rows).then_some(c),
+            None => {
+                if d >= fill_rows {
+                    None
+                } else if (d as f32) < 0.70 * rows as f32 {
+                    Some(theme::METER_GREEN)
+                } else if (d as f32) < 0.88 * rows as f32 {
+                    Some(theme::METER_YELLOW)
+                } else {
+                    Some(theme::METER_RED)
+                }
+            }
+        }
+    };
+    // Merge runs of equal colour into rectangles (d = distance from the bottom).
+    let mut d = 0;
+    while d < rows {
+        let Some(c) = color_at(d) else {
+            d += 1;
+            continue;
+        };
+        let start = d;
+        while d < rows && color_at(d) == Some(c) {
+            d += 1;
+        }
+        let top = y + (rows - d) as f32;
+        draw.fill(x, top, 8.0, (d - start) as f32, c);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn knob_drag_mapping() {
+        // Dragging up raises the value; a full sweep takes 260 / 180 px.
+        assert!((knob_drag(0.5, -26.0, KnobSize::Large, false) - 0.6).abs() < 1e-6);
+        assert!((knob_drag(0.5, 18.0, KnobSize::Medium, false) - 0.4).abs() < 1e-6);
+        assert!((knob_drag(0.5, 18.0, KnobSize::Small, false) - 0.4).abs() < 1e-6);
+        assert_eq!(knob_drag(0.0, -260.0, KnobSize::Large, false), 1.0);
+        // Shift is fine control.
+        assert!((knob_drag(0.5, -10.0, KnobSize::Large, true) - 0.51).abs() < 1e-6);
+        // Clamped at both ends.
+        assert_eq!(knob_drag(0.9, -500.0, KnobSize::Small, false), 1.0);
+        assert_eq!(knob_drag(0.1, 500.0, KnobSize::Small, false), 0.0);
+    }
+
+    #[test]
+    fn knob_wheel_mapping() {
+        assert!((knob_wheel(0.5, 1.0, false) - 0.52).abs() < 1e-6);
+        assert!((knob_wheel(0.5, -2.0, false) - 0.46).abs() < 1e-6);
+        assert!((knob_wheel(0.5, 1.0, true) - 0.505).abs() < 1e-6);
+        assert_eq!(knob_wheel(0.99, 3.0, false), 1.0);
+        assert_eq!(knob_wheel(0.01, -3.0, false), 0.0);
+    }
+
+    #[test]
+    fn knob_drag_moves_the_displayed_value() {
+        // Push: 0–24 dB linear; dragging the large knob up by 26 px adds 2.4 dB.
+        let start = ParamId::Push.default_normalized();
+        let next = knob_drag(start, -26.0, KnobSize::Large, false);
+        assert_eq!(ParamId::Push.format(start), "+14.0 dB");
+        assert_eq!(ParamId::Push.format(next), "+16.4 dB");
+        // Release is skewed: the knob centre shows the geometric mean.
+        assert_eq!(ParamId::LimRel.format(0.5), "71 ms");
+    }
+}

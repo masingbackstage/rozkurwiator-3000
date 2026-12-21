@@ -1,31 +1,47 @@
 //! Rozkurwiator 3000: nice-plug glue for the VST3 and CLAP builds.
 //!
-//! All signal processing lives in `rozkurwiator-dsp`; this crate maps host parameters to
-//! [`EngineParams`](rozkurwiator_dsp::EngineParams), owns the persisted state and exports the
-//! plugin. Framework-specific code stays in this crate and in `rozkurwiator-ui`, so moving away
+//! All signal processing lives in `rozkurwiator-dsp` and the editor in `rozkurwiator-ui`; this
+//! crate maps host parameters to [`EngineParams`](rozkurwiator_dsp::EngineParams), owns the
+//! persisted state, carries meter data to the editor ([`telemetry`]) and exports the plugin. Framework-specific code stays in this crate and in `rozkurwiator-ui`, so moving away
 //! from nice-plug stays cheap.
 
 use std::sync::Arc;
 
 use nice_plug::prelude::*;
-use rozkurwiator_dsp::Engine;
+use nice_plug_egui::{EguiEditor, EguiEditorState};
+use rozkurwiator_dsp::{Engine, MeterFrame};
 
+mod editor;
 mod format;
 pub mod params;
+pub mod telemetry;
 
 pub use params::RkParams;
+
+use crate::telemetry::{AudioTelemetry, FRAME_SAMPLES, GuiTelemetry};
 
 /// The plugin instance.
 pub struct Rozkurwiator {
     params: Arc<RkParams>,
     engine: Engine,
+    editor_state: Arc<EguiEditorState>,
+    telemetry: AudioTelemetry,
+    /// Moved into the editor by [`Plugin::editor`].
+    gui_telemetry: Option<GuiTelemetry>,
+    /// Mono input after Push for the current engine call (scope and history).
+    pushed: [f32; FRAME_SAMPLES],
 }
 
 impl Default for Rozkurwiator {
     fn default() -> Self {
+        let (telemetry, gui_telemetry) = telemetry::channel();
         Self {
             params: Arc::new(RkParams::default()),
             engine: Engine::new(),
+            editor_state: editor::default_state(),
+            telemetry,
+            gui_telemetry: Some(gui_telemetry),
+            pushed: [0.0; FRAME_SAMPLES],
         }
     }
 }
@@ -45,12 +61,18 @@ impl Plugin for Rozkurwiator {
 
     type SysExMessage = ();
     type BackgroundTask = ();
-    // TODO(M6): pixel-art egui editor from `rozkurwiator-ui`. Until then hosts show their
-    // generic parameter UI.
-    type Editor = ();
+    type Editor = EguiEditor<editor::EditorApp>;
 
     fn params(&self) -> Arc<dyn Params> {
         self.params.clone()
+    }
+
+    fn editor(&mut self, _async_executor: AsyncExecutor<Self>) -> Option<Self::Editor> {
+        editor::create(
+            self.params.clone(),
+            self.editor_state.clone(),
+            self.gui_telemetry.take()?,
+        )
     }
 
     fn activate(
@@ -67,12 +89,15 @@ impl Plugin for Rozkurwiator {
             offline,
         );
         // Constant per sample rate; never changes with oversampling or lookahead.
-        context.set_latency_samples(self.engine.latency_samples());
+        let latency = self.engine.latency_samples();
+        context.set_latency_samples(latency);
+        self.telemetry.prepare(buffer_config.sample_rate, latency);
         true
     }
 
     fn reset(&mut self) {
         self.engine.reset();
+        self.telemetry.reset();
     }
 
     fn process(
@@ -82,10 +107,26 @@ impl Plugin for Rozkurwiator {
         _context: &mut impl ProcessContext<Self>,
     ) -> ProcessStatus {
         let params = self.params.engine_params();
-        if let [left, right] = buffer.as_slice() {
-            self.engine.process(left, right, &params);
+        if self.telemetry.take_reset_request() {
+            // TODO(M5): reset integrated loudness and true-peak max in the engine.
         }
-        // TODO(M5/M6): publish `self.engine.meter()` to the editor (atomics + rtrb ring).
+        let editor_open = self.editor_state.is_open();
+        let push = 10f32.powf(params.push_db / 20.0);
+        if let [left, right] = buffer.as_slice() {
+            // Engine calls of at most FRAME_SAMPLES, so each history frame has its own meter.
+            for (l, r) in left
+                .chunks_mut(FRAME_SAMPLES)
+                .zip(right.chunks_mut(FRAME_SAMPLES))
+            {
+                let pushed = &mut self.pushed[..l.len()];
+                for ((p, &a), &b) in pushed.iter_mut().zip(l.iter()).zip(r.iter()) {
+                    *p = 0.5 * (a + b) * push;
+                }
+                self.engine.process(l, r, &params);
+                let meter: MeterFrame = self.engine.meter();
+                self.telemetry.publish(pushed, l, r, &meter, editor_open);
+            }
+        }
         ProcessStatus::Normal
     }
 }
