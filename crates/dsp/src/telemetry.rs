@@ -52,9 +52,17 @@ pub struct MeterFrame {
     pub clip_gr_db: f32,
     /// Maximum limiter gain reduction in the block, dB, positive.
     pub lim_gr_db: f32,
-    /// Number of samples the final safety clamp changed. The test suite asserts this stays 0
-    /// once the limiter and TP safety exist.
+    /// Maximum TP safety gain reduction in the block, dB, positive (normally 0 or a few
+    /// thousandths of a dB).
+    pub safety_gr_db: f32,
+    /// Number of samples the sample clamps after the TP safety stage changed. The test suite
+    /// asserts this stays 0.
     pub clamp_count: u32,
+    /// Attenuation the matched bypass applies to the wet signal while comparing (or would
+    /// apply), dB, `≤ 0`.
+    pub match_gain_db: f32,
+    /// A matched-bypass comparison is running.
+    pub comparing: bool,
     /// Number of sample frames this telemetry covers.
     pub frames: u32,
 }
@@ -76,6 +84,11 @@ impl MeterFrame {
         }
         self.clip_gr_db = self.clip_gr_db.max(other.clip_gr_db);
         self.lim_gr_db = self.lim_gr_db.max(other.lim_gr_db);
+        self.safety_gr_db = self.safety_gr_db.max(other.safety_gr_db);
+        if other.frames > 0 {
+            self.match_gain_db = other.match_gain_db;
+            self.comparing = other.comparing;
+        }
         self.clamp_count = self.clamp_count.saturating_add(other.clamp_count);
         self.frames = self.frames.saturating_add(other.frames);
     }

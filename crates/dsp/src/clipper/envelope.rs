@@ -17,20 +17,28 @@ const MAX_VALUE: f64 = 4096.0;
 
 /// Sliding max then moving average, for non-negative inputs. Allocates only in
 /// [`HoldBox::new`].
+///
+/// The sliding max uses the van Herk / Gil-Werman scheme: the input is cut into blocks of
+/// `hold` samples; the max over the window ending at sample `i` is the max of the running
+/// prefix max of `i`'s block and the suffix max of the previous block from the window's
+/// start. That is two comparisons per sample plus one backward pass per block, with no
+/// data-dependent loops (a monotone deque needs about as many, but branches unpredictably).
+/// The result is the exact sliding max either way.
 #[derive(Debug, Clone)]
 pub(crate) struct HoldBox {
     hold: usize,
     boxlen: usize,
-    /// Monotone deque of `(index, value)` candidates for the sliding max, as a ring.
-    dq_idx: Vec<u64>,
-    dq_val: Vec<i64>,
-    dq_head: usize,
-    dq_len: usize,
+    /// The current block's values, `hold` of them used.
+    block: Vec<i64>,
+    /// Suffix maxima of the previous block: `suffix[j] = max(prev[j..hold])`.
+    suffix: Vec<i64>,
+    /// Position in the current block and its running max.
+    pos: usize,
+    prefix: i64,
     /// The last `boxlen` held values and their sum.
     ring: Vec<i64>,
     ring_pos: usize,
     sum: i64,
-    n: u64,
     inv_box: f64,
 }
 
@@ -41,14 +49,13 @@ impl HoldBox {
         let mut env = Self {
             hold: 1,
             boxlen: 1,
-            dq_idx: vec![0; capacity + 1],
-            dq_val: vec![0; capacity + 1],
-            dq_head: 0,
-            dq_len: 0,
+            block: vec![0; capacity],
+            suffix: vec![0; capacity + 1],
+            pos: 0,
+            prefix: 0,
             ring: vec![0; capacity],
             ring_pos: 0,
             sum: 0,
-            n: 0,
             inv_box: 1.0,
         };
         env.set_lengths(1, 1);
@@ -67,41 +74,40 @@ impl HoldBox {
 
     /// Clears the state.
     pub(crate) fn reset(&mut self) {
-        self.dq_head = 0;
-        self.dq_len = 0;
+        self.block.fill(0);
+        self.suffix.fill(0);
+        self.pos = 0;
+        self.prefix = 0;
         self.ring.fill(0);
         self.ring_pos = 0;
         self.sum = 0;
-        self.n = 0;
     }
 
     /// Pushes one value (`≥ 0`) and returns the envelope.
     #[inline]
     pub(crate) fn process(&mut self, x: f64) -> f64 {
-        let q = (x.clamp(0.0, MAX_VALUE) * SCALE).ceil() as i64;
-        let cap = self.dq_idx.len();
-        // Ring index `head + k` without a division (`k < cap`).
-        let wrap = |i: usize| if i >= cap { i - cap } else { i };
-        // Drop candidates that the new value dominates.
-        while self.dq_len > 0 {
-            let back = wrap(self.dq_head + self.dq_len - 1);
-            if self.dq_val[back] <= q {
-                self.dq_len -= 1;
-            } else {
-                break;
+        // Rounded up. `f64::ceil` is a library call on baseline x86-64 (no SSE4.1); the
+        // truncation is exact here (values below 2^53) and non-negative, so this is the same.
+        let v = x.clamp(0.0, MAX_VALUE) * SCALE;
+        let t = v as i64;
+        let q = if (t as f64) < v { t + 1 } else { t };
+        let pos = self.pos;
+        self.block[pos] = q;
+        self.prefix = if pos == 0 { q } else { self.prefix.max(q) };
+        // The window [i − hold + 1, i] starts at `pos + 1` in the previous block (or is the
+        // whole current block when `pos + 1 == hold`; `suffix[hold]` is 0).
+        let held = self.prefix.max(self.suffix[pos + 1]);
+        self.pos += 1;
+        if self.pos == self.hold {
+            self.pos = 0;
+            let hold = self.hold;
+            self.suffix[hold] = 0;
+            let mut m = 0;
+            for j in (0..hold).rev() {
+                m = m.max(self.block[j]);
+                self.suffix[j] = m;
             }
         }
-        let slot = wrap(self.dq_head + self.dq_len);
-        self.dq_idx[slot] = self.n;
-        self.dq_val[slot] = q;
-        self.dq_len += 1;
-        // Drop the front once it leaves the hold window.
-        if self.dq_idx[self.dq_head] + self.hold as u64 <= self.n {
-            self.dq_head = wrap(self.dq_head + 1);
-            self.dq_len -= 1;
-        }
-        self.n += 1;
-        let held = self.dq_val[self.dq_head];
 
         self.sum += held - self.ring[self.ring_pos];
         self.ring[self.ring_pos] = held;
@@ -140,6 +146,30 @@ mod tests {
                     env_n >= covered,
                     "hold {hold} box {boxlen}: y[{n}] below its window"
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn hold_is_the_exact_sliding_max() {
+        let mut rng = 0x9e37_79b9_u64;
+        let x: Vec<f64> = (0..3000)
+            .map(|_| {
+                rng ^= rng << 13;
+                rng ^= rng >> 7;
+                rng ^= rng << 17;
+                (rng >> 11) as f64 / (1u64 << 53) as f64
+            })
+            .collect();
+        for hold in [1, 2, 3, 7, 48, 100] {
+            let mut env = HoldBox::new(128);
+            env.set_lengths(hold, 1);
+            for (n, &v) in x.iter().enumerate() {
+                let y = env.process(v);
+                let start = (n + 1).saturating_sub(hold);
+                let want = x[start..=n].iter().fold(0.0f64, |m, &v| m.max(v));
+                let want = (want * SCALE).ceil() / SCALE;
+                assert_eq!(y, want, "hold {hold}, n {n}");
             }
         }
     }

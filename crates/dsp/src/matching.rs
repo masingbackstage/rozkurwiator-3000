@@ -1,0 +1,179 @@
+//! Loudness match for the matched bypass (PLAN.md §6, decision 2).
+//!
+//! [`LoudnessMatch`] measures the K-weighted energy of the processed output and of the
+//! latency-aligned dry input over the last [`WINDOW_S`] seconds and returns the gain that
+//! brings the processed signal down to the dry signal's loudness. It never boosts: the gain is
+//! at most 1, so the dry path is always heard at unity and the monitoring path cannot clip.
+//!
+//! - Energy is summed in [`BLOCK_S`] blocks (BS.1770 channel sum, `f64`). A block counts only
+//!   when the dry block reads at least [`GATE_LUFS`], so pauses do not pull the estimate.
+//! - The estimate is the ratio of the sums over the window (not an average of per-block
+//!   ratios), `gain = sqrt(ΣE_dry / ΣE_wet)`, limited to `MIN_GAIN_DB..=0` dB.
+//! - The applied gain follows the estimate through a one-pole with a [`SMOOTH_S`] time
+//!   constant, per sample. The first valid block sets it directly, so a comparison made a
+//!   few seconds after starting playback is already matched.
+
+use crate::loudness::{KWeighting, LOUDNESS_OFFSET};
+use crate::util::db_to_lin;
+
+/// Measurement window, seconds.
+pub const WINDOW_S: f64 = 10.0;
+/// Energy block length, seconds.
+pub const BLOCK_S: f64 = 0.1;
+/// Blocks whose dry loudness is below this are ignored, LUFS.
+pub const GATE_LUFS: f64 = -50.0;
+/// Time constant of the applied gain, seconds.
+pub const SMOOTH_S: f64 = 1.5;
+/// Largest attenuation, dB.
+pub const MIN_GAIN_DB: f32 = -40.0;
+
+const BLOCKS: usize = 100;
+const _: () = assert!((WINDOW_S / BLOCK_S) as usize == BLOCKS);
+
+/// Wet-to-dry loudness match. Allocation-free after [`LoudnessMatch::new`] (which does not
+/// allocate either: the block ring is a fixed array).
+#[derive(Debug, Clone)]
+pub struct LoudnessMatch {
+    kw_wet: [KWeighting; 2],
+    kw_dry: [KWeighting; 2],
+    block_len: usize,
+    pos: usize,
+    acc_wet: f64,
+    acc_dry: f64,
+    ring: [(f64, f64); BLOCKS],
+    ring_pos: usize,
+    target: f64,
+    gain: f64,
+    coef: f64,
+    valid: bool,
+}
+
+impl LoudnessMatch {
+    /// A matcher for `sample_rate` Hz.
+    pub fn new(sample_rate: f32) -> Self {
+        let fs = f64::from(sample_rate);
+        Self {
+            kw_wet: [KWeighting::new(fs); 2],
+            kw_dry: [KWeighting::new(fs); 2],
+            block_len: ((BLOCK_S * fs).round() as usize).max(1),
+            pos: 0,
+            acc_wet: 0.0,
+            acc_dry: 0.0,
+            ring: [(0.0, 0.0); BLOCKS],
+            ring_pos: 0,
+            target: 1.0,
+            gain: 1.0,
+            coef: 1.0 - (-1.0 / (SMOOTH_S * fs)).exp(),
+            valid: false,
+        }
+    }
+
+    /// Forgets everything; the gain returns to 1.
+    pub fn reset(&mut self) {
+        self.kw_wet.iter_mut().for_each(KWeighting::reset);
+        self.kw_dry.iter_mut().for_each(KWeighting::reset);
+        self.pos = 0;
+        self.acc_wet = 0.0;
+        self.acc_dry = 0.0;
+        self.ring = [(0.0, 0.0); BLOCKS];
+        self.ring_pos = 0;
+        self.target = 1.0;
+        self.gain = 1.0;
+        self.valid = false;
+    }
+
+    /// Measures one stereo frame of the processed output (`wet`) and the aligned dry input,
+    /// and returns the smoothed match gain (linear, `≤ 1`) for this frame.
+    #[inline]
+    pub fn process(&mut self, wet: [f32; 2], dry: [f32; 2]) -> f32 {
+        for c in 0..2 {
+            let w = self.kw_wet[c].process(f64::from(wet[c]));
+            let d = self.kw_dry[c].process(f64::from(dry[c]));
+            self.acc_wet += w * w;
+            self.acc_dry += d * d;
+        }
+        self.pos += 1;
+        if self.pos == self.block_len {
+            self.end_block();
+        }
+        self.gain += self.coef * (self.target - self.gain);
+        self.gain as f32
+    }
+
+    fn end_block(&mut self) {
+        let n = self.block_len as f64;
+        let (wet, dry) = (self.acc_wet / n, self.acc_dry / n);
+        self.pos = 0;
+        self.acc_wet = 0.0;
+        self.acc_dry = 0.0;
+        let dry_lufs = LOUDNESS_OFFSET + 10.0 * dry.max(1e-30).log10();
+        if dry_lufs < GATE_LUFS {
+            return;
+        }
+        self.ring[self.ring_pos] = (wet, dry);
+        self.ring_pos = (self.ring_pos + 1) % BLOCKS;
+        let (sum_wet, sum_dry) = self
+            .ring
+            .iter()
+            .fold((0.0, 0.0), |(w, d), &(bw, bd)| (w + bw, d + bd));
+        let min_gain = f64::from(db_to_lin(MIN_GAIN_DB));
+        self.target = if sum_wet > 0.0 {
+            (sum_dry / sum_wet).sqrt().clamp(min_gain, 1.0)
+        } else {
+            1.0
+        };
+        if !self.valid {
+            self.valid = true;
+            self.gain = self.target;
+        }
+    }
+
+    /// The current (smoothed) match gain, linear.
+    pub fn gain(&self) -> f32 {
+        self.gain as f32
+    }
+
+    /// Whether at least one block passed the gate since the last reset.
+    pub fn is_valid(&self) -> bool {
+        self.valid
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn run(m: &mut LoudnessMatch, wet_amp: f32, dry_amp: f32, seconds: f32) -> f32 {
+        let fs = 48_000.0;
+        let mut g = 1.0;
+        for i in 0..(seconds * fs) as usize {
+            let s = (std::f32::consts::TAU * 1000.0 * i as f32 / fs).sin();
+            g = m.process([wet_amp * s; 2], [dry_amp * s; 2]);
+        }
+        g
+    }
+
+    #[test]
+    fn matches_wet_down_to_dry() {
+        let mut m = LoudnessMatch::new(48_000.0);
+        let g = run(&mut m, 0.8, 0.2, 1.0);
+        assert!((g - 0.25).abs() < 1e-3, "{g}");
+        // Never boosts.
+        let mut m = LoudnessMatch::new(48_000.0);
+        assert_eq!(run(&mut m, 0.1, 0.5, 1.0), 1.0);
+    }
+
+    #[test]
+    fn follows_changes_slowly_and_ignores_silence() {
+        let mut m = LoudnessMatch::new(48_000.0);
+        run(&mut m, 0.8, 0.2, 10.0);
+        // Dry silent: blocks are gated, the estimate holds.
+        let g = run(&mut m, 0.8, 0.0, 5.0);
+        assert!((g - 0.25).abs() < 1e-3, "{g}");
+        // A new ratio takes over within the window, smoothed over 1.5 s.
+        let g1 = run(&mut m, 0.8, 0.4, 0.5);
+        assert!(g1 > 0.25 && g1 < 0.4, "{g1}");
+        let g2 = run(&mut m, 0.8, 0.4, 20.0);
+        assert!((g2 - 0.5).abs() < 2e-3, "{g2}");
+    }
+}

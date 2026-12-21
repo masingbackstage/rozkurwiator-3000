@@ -8,7 +8,7 @@ use std::time::Instant;
 use rozkurwiator_dsp::loudness::LoudnessMeter;
 use rozkurwiator_dsp::oversampling::{DryEquivalent, MAX_FACTOR_LOG2, Oversampler, RateFamily};
 use rozkurwiator_dsp::true_peak::TruePeakDetector;
-use rozkurwiator_dsp::{Engine, EngineParams};
+use rozkurwiator_dsp::{Engine, EngineParams, Oversampling};
 
 /// Runs every benchmark on `seconds` of stereo noise at `sample_rate` in `block`-frame blocks.
 pub fn run(sample_rate: u32, seconds: f64, block: usize) {
@@ -40,11 +40,20 @@ pub fn run(sample_rate: u32, seconds: f64, block: usize) {
         );
     };
 
-    // Whole engine (M1: Push, clamp, routing, input and output meters).
-    {
+    // Whole chain at each oversampling factor (default settings, heavy limiting on this
+    // noise).
+    for os in [
+        Oversampling::X1,
+        Oversampling::X2,
+        Oversampling::X4,
+        Oversampling::X8,
+    ] {
         let mut engine = Engine::new();
         engine.prepare(sample_rate as f32, block, false);
-        let params = EngineParams::default();
+        let params = EngineParams {
+            oversampling: os,
+            ..EngineParams::default()
+        };
         let (mut l, mut r) = (noise.clone(), noise.clone());
         let t = Instant::now();
         for (cl, cr) in l.chunks_mut(block).zip(r.chunks_mut(block)) {
@@ -52,7 +61,10 @@ pub fn run(sample_rate: u32, seconds: f64, block: usize) {
         }
         black_box((&l, &r));
         report(
-            "Engine::process (default params)",
+            &format!(
+                "Engine::process, default params, OS {}x",
+                engine.effective_oversampling(&params)
+            ),
             t.elapsed().as_secs_f64(),
         );
     }

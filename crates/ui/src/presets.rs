@@ -45,14 +45,15 @@ fn default_target() -> f32 {
 }
 
 impl Preset {
-    fn factory(name: &str, target_lufs: f32, values: &[(ParamId, f32)]) -> Self {
+    fn factory(preset: &rozkurwiator_dsp::presets::FactoryPreset) -> Self {
         Self {
-            name: name.to_owned(),
+            name: preset.name.to_owned(),
             format: PRESET_FORMAT,
-            target_lufs,
-            params: values
+            target_lufs: preset.target_lufs,
+            params: preset
+                .values
                 .iter()
-                .map(|&(id, plain)| (id.key().to_owned(), plain))
+                .map(|&(key, plain)| (key.to_owned(), plain))
                 .collect(),
             user: false,
         }
@@ -107,80 +108,13 @@ impl Preset {
     }
 }
 
-/// The factory presets from the mockup, in display order.
+/// The factory presets from the mockup, in display order. The table lives in
+/// [`rozkurwiator_dsp::presets::FACTORY`] so the CLI renders with the same settings.
 pub fn factory_presets() -> Vec<Preset> {
-    use ParamId::*;
-    vec![
-        Preset::factory("Default -4 LUFS", -4.0, &[]),
-        Preset::factory(
-            "Club smash -3",
-            -3.0,
-            &[
-                (Push, 17.0),
-                (SatAmt, 45.0),
-                (ClipShape, 90.0),
-                (ClipDetail, 85.0),
-                (LimRel, 60.0),
-            ],
-        ),
-        Preset::factory(
-            "Transparent -6",
-            -6.0,
-            &[
-                (Push, 10.0),
-                (SatAmt, 15.0),
-                (SatTilt, 3.0),
-                (ClipShape, 55.0),
-                (ClipDetail, 100.0),
-                (LimRel, 120.0),
-            ],
-        ),
-        Preset::factory(
-            "Wide sides -5",
-            -5.0,
-            &[
-                (Push, 12.0),
-                (Ms, 1.0),
-                (SatSide, 4.0),
-                (SatAmt, 35.0),
-                (ClipDetail, 100.0),
-            ],
-        ),
-        Preset::factory(
-            "Warm tape -5",
-            -5.0,
-            &[
-                (Push, 12.0),
-                (SatAmt, 40.0),
-                (SatChar, 50.0),
-                (ClipShape, 50.0),
-                (ClipSym, 30.0),
-                (ClipDetail, 90.0),
-            ],
-        ),
-        Preset::factory(
-            "Streaming -9",
-            -9.0,
-            &[
-                (Push, 6.0),
-                (SatAmt, 10.0),
-                (ClipShape, 40.0),
-                (ClipDetail, 100.0),
-                (LimRel, 150.0),
-                (Ceiling, -1.0),
-            ],
-        ),
-        Preset::factory(
-            "Init",
-            DEFAULT_TARGET_LUFS,
-            &[
-                (Push, 0.0),
-                (SatAmt, 0.0),
-                (ClipShape, 100.0),
-                (ClipDetail, 0.0),
-            ],
-        ),
-    ]
+    rozkurwiator_dsp::presets::FACTORY
+        .iter()
+        .map(Preset::factory)
+        .collect()
 }
 
 /// Default user preset directory: `<data dir>/Rozkurwiator 3000/presets`, e.g.

@@ -122,6 +122,14 @@ impl Trim {
     /// only delayed (the state keeps running so switching back on is seamless).
     #[inline]
     pub fn process_sample(&mut self, x: f32, target: f32, active: bool) -> f32 {
+        self.process_sample_weighted(x, target, if active { 1.0 } else { 0.0 })
+    }
+
+    /// Like [`Trim::process_sample`], with the correction scaled by `weight` (`0..=1`): the
+    /// output is `delayed + weight · (corrected − delayed)`. Used to fade the trim in and out
+    /// together with the clipper.
+    #[inline]
+    pub fn process_sample_weighted(&mut self, x: f32, target: f32, weight: f32) -> f32 {
         self.pos += 1;
         if self.pos == self.ring.len() {
             self.pos = 0;
@@ -153,7 +161,7 @@ impl Trim {
         let peak_p = self.peak[0].process(pp);
         let peak_n = self.peak[1].process(pn);
         let delayed = self.past(self.det_latency + self.lookahead);
-        if !active {
+        if weight <= 0.0 {
             return delayed;
         }
         let s = en - ep;
@@ -162,10 +170,12 @@ impl Trim {
         let worst = (peak_p + self.dc_max * en - self.dc_min * ep)
             .max(peak_n + self.dc_max * ep - self.dc_min * en);
         let y = f64::from(delayed) + s;
-        if worst > t {
-            (y * (t / worst)) as f32
-        } else {
+        let y = if worst > t { y * (t / worst) } else { y };
+        if weight >= 1.0 {
             y as f32
+        } else {
+            let d = f64::from(delayed);
+            (d + f64::from(weight) * (y - d)) as f32
         }
     }
 }

@@ -1,9 +1,12 @@
-//! Static transfer curve for the CURVE display, computed in the GUI from parameters.
-//!
-//! TODO(M2/M3): the real saturation (M2) and detail-clipper (M3) curves live in `dsp`. Once they
-//! exist, point [`Transfer::SATURATION`] and [`Transfer::CLIPPER`] at thin wrappers around the
-//! `dsp` functions. Until then the placeholders below reproduce the mockup's simulation: a
-//! normalized biased tanh for saturation and a soft-knee clip at the ceiling.
+//! Static transfer curve for the CURVE display, computed in the GUI from parameters with the
+//! same `dsp` functions the audio thread's stages are built on
+//! ([`rozkurwiator_dsp::saturation::transfer`], [`rozkurwiator_dsp::clipper::transfer`]):
+//! the steady-state, low-frequency curve of each stage (no tilt, memory or DETAIL ride),
+//! composed in chain order. The display draws the ceiling, which the limiter holds, as the
+//! blue lines.
+
+use rozkurwiator_dsp::clipper::{self, ClipperParams};
+use rozkurwiator_dsp::saturation::{self, SaturationParams};
 
 /// Parameters the curve depends on, in plain units.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -46,10 +49,10 @@ pub struct Transfer {
 }
 
 impl Transfer {
-    /// TODO(M2): replace with the `dsp` saturation curve.
-    pub const SATURATION: TransferFn = saturation_placeholder;
-    /// TODO(M3): replace with the `dsp` clipper curve.
-    pub const CLIPPER: TransferFn = clipper_placeholder;
+    /// The saturation stage's static curve.
+    pub const SATURATION: TransferFn = saturation_curve;
+    /// The detail clipper's static curve.
+    pub const CLIPPER: TransferFn = clipper_curve;
 
     /// Saturation followed by the clipper.
     pub fn chain(&self, x: f32, params: &CurveParams) -> f32 {
@@ -66,50 +69,32 @@ impl Default for Transfer {
     }
 }
 
-/// Placeholder saturation: the mockup's normalized biased tanh with dry/wet mix.
-pub fn saturation_placeholder(x: f32, p: &CurveParams) -> f32 {
-    if !p.sat_on {
-        return x;
-    }
-    let t = p.ceiling();
-    let g = p.sat_amount / 100.0 * 1.2;
-    let mix = p.sat_mix / 100.0;
-    let wet = if g < 1e-4 {
-        x
-    } else {
-        let b = p.sat_character / 100.0 * 0.35;
-        let tb = (g * b).tanh();
-        let n = 1.0 / (1.0 - tb * tb);
-        t * ((g * (x / t + b)).tanh() - tb) / g * n
+/// Saturation: the normalized biased tanh with dry/wet mix
+/// ([`rozkurwiator_dsp::saturation::transfer`]).
+pub fn saturation_curve(x: f32, p: &CurveParams) -> f32 {
+    let sp = SaturationParams {
+        on: p.sat_on,
+        drive: p.sat_amount,
+        tilt_db: 0.0,
+        even_odd: p.sat_character,
+        mix: p.sat_mix,
+        side_db: 0.0,
+        mid_side: false,
+        ceiling_db: p.ceiling_db,
     };
-    x * (1.0 - mix) + wet * mix
+    saturation::transfer(x, &sp)
 }
 
-/// Placeholder clipper: soft knee starting at `shape` × ceiling, hard clip at 100 %, with a
-/// symmetry bias. TODO(M3): replace with the detail clipper's static curve.
-pub fn clipper_placeholder(x: f32, p: &CurveParams) -> f32 {
-    if !p.clip_on {
-        return x;
-    }
-    let t = p.ceiling();
-    let k = (p.clip_shape / 100.0).min(0.999);
-    let base = |u: f32| {
-        let a = u.abs();
-        if a <= k {
-            u
-        } else {
-            let w = 1.0 - k;
-            u.signum() * (k + w * ((a - k) / w).tanh())
-        }
+/// Clipper: the SHAPE curve with SYMMETRY's thresholds ([`rozkurwiator_dsp::clipper::transfer`]).
+pub fn clipper_curve(x: f32, p: &CurveParams) -> f32 {
+    let cp = ClipperParams {
+        on: p.clip_on,
+        ceiling_db: p.ceiling_db,
+        shape: p.clip_shape,
+        detail: 0.0,
+        symmetry: p.clip_symmetry,
     };
-    let bias = p.clip_symmetry / 100.0 * 0.35;
-    let u = x / t;
-    let y = if bias != 0.0 {
-        base(u + bias) - base(bias)
-    } else {
-        base(u)
-    };
-    t * y
+    clipper::transfer(x, &cp)
 }
 
 #[cfg(test)]
@@ -146,6 +131,18 @@ mod tests {
             let x = i as f32 / 100.0;
             assert!(tr.chain(x, &p).abs() <= p.ceiling() + 1e-6, "{x}");
         }
+    }
+
+    #[test]
+    fn curves_follow_the_dsp() {
+        let p = params();
+        // Default drive: 0.9 dB of gain reduction at the ceiling, before Even/Odd.
+        let y = Transfer::SATURATION(p.ceiling(), &p);
+        assert!(y < p.ceiling() && y > 0.8 * p.ceiling(), "{y}");
+        let mut hard = p;
+        hard.clip_shape = 100.0;
+        assert!((Transfer::CLIPPER(2.0, &hard) - hard.ceiling()).abs() < 1e-6);
+        assert_eq!(Transfer::CLIPPER(0.5, &hard), 0.5);
     }
 
     #[test]

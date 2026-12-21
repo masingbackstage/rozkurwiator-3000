@@ -36,8 +36,9 @@
 //!   (first-order high-pass at [`DC_BLOCK_HZ`]).
 //! - SHAPE selects σ ([`shape::sigma_for_shape`]) and a set of [`ShapeTables`]. A change
 //!   rebuilds the tables into a spare slot and crossfades the error over [`SHAPE_FADE_MS`].
-//!   `set_params` currently rebuilds on the audio thread when σ moves by more than
-//!   [`SHAPE_REBUILD_STEP`] (about a millisecond of CPU, no allocation); M5 builds them on a
+//!   By default `set_params` rebuilds on the calling thread when σ moves by more than
+//!   [`SHAPE_REBUILD_STEP`] (about a millisecond of CPU, no allocation). With
+//!   [`DetailClipper::set_external_tables`] (the plugin) the caller builds them on a
 //!   background thread and hands them in with [`DetailClipper::install_shape_tables`].
 //!
 //! # Trim
@@ -89,6 +90,9 @@ pub const TRIM_MARGIN_DB: f32 = 0.0001;
 pub const SHAPE_FADE_MS: f64 = 10.0;
 /// σ change that triggers a table rebuild in [`DetailClipper::set_params`].
 pub const SHAPE_REBUILD_STEP: f64 = 0.005;
+/// Fade of the clip error when the module is switched on or off or the oversampling factor
+/// changes, ms.
+pub const FADE_MS: f64 = 10.0;
 /// Below this step (in the signal's units) ADAA1 falls back to the midpoint value.
 const ADAA_EPS: f64 = 1e-6;
 
@@ -388,6 +392,7 @@ impl Channel {
     }
 
     /// Clips one block (at most `max_block` frames) in place.
+    #[allow(clippy::too_many_arguments)]
     fn process(
         &mut self,
         x: &mut [f32],
@@ -396,6 +401,7 @@ impl Channel {
         fade: Fade,
         hp_r: f64,
         rt: &RideTable,
+        weights: &[f32],
     ) {
         let n = x.len();
         let ride = d.r > 0.0;
@@ -510,12 +516,17 @@ impl Channel {
         }
         self.os_x.process_down(&mut self.err[..n]);
 
-        for (s, &e) in x.iter_mut().zip(&self.err[..n]) {
+        for ((s, &e), &w) in x.iter_mut().zip(&self.err[..n]).zip(weights) {
             let e = f64::from(e);
             let y = hp_r * (self.hp_y1 + e - self.hp_x1);
             self.hp_x1 = e;
             self.hp_y1 = flush_denormal_f64(y);
-            *s = self.dry.process(*s) + y as f32;
+            let d = self.dry.process(*s);
+            *s = if w == 1.0 {
+                d + y as f32
+            } else {
+                d + w * y as f32
+            };
         }
     }
 }
@@ -545,10 +556,24 @@ pub struct DetailClipper {
     pending_sigma: Option<f64>,
     params: ClipperParams,
     derived: Derived,
+    /// The oversampled path is live (on, or fading out).
     running: bool,
     /// Nothing processed since `new` or `reset`: parameter changes apply without a fade.
     fresh: bool,
     trim_on: bool,
+    /// Requested oversampling factor; `factor` follows it once the error has faded out.
+    factor_target: u32,
+    /// Weight of the clip error and of the trim's correction, `0..=1`.
+    gate: f64,
+    gate_step: f64,
+    /// Samples left before a restarted oversampled path produces valid error.
+    warmup: usize,
+    warmup_len: usize,
+    /// Per-sample gate values of the current chunk.
+    weights: Vec<f32>,
+    /// Tables are built by the caller ([`DetailClipper::set_external_tables`]).
+    external_tables: bool,
+    wanted_sigma: f64,
     hp_r: f64,
     latency: usize,
     gr_db: f32,
@@ -593,6 +618,16 @@ impl DetailClipper {
             running: params.on,
             fresh: true,
             trim_on: true,
+            factor_target: 1,
+            gate: if params.on { 1.0 } else { 0.0 },
+            gate_step: 1.0 / (FADE_MS * 1e-3 * f64::from(sample_rate)),
+            warmup: 0,
+            // The restarted path's start-up transient reaches the output within the
+            // oversampling round trip plus the envelope delay.
+            warmup_len: latency_samples(RateFamily::from_sample_rate(sample_rate)) + env_base + 4,
+            weights: vec![0.0; max_block],
+            external_tables: false,
+            wanted_sigma: sigma,
             hp_r: (-2.0 * std::f64::consts::PI * DC_BLOCK_HZ / f64::from(sample_rate)).exp(),
             latency,
             gr_db: 0.0,
@@ -615,12 +650,16 @@ impl DetailClipper {
 
     /// Updates the parameters. Never allocates. If SHAPE moved σ by more than
     /// [`SHAPE_REBUILD_STEP`] (or reached or left the hard clip), the spare table slot is
-    /// rebuilt here and crossfaded in (M5 moves the rebuild to a background thread through
-    /// [`DetailClipper::install_shape_tables`]).
+    /// rebuilt here and crossfaded in, unless tables are external
+    /// ([`DetailClipper::set_external_tables`]).
     pub fn set_params(&mut self, p: &ClipperParams) {
         self.params = *p;
         self.derived = Derived::new(p);
         let sigma = sigma_for_shape(p.shape);
+        if self.external_tables {
+            self.wanted_sigma = sigma;
+            return;
+        }
         let latest = self.pending_sigma.unwrap_or(
             self.tables[if self.fade.is_some() {
                 1 - self.cur
@@ -651,9 +690,15 @@ impl DetailClipper {
     }
 
     /// Installs tables built elsewhere (for example on a background thread) and crossfades
-    /// to them. A crossfade in progress is completed first. Returns the replaced tables so
-    /// the caller can drop them off the audio thread. Never allocates.
+    /// to them. A crossfade in progress is completed first. Right after [`DetailClipper::new`]
+    /// or [`DetailClipper::reset`] the tables replace the current ones without a fade.
+    /// Returns the replaced tables so the caller can drop them off the audio thread. Never
+    /// allocates.
     pub fn install_shape_tables(&mut self, tables: ShapeTables) -> ShapeTables {
+        if self.fresh && self.fade.is_none() {
+            self.pending_sigma = None;
+            return std::mem::replace(&mut self.tables[self.cur], tables);
+        }
         if self.fade.take().is_some() {
             self.cur = 1 - self.cur;
         }
@@ -661,6 +706,37 @@ impl DetailClipper {
         let old = std::mem::replace(&mut self.tables[1 - self.cur], tables);
         self.fade = Some(0.0);
         old
+    }
+
+    /// Switches table building to the caller: [`DetailClipper::set_params`] then never
+    /// rebuilds a table on the calling thread; [`DetailClipper::shape_request`] reports the σ
+    /// the current SHAPE needs, and the caller builds it (`ShapeTables::new(σ)`, which
+    /// allocates) and hands it in with [`DetailClipper::install_shape_tables`]. The plugin
+    /// does this on a background thread. Off by default (offline use rebuilds in place).
+    pub fn set_external_tables(&mut self, external: bool) {
+        self.external_tables = external;
+        if external {
+            self.pending_sigma = None;
+            self.wanted_sigma = sigma_for_shape(self.params.shape);
+        }
+    }
+
+    /// Whether tables are built by the caller ([`DetailClipper::set_external_tables`]).
+    pub fn external_tables(&self) -> bool {
+        self.external_tables
+    }
+
+    /// With external tables: the σ that SHAPE asks for, if the tables in use (or being
+    /// faded in) differ from it by more than [`SHAPE_REBUILD_STEP`] or one of them is the hard
+    /// clip. `None` otherwise, and always `None` without external tables.
+    pub fn shape_request(&self) -> Option<f64> {
+        if !self.external_tables {
+            return None;
+        }
+        let latest = self.sigma();
+        let wanted = self.wanted_sigma;
+        let hard_change = (wanted == 0.0) != (latest == 0.0);
+        (hard_change || (wanted - latest).abs() > SHAPE_REBUILD_STEP).then_some(wanted)
     }
 
     /// σ of the curve currently in use (the target of a running crossfade).
@@ -675,12 +751,15 @@ impl DetailClipper {
 
     /// Sets the effective oversampling factor (1, 2, 4, 8 or 16; see
     /// [`Oversampling::effective_factor`](crate::Oversampling::effective_factor)). Other
-    /// values round down to a power of two. A change restarts the oversampled path from
-    /// silence; the engine crossfades (M5). Latency does not change.
+    /// values round down to a power of two. A change fades the clip error out over
+    /// [`FADE_MS`], restarts the oversampled path at the new factor, waits until its start-up
+    /// transient has passed and fades the error back in; the dry path is never interrupted.
+    /// Right after [`DetailClipper::new`] or [`DetailClipper::reset`] the factor applies at
+    /// once. Latency does not change.
     pub fn set_oversampling(&mut self, factor: u32) {
-        let f = 1u32 << factor.clamp(1, 1 << MAX_FACTOR_LOG2).ilog2();
-        if f != self.factor {
-            self.factor = f;
+        self.factor_target = 1u32 << factor.clamp(1, 1 << MAX_FACTOR_LOG2).ilog2();
+        if self.fresh && self.factor_target != self.factor {
+            self.factor = self.factor_target;
             self.configure();
         }
     }
@@ -692,7 +771,8 @@ impl DetailClipper {
         self.trim_on = enabled;
     }
 
-    /// The effective oversampling factor in use.
+    /// The effective oversampling factor in use (a requested change takes effect after the
+    /// fade-out).
     pub fn oversampling(&self) -> u32 {
         self.factor
     }
@@ -716,12 +796,19 @@ impl DetailClipper {
         if self.fade.take().is_some() {
             self.cur = 1 - self.cur;
         }
+        if self.factor_target != self.factor {
+            self.factor = self.factor_target;
+            self.configure();
+        }
         self.fresh = true;
+        self.warmup = 0;
         self.gr_db = 0.0;
     }
 
-    /// Largest gain reduction of the last [`DetailClipper::process`] call, dB, positive:
-    /// the input-to-output peak ratio at samples where the input exceeds half the ceiling.
+    /// Largest gain reduction of the last [`DetailClipper::process`] call, dB, positive: the
+    /// ratio of the (aligned) input peak to the output peak per channel and chunk, where the
+    /// input peak exceeds half the ceiling. Peaks rather than single samples, because the
+    /// ride moves zero crossings and a per-sample ratio would explode there.
     pub fn gain_reduction_db(&self) -> f32 {
         self.gr_db
     }
@@ -741,19 +828,57 @@ impl DetailClipper {
         self.gr_db = 20.0 * max_ratio.log10();
     }
 
-    fn process_chunk(&mut self, left: &mut [f32], right: &mut [f32]) -> f32 {
+    /// Advances the on/off and reconfiguration gate over `n` samples into `self.weights`.
+    fn advance_gate(&mut self, n: usize) {
         let on = self.params.on;
-        if on && !self.running {
-            // Turning on: the oversampled path restarts from silence.
+        if self.fresh {
+            // First block after new/reset: everything applies at once (the state is silence,
+            // which is a valid history for any factor).
+            self.gate = if on { 1.0 } else { 0.0 };
+            self.running = on;
+            self.warmup = 0;
+        }
+        if self.factor_target != self.factor && self.gate == 0.0 {
+            self.factor = self.factor_target;
+            self.configure();
+            if self.running {
+                self.warmup = self.warmup_len;
+            }
+        }
+        let gate_on = on && self.factor_target == self.factor;
+        if gate_on && !self.running {
+            // Turning on: the oversampled path restarts from silence; its output is muted
+            // until the start-up transient has passed, then the error fades in.
             for ch in &mut self.channels {
                 ch.reset_os_state();
             }
+            self.running = true;
+            self.warmup = self.warmup_len;
         }
-        self.running = on;
+        for w in &mut self.weights[..n] {
+            if self.warmup > 0 {
+                self.warmup -= 1;
+            } else if gate_on {
+                self.gate = (self.gate + self.gate_step).min(1.0);
+            } else {
+                self.gate = (self.gate - self.gate_step).max(0.0);
+            }
+            *w = self.gate as f32;
+        }
+        if !on && self.gate == 0.0 {
+            self.running = false;
+        }
+    }
+
+    fn process_chunk(&mut self, left: &mut [f32], right: &mut [f32]) -> f32 {
+        let n = left.len();
+        self.advance_gate(n);
+        // Still live while any sample of the chunk carries error (the gate may have reached 0
+        // inside it) or while warming up.
+        let on = self.running || self.weights[..n].iter().any(|&w| w > 0.0);
         self.start_pending_fade();
         self.fresh = false;
 
-        let n = left.len();
         let os_len = (n * self.factor as usize) as f64;
         let step = 1.0 / (SHAPE_FADE_MS * 1e-3 * f64::from(self.sample_rate) * self.factor as f64);
         let fade = Fade {
@@ -775,6 +900,7 @@ impl DetailClipper {
             for (a, &s) in aligned.iter_mut().zip(x.iter()) {
                 *a = meter.process(s);
             }
+            let weights = &self.weights[..n];
             if on {
                 ch.process(
                     x,
@@ -783,16 +909,20 @@ impl DetailClipper {
                     fade,
                     self.hp_r,
                     &self.ride_table,
+                    weights,
                 );
             } else {
                 ch.idle(x);
             }
-            for (s, &a) in x.iter_mut().zip(aligned.iter()) {
-                *s = trim.process_sample(*s, target, on && self.trim_on);
-                // Gain reduction where the input is loud enough for it to mean something.
-                if a.abs() > half {
-                    max_ratio = max_ratio.max(a.abs() / s.abs().max(1e-6));
-                }
+            let trim_on = on && self.trim_on;
+            for (s, &w) in x.iter_mut().zip(weights) {
+                *s = trim.process_sample_weighted(*s, target, if trim_on { w } else { 0.0 });
+            }
+            // Gain reduction where the input is loud enough for it to mean something.
+            let in_peak = aligned[..n].iter().fold(0.0f32, |m, a| m.max(a.abs()));
+            if in_peak > half {
+                let out_peak = x.iter().fold(0.0f32, |m, s| m.max(s.abs()));
+                max_ratio = max_ratio.max(in_peak / out_peak.max(1e-6));
             }
         }
         if let Some(pos) = self.fade {

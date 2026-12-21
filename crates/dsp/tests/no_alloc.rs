@@ -1,10 +1,11 @@
 //! `Engine::process`, `Engine::reset` and the processing of every stage must not allocate.
 
 use assert_no_alloc::{AllocDisabler, assert_no_alloc, reset_violation_count, violation_count};
+use rozkurwiator_dsp::clipper::ShapeTables;
 use rozkurwiator_dsp::loudness::LoudnessMeter;
 use rozkurwiator_dsp::oversampling::{DryEquivalent, MAX_FACTOR_LOG2, Oversampler, RateFamily};
 use rozkurwiator_dsp::true_peak::TruePeakDetector;
-use rozkurwiator_dsp::{Engine, EngineParams};
+use rozkurwiator_dsp::{DitherMode, Engine, EngineParams, Oversampling};
 
 #[global_allocator]
 static ALLOC: AllocDisabler = AllocDisabler;
@@ -13,36 +14,83 @@ static ALLOC: AllocDisabler = AllocDisabler;
 fn process_and_reset_do_not_allocate() {
     let mut engine = Engine::new();
     engine.prepare(48_000.0, 256, false);
+    engine.set_external_shape_tables(true);
+    // Built off the "audio thread" (outside the no-alloc section), installed inside it.
+    let mut spare = vec![
+        ShapeTables::for_shape(20.0),
+        ShapeTables::for_shape(100.0),
+        ShapeTables::for_shape(50.0),
+    ];
+    let mut retired = Vec::with_capacity(spare.len());
 
     let mut left: Vec<f32> = (0..2048).map(|i| (i as f32 * 0.01).sin()).collect();
     let mut right = left.clone();
+    let base = EngineParams::default();
     let param_sets = [
-        EngineParams::default(),
+        base,
         EngineParams {
             delta: true,
-            ..EngineParams::default()
+            ..base
         },
         EngineParams {
             matched_bypass: true,
-            ..EngineParams::default()
+            ..base
         },
+        EngineParams { ..base },
         EngineParams {
             bypass: true,
-            ..EngineParams::default()
+            ..base
+        },
+        EngineParams {
+            oversampling: Oversampling::X1,
+            push_db: 24.0,
+            ceiling_db: -3.0,
+            out_trim_db: -6.0,
+            ..base
+        },
+        EngineParams {
+            oversampling: Oversampling::X4,
+            sat_on: false,
+            clip_shape: 20.0,
+            lim_lookahead_ms: 5.0,
+            dither: DitherMode::Shaped16,
+            ..base
+        },
+        EngineParams {
+            oversampling: Oversampling::X2,
+            clip_on: false,
+            lim_on: false,
+            mid_side: true,
+            true_peak: false,
+            ..base
+        },
+        EngineParams {
+            oversampling: Oversampling::X8,
+            clip_shape: 100.0,
+            auto_release: false,
+            ..base
         },
     ];
 
     reset_violation_count();
     assert_no_alloc(|| {
-        for p in &param_sets {
+        for (i, p) in param_sets.iter().enumerate() {
             // Longer than max_block, so the internal split runs too.
             engine.process(&mut left, &mut right, p);
             engine.process(&mut left[..7], &mut right[..7], p);
             let _ = engine.meter();
+            let _ = engine.shape_request();
+            if let Some(tables) = spare.pop() {
+                retired.push(engine.install_shape_tables(tables));
+            }
+            if i == 3 {
+                engine.reset_meters();
+            }
         }
         engine.reset();
     });
     assert_eq!(violation_count(), 0, "allocation inside process/reset");
+    assert_eq!(retired.len(), 3);
 }
 
 #[test]

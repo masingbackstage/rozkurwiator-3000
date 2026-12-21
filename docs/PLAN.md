@@ -1,6 +1,6 @@
 # Implementation plan
 
-Status: M1 (DSP foundations), 2026-12-21. Source of truth for features: [`design/ui-mockup.html`](../design/ui-mockup.html).
+Status: M5 (plugin integration) done, 2026-12-21; M6 (editor) in progress. Source of truth for features: [`design/ui-mockup.html`](../design/ui-mockup.html).
 
 ## Goals
 
@@ -11,9 +11,11 @@ Status: M1 (DSP foundations), 2026-12-21. Source of truth for features: [`design
 ## Signal chain
 
 ```
-in ─► Push ─► SATURATION ─► DETAIL CLIPPER ─► TRIM ─► LIMITER ─► TP SAFETY ─► clamp ─► out trim ─► dither ─► out
- └─ dry path (delayed by total latency, through the equivalent oversampling filter) ─► matched bypass, delta
+in ─► ×Push/C ─► SATURATION ─► DETAIL CLIPPER ─► TRIM ─► LIMITER ─► TP SAFETY ─► ×C ─► clamp ─► out trim ─► dither ─► out
+ └─ dry path (delayed by the total latency) ─► host bypass, matched bypass, delta
 ```
+
+The ceiling `C` is applied as a gain pair (M5): every stage is scale-invariant in its threshold, so all of them run at an internal ceiling of 0 dBFS; the input is scaled by `Push/C` and the output by `C` delayed by the total latency. Push, `C` and out trim are smoothed per sample (20 ms one-pole); the stages smooth their own controls. A ceiling move therefore never changes a threshold inside the chain and cannot overshoot. The dry path is a plain delay: every stage runs in residual form and passes a signal it does not touch unchanged, so the idle chain is a pure delay (bit-identical with saturation off and SHAPE 100%; at SHAPE < 100% the soft knee is never exactly linear, about -114 to -120 dB at -20 dBFS).
 
 | Stage | Design | Where it's specified |
 |---|---|---|
@@ -28,7 +30,16 @@ in ─► Push ─► SATURATION ─► DETAIL CLIPPER ─► TRIM ─► LIMITE
 
 ### Latency policy
 
-Latency is constant: the plugin always reports the worst case (16x, 5 ms lookahead, all stages). Changing oversampling, lookahead or switching to 16x for offline render never changes reported latency, because hosts handle latency changes inconsistently. Expected total is about 9–11 ms at 48 kHz. The `LAT` readout in the UI shows this fixed value.
+Latency is constant: the plugin always reports the worst case (16x, 5 ms lookahead, all stages). Changing oversampling, lookahead or switching to 16x for offline render never changes reported latency, because hosts handle latency changes inconsistently. Each stage keeps its full latency when switched off, so no extra padding is needed. The plugin sets the value once in `activate`; the `LAT` readout in the UI shows it. Measured (impulse test at every OS setting, module switch, lookahead and offline mode):
+
+| Rate | Saturation | Clipper + trim | Limiter | TP safety | Total |
+|---|---|---|---|---|---|
+| 44.1 kHz | 73 | 232 | 252 | 42 | 599 (13.58 ms) |
+| 48 kHz | 44 | 217 | 271 | 43 | 575 (11.98 ms) |
+| 88.2 kHz | 73 | 386 | 472 | 53 | 984 (11.16 ms) |
+| 96 kHz | 44 | 385 | 511 | 55 | 995 (10.36 ms) |
+| 176.4 kHz | 73 | 695 | 913 | 75 | 1756 (9.95 ms) |
+| 192 kHz | 44 | 721 | 991 | 79 | 1835 (9.56 ms) |
 
 ## 1. Oversampling
 
@@ -77,7 +88,8 @@ y1 = x_aligned + HP5Hz(↓e)  ─► trim ─► limiter
 - The ride's `ln cosh` and `tanh` come from a 4097-point Hermite table (accurate to 1e-11). It was the largest cost at 8x.
 - DETAIL 0% is an ordinary clipper: it matches an independent oversampled ADAA1 hard clipper to -129…-133 dB at 1x–16x.
 - SHAPE: `f_σ(u) = F_σ(κu)`, a hard clip convolved with a Gaussian of width σ, `κ = 1/erf(1/(σ√2))` (unit slope at 0). σ comes from `tools/clipper/shape_sigma.py`, which moves the knee (first 0.1 dB of gain reduction) linearly from -13.4 dB re T at 0% to the hard clip at 100%: 0% → 0.9815 (κ 1.446), 25% → 0.414, 50% → 0.318, 75% → 0.222 (κ 1.000007), 90% → 0.129, 100% → 0. The script writes the 101-entry table to `clipper/sigma_table.rs`; `--check` verifies it. The residual `g` and its antiderivative come from 4097-point cubic Hermite tables (closed forms via erfc, errors below 1e-9 and 1e-12). σ below 1e-3 uses the closed-form hard clip.
-- `ShapeTables` are built with `ShapeTables::new(σ)` (allocates) and swapped in with `install_shape_tables`, which returns the old set for dropping off the audio thread. Until M5 builds them on a background thread, `set_params` rebuilds the spare slot in place (no allocation) when σ moves by more than 0.005. The error crossfades between the two slots over 10 ms.
+- `ShapeTables` are built with `ShapeTables::new(σ)` (allocates) and swapped in with `install_shape_tables`, which returns the old set for dropping off the audio thread. The error crossfades between the two slots over 10 ms. In the plugin (M5) the tables are external: `Engine::shape_request` reports the σ SHAPE needs, the audio thread posts a background task that builds the tables and returns them through an `rtrb` ring, the audio thread installs them and pushes the old set into a second ring that the background thread drains and drops. `activate` builds the tables for the current SHAPE directly. Offline users (CLI, Learn) leave this off and `set_params` rebuilds the spare slot in place (no allocation) when σ moves by more than 0.005.
+- On/off and oversampling changes (M5): the clip error and the trim's correction fade out over 10 ms, the oversampled path restarts at the new factor, stays muted until its start-up transient has passed (round-trip latency + envelope + 4 samples) and fades back in. The dry path never stops, so the switch is click-free (tested: no step or kink larger than in steady renders).
 - SYMMETRY: `c+ = T·10^(−6·max(a,0)/20)`, `c− = T·10^(−6·max(−a,0)/20)`. The curve is `c+·f(b/c+)` for `b ≥ 0` and `c−·f(b/c−)` below. DC is removed from the error signal only (first-order high-pass at 5 Hz).
 - Trim: two lookahead envelopes per polarity (0.5 ms; plateau over the two intervals touching the sample plus one on each side) follow the 4x BS.1770 detector's excess and peak. Each interval's reading goes to the polarity of its samples, or to both across a sign change. The trim subtracts the excess as a smooth shift. Where both polarities exceed T in one window, or the shift would push the other polarity over, a gain takes out the rest. The excess is divided by the smallest DC gain of the detector's phases (0.973), because a shift moves each phase reading by its DC gain. Sample peaks never exceed T (`T − 0.0001 dB`). The 4x true peak is within +0.03 dB at 2x–16x and +0.25 dB at 1x, where transients overshoot more. On steady high tones the gain follows the detector's reading as it beats against the sample grid, which adds sidebands: -38 dB re the tone on a clipped 12 kHz sine, -50 to -56 dB at 5–7 kHz. The aliasing limits below are for the clipper alone.
 - Latency is constant for a sample rate: split 2 ms + envelope 1 ms + oversampling round trip + trim (0.5 ms + 5). That is 217 samples (4.52 ms) at 48k, 232 (5.26 ms) at 44.1k and 385 (4.01 ms) at 96k.
@@ -127,9 +139,11 @@ Implemented in M4: `dsp::dither`.
 ## 6. Metering, Learn, bypass and delta
 
 - Meter values cross to the GUI as `AtomicF32` (max since last read). History frames go through an `rtrb` ring (about every 256 samples). Scope snapshots use `triple_buffer`. The transfer curve is computed in the GUI from parameters with the same `dsp` functions.
-- Learn: capture 6 s of input, then a background task bisects Push (0–24 dB, about 8 steps) on a clone of the DSP chain until integrated loudness is within 0.1 LU of the target. The result is set through the GUI context, so undo and automation see it.
-- Matched bypass: loudness match from K-weighted energy over about 10 s (ratio of sums, gated below -50 LUFS), smoothed 1.5 s, 10 ms crossfade. The wet chain keeps running.
-- Delta: `wet_before_trim − Push · dry_eq`. `dry_eq` passes through the equivalent filter of the oversampling pair, so delta nulls exactly when nothing is processed.
+- Telemetry (M5): input and output sample peaks, clipper GR (input-to-output peak ratio per block), limiter GR, TP-safety GR, output momentary / short-term / integrated loudness, output true peak since RESET, PLR (true peak − integrated), safety clamp count since RESET (shown as a red `!` on TRUE PEAK; the tests require 0), matched-bypass attenuation. RESET clears integrated loudness, true peak and the clamp count.
+- Learn: the editor asks; the audio thread copies 6 s of input (before Push, silent blocks skipped) into an `rtrb` ring sized in `activate` (no allocation, no locks). The editor then takes the samples and starts a worker thread that runs `dsp::learn::learn_push` on its own real-time `Engine` with the settings of that moment and the persisted target: a bracketed secant search with bisection fallback over Push 0–24 dB, stopping within 0.1 LU (typically 3–5 evaluations, at most 10; the first guess is `target − input loudness`). The editor sets Push through the host (one undoable gesture). The button shows `LISTEN n%` and `SEARCH n`; clicking again cancels; the hint line reports the result. When the target is out of reach, Push goes to the nearest end and the hint says so.
+- Matched bypass (decision 2): pressing it plays the dry input at unity and starts a comparison. Releasing it while the comparison lasts plays the wet signal turned down to the dry loudness, so toggling is a loudness-fair A/B between dry and wet-at-dry-loudness. The match gain is `sqrt(Σ dry / Σ wet)` of K-weighted energy over the last 10 s (100 ms blocks, a block counts only when the dry signal is above -50 LUFS), clamped to [-40 dB, 0 dB] (the wet signal is never boosted), smoothed with a 1.5 s one-pole; entering the match glides over 10 ms. Changing any parameter that shapes the sound (anything except Delta, Matched Bypass and host Bypass) ends the comparison and the wet signal glides back to full level over 0.5 s. The wet chain keeps running throughout; route changes (wet, dry, delta) crossfade linearly over 10 ms.
+- Delta: `C_aligned · y − Push_aligned · dry_aligned`, before out trim and dither. Because the idle chain is a pure delay, delta is silent when nothing is processed (−∞ with SHAPE 100%; with the soft knee it measures the knee). It rebuilds the wet signal to -155 dB (`delta + Push·dry = wet`).
+- Host bypass: the dry input delayed by the latency, at unity, with the same 10 ms crossfade (bit-identical to the delayed input once faded).
 
 ## 7. Software
 
@@ -191,11 +205,22 @@ tools/filters                      offline filter design scripts and generated c
 | M2 | Saturation | Transparency and aliasing tests pass |
 | M3 | Detail clipper and trim | Detail, ceiling and aliasing tests pass |
 | M4 | Limiter, TP safety, dither | Ceiling, punch, pumping and dither tests pass on the corpus |
-| M5 | Plugin integration: smoothing, constant latency, 16x render, matched bypass, delta, Learn, A/B, presets, undo/redo | Full chain in a DAW reaches -4 LUFS on test mixes |
+| M5 | Plugin integration: smoothing, constant latency, 16x render, matched bypass, delta, Learn, A/B, presets, undo/redo | Full chain in a DAW reaches -4 LUFS on test mixes. **Done** (corpus: drum-and-bass loop -4.04, pink noise -4.00, kick -4.03, vocal -3.94 LUFS after Learn; ceiling holds at 44.1/48/96k × every OS, clamp count 0) |
 | M6 | GUI: pixel-art widgets, history, scope, curve, meters, hint line, resize | Matches the mockup, 60 fps, no audio-thread locks |
 | M7 | Tuning and release: ρ, release constants, defaults, listening tests, v0.1.0 | Friend signs off on the sound |
 
 M1 to M4 are separate modules in `dsp` and can be built in parallel once M0 exists.
+
+### M5 notes and deviations
+
+- Ceiling as a gain pair (see "Signal chain") instead of passing the ceiling to each stage.
+- The dry path is a plain delay, not the oversampling pair's equivalent filter: the stages are residual-form, so the idle chain already is a pure delay.
+- The clipper gained an on/off and reconfiguration gate (10 ms fades, warm-up after a restart) so OS changes and module switches are click-free; the trim fades with it.
+- Factory presets moved to `dsp::presets` (shared by the editor, the CLI and the tests); `EngineParams::set_plain` maps parameter keys to values.
+- Learn uses a secant search inside a bisection bracket instead of plain bisection: fewer chain evaluations for the same 0.1 LU tolerance.
+- The CLI is a library plus the `rk3k` binary; `process` takes every parameter, `--preset` and `--target` (Learn on the whole file) and reports clipper, limiter and TP-safety GR and the clamp count; `render-corpus` renders a folder with a preset after Learn. End-to-end tests live in `crates/cli/tests/e2e.rs` (heavy ones are `#[ignore]`d).
+- Performance at 48 kHz on a Ryzen 7 5700X, drum-and-bass loop at the Learned Push: 26x / 20x / 15x / 10.4x real time at 1x / 2x / 4x / 8x (before the M5 profiling pass 8x was 9.4x; the clipper's lookahead envelopes now use a van Herk / Gil-Werman sliding max with an inline ceiling, and the table interpolation is in Horner form). The clipper is about half of the time at 8x, saturation about a quarter.
+- Open: the clipper's oversampled loop is still the largest cost; the soft knee means delta and transparency null to about -114 to -120 dB rather than exactly at SHAPE < 100%.
 
 ## Decisions
 

@@ -8,7 +8,7 @@ Signal chain: saturation → detail-preserving clipper → true-peak limiter.
 
 ## Status
 
-M0: scaffolding. The plugin loads, exposes every parameter and saves its state, but only applies Push, a hard clamp at the ceiling and the output trim. The pixel-art editor (M6) follows the mockup; loudness readouts and Learn arrive with M5.
+M5: the full chain runs in the plugin (saturation, detail clipper and trim, limiter, true-peak safety, dither) with constant latency (12 ms at 48 kHz), click-free oversampling switches, a 16x offline render, delta, host bypass, loudness-matched bypass, Learn (sets Push for the target loudness from 6 s of playback), loudness and true-peak meters and the curve display. The pixel-art editor (M6) follows the mockup. Tuning and listening tests (M7) are next.
 
 See [`docs/PLAN.md`](docs/PLAN.md) for the plan. The UI mockup is in [`design/ui-mockup.html`](design/ui-mockup.html). Open it in a browser. It runs a simplified signal simulation, so the knobs, meters and displays respond.
 
@@ -48,7 +48,15 @@ cargo run --release -p rozkurwiator-cli -- process in.wav out.wav --push 12 --ce
 cargo run --release -p rozkurwiator-cli -- analyze out.wav
 ```
 
-`process` accepts mono or stereo WAV and writes 32-bit float stereo. Run `rk3k process --help` for all options.
+`process` accepts mono or stereo WAV and writes 32-bit float stereo. `--preset <name>` starts from a factory preset and `--target <LUFS>` learns Push on the whole file first. Run `rk3k process --help` for all options.
+
+`rk3k render-corpus <dir> <out>` renders every WAV in a folder with the Default preset after Learn (target -4 LUFS) and prints input and output loudness, true peak and gain reduction. `rk3k gen <dir>` writes the synthetic test corpus.
+
+The end-to-end tests (ceiling on the corpus, Learn, real-time factor) are ignored by default:
+
+```sh
+cargo test --release -p rozkurwiator-cli --test e2e -- --ignored --nocapture --test-threads 1
+```
 
 ## Licence
 

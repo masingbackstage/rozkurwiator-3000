@@ -85,6 +85,9 @@ fn process_quiet_mono_applies_push_and_duplicates() {
         "6",
         "--out-trim",
         "-6",
+        // Saturation colours even quiet signals; the rest of the chain is linear here.
+        "--sat",
+        "off",
     ]);
 
     let (spec, samples) = read_f32(&output);
@@ -176,4 +179,54 @@ fn gen_then_analyze() {
     args.extend(all.iter().map(String::as_str));
     let out = rk3k(&args);
     assert_eq!(String::from_utf8_lossy(&out.stdout).lines().count(), 9);
+}
+
+/// `--preset` and `--target` (Learn on the whole file), and `render-corpus`.
+#[test]
+fn presets_learn_and_render_corpus() {
+    let dir = tmp("learn_corpus");
+    let out_dir = tmp("learn_corpus_out");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let input = dir.join("tone.wav");
+    write_sine(&input, 2, 48_000, 48_000, 0.05);
+
+    let output = tmp("learn_out.wav");
+    let out = rk3k(&[
+        "process",
+        input.to_str().unwrap(),
+        output.to_str().unwrap(),
+        "--preset",
+        "transparent",
+        "--target",
+        "-14",
+        "--oversampling",
+        "1",
+        "--realtime",
+    ]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("learn: push"), "{stderr}");
+    assert!(stderr.contains("gain reduction max"), "{stderr}");
+
+    let out = rk3k(&[
+        "render-corpus",
+        dir.to_str().unwrap(),
+        out_dir.to_str().unwrap(),
+        "--realtime",
+    ]);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("tone.wav"), "{stdout}");
+    assert!(out_dir.join("tone.wav").exists());
+
+    let bad = Command::new(env!("CARGO_BIN_EXE_rk3k"))
+        .args([
+            "process",
+            input.to_str().unwrap(),
+            output.to_str().unwrap(),
+            "--preset",
+            "nope",
+        ])
+        .output()
+        .unwrap();
+    assert!(!bad.status.success());
 }

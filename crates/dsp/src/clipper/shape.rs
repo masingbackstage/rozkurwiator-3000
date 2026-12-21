@@ -147,12 +147,11 @@ fn residual_closed_form(u: f64, sigma: f64, kappa: f64) -> [f64; 3] {
 /// Cubic Hermite interpolation on the unit interval.
 #[inline]
 pub(crate) fn hermite(p0: f64, m0: f64, p1: f64, m1: f64, t: f64) -> f64 {
-    let t2 = t * t;
-    let t3 = t2 * t;
-    (2.0 * t3 - 3.0 * t2 + 1.0) * p0
-        + (t3 - 2.0 * t2 + t) * m0
-        + (-2.0 * t3 + 3.0 * t2) * p1
-        + (t3 - t2) * m1
+    // Horner form of the cubic Hermite basis.
+    let d = p1 - p0;
+    let c2 = 3.0 * d - 2.0 * m0 - m1;
+    let c3 = m0 + m1 - 2.0 * d;
+    p0 + t * (m0 + t * (c2 + t * c3))
 }
 
 /// Lookup tables for one curve of the family: the residual `g(u) = f(u) − u` and its

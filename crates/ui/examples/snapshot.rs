@@ -17,8 +17,8 @@ use rozkurwiator_ui::egui::{
     epaint::Primitive, pos2, vec2,
 };
 use rozkurwiator_ui::{
-    AbState, EditorUi, HistoryFrame, MeterReadout, NO_VALUE, PARAM_COUNT, ParamHost, ParamId,
-    ScopeSnapshot, TelemetrySource,
+    AbState, EditorUi, HistoryFrame, LearnStatus, MeterReadout, NO_VALUE, PARAM_COUNT, ParamHost,
+    ParamId, ScopeSnapshot, TelemetrySource,
 };
 
 // ---------------------------------------------------------------------------------------------
@@ -384,13 +384,16 @@ impl TelemetrySource for DemoTelemetry {
         Some(FS)
     }
     fn latency_samples(&self) -> Option<u32> {
-        Some(139) // 2.9 ms at 48 kHz, as in the mockup
+        Some(575) // the real chain latency at 48 kHz
     }
     fn request_reset_integrated(&mut self) {}
     fn learn_available(&self) -> bool {
-        false
+        true
     }
-    fn request_learn(&mut self) {}
+    fn request_learn(&mut self, _target_lufs: f32) {}
+    fn learn_status(&mut self) -> LearnStatus {
+        LearnStatus::Idle
+    }
 }
 
 // ---------------------------------------------------------------------------------------------

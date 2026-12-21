@@ -6,9 +6,13 @@
 //! - SCOPE: 25 ms of input (after Push) and output starting at a transient, published as a
 //!   whole through a `triple_buffer`.
 //!
-//! The audio side ([`AudioTelemetry`]) never locks or allocates in [`AudioTelemetry::publish`];
-//! its buffers are sized in [`AudioTelemetry::prepare`], which runs in `activate`. History and
-//! scope are only produced while the editor is open.
+//! - Loudness (output, momentary / short-term / integrated), true peak and safety-clamp count
+//!   since the last RESET, matched-bypass state: latest values in atomics.
+//! - Learn: [`crate::learn`], wired through the same pair of ends.
+//!
+//! The audio side ([`AudioTelemetry`]) never locks or allocates in [`AudioTelemetry::publish`]
+//! or [`AudioTelemetry::capture_input`]; its buffers are sized in [`AudioTelemetry::prepare`],
+//! which runs in `activate`. History and scope are only produced while the editor is open.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -16,8 +20,12 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use nice_plug::prelude::AtomicF32;
 use rozkurwiator_dsp::MeterFrame;
 use rozkurwiator_ui::{
-    HistoryFrame, MeterReadout, NO_VALUE, SCOPE_CAPACITY, ScopeSnapshot, TelemetrySource,
+    HistoryFrame, LearnStatus, MeterReadout, NO_VALUE, SCOPE_CAPACITY, ScopeSnapshot,
+    TelemetrySource,
 };
+
+use crate::learn::{self, LearnCapture, LearnRunner};
+use crate::params::RkParams;
 
 /// Samples per history frame and per engine call in `process`.
 pub const FRAME_SAMPLES: usize = 256;
@@ -47,11 +55,17 @@ struct Shared {
     clip_gr: AtomicF32,
     /// Limiter gain reduction, dB, max since last read.
     lim_gr: AtomicF32,
-    /// Loudness and true peak, latest value. NaN until M5 connects the meters.
+    /// Output loudness, LUFS, latest value; NaN when silent.
     momentary: AtomicF32,
     short_term: AtomicF32,
     integrated: AtomicF32,
+    /// Output true peak since the last reset, dBTP; NaN when silent.
     true_peak: AtomicF32,
+    /// Safety clamp hits since the last reset.
+    clamp_count: AtomicU32,
+    /// Matched-bypass attenuation, dB, and whether a comparison runs.
+    match_gain_db: AtomicF32,
+    comparing: AtomicBool,
     /// Sample rate, Hz; 0 before activation.
     sample_rate: AtomicF32,
     /// Reported latency, samples; [`NO_LATENCY`] before activation.
@@ -60,8 +74,8 @@ struct Shared {
     reset_integrated: AtomicBool,
 }
 
-/// Creates both ends of the bridge.
-pub fn channel() -> (AudioTelemetry, GuiTelemetry) {
+/// Creates both ends of the bridge. `params` give Learn the settings to search with.
+pub fn channel(params: Arc<RkParams>) -> (AudioTelemetry, GuiTelemetry) {
     let shared = Arc::new(Shared {
         in_peak: AtomicF32::new(0.0),
         out_peak: AtomicF32::new(0.0),
@@ -71,12 +85,16 @@ pub fn channel() -> (AudioTelemetry, GuiTelemetry) {
         short_term: AtomicF32::new(NO_VALUE),
         integrated: AtomicF32::new(NO_VALUE),
         true_peak: AtomicF32::new(NO_VALUE),
+        clamp_count: AtomicU32::new(0),
+        match_gain_db: AtomicF32::new(0.0),
+        comparing: AtomicBool::new(false),
         sample_rate: AtomicF32::new(0.0),
         latency: AtomicU32::new(NO_LATENCY),
         reset_integrated: AtomicBool::new(false),
     });
     let (history_tx, history_rx) = rtrb::RingBuffer::new(HISTORY_RING);
     let (scope_tx, scope_rx) = triple_buffer::triple_buffer(&ScopeSnapshot::default());
+    let (capture, runner) = learn::channel(params);
     (
         AudioTelemetry {
             shared: shared.clone(),
@@ -86,11 +104,15 @@ pub fn channel() -> (AudioTelemetry, GuiTelemetry) {
             delay_pos: 0,
             frame: FrameAccumulator::default(),
             trigger: ScopeTrigger::default(),
+            true_peak: 0.0,
+            clamps: 0,
+            capture,
         },
         GuiTelemetry {
             shared,
             history: history_rx,
             scope: scope_rx,
+            learn: runner,
         },
     )
 }
@@ -101,6 +123,11 @@ fn lin_to_db(lin: f32) -> f32 {
     } else {
         -120.0
     }
+}
+
+/// `-inf` (silence) and other non-finite readings become [`NO_VALUE`].
+fn finite_or_none(v: f32) -> f32 {
+    if v.is_finite() { v } else { NO_VALUE }
 }
 
 /// Running maxima of the history frame being built.
@@ -169,6 +196,11 @@ pub struct AudioTelemetry {
     delay_pos: usize,
     frame: FrameAccumulator,
     trigger: ScopeTrigger,
+    /// Output true peak since the last reset, linear.
+    true_peak: f32,
+    /// Safety clamp hits since the last reset.
+    clamps: u32,
+    capture: LearnCapture,
 }
 
 impl AudioTelemetry {
@@ -180,6 +212,8 @@ impl AudioTelemetry {
         self.delay_pos = 0;
         self.frame = FrameAccumulator::default();
         self.trigger.prepare(sample_rate);
+        self.capture.prepare(sample_rate);
+        self.reset_meters();
         self.shared
             .sample_rate
             .store(sample_rate, Ordering::Relaxed);
@@ -198,6 +232,23 @@ impl AudioTelemetry {
     /// Whether the GUI asked to reset integrated loudness and true peak. Clears the request.
     pub fn take_reset_request(&self) -> bool {
         self.shared.reset_integrated.swap(false, Ordering::Relaxed)
+    }
+
+    /// Clears the true-peak maximum and the clamp count (the engine's loudness meters are
+    /// reset by the caller). Real-time safe.
+    pub fn reset_meters(&mut self) {
+        self.true_peak = 0.0;
+        self.clamps = 0;
+        let s = &self.shared;
+        s.true_peak.store(NO_VALUE, Ordering::Relaxed);
+        s.clamp_count.store(0, Ordering::Relaxed);
+        s.integrated.store(NO_VALUE, Ordering::Relaxed);
+    }
+
+    /// Feeds the input before Push to Learn's capture (a no-op unless a capture runs).
+    /// Real-time safe.
+    pub fn capture_input(&mut self, left: &[f32], right: &[f32]) {
+        self.capture.process(left, right);
     }
 
     /// Publishes one engine call of at most [`FRAME_SAMPLES`] samples.
@@ -220,8 +271,25 @@ impl AudioTelemetry {
             .fetch_max(meter.out_peak[0].max(meter.out_peak[1]), Ordering::Relaxed);
         s.clip_gr.fetch_max(meter.clip_gr_db, Ordering::Relaxed);
         s.lim_gr.fetch_max(meter.lim_gr_db, Ordering::Relaxed);
-        // TODO(M5): publish momentary / short-term / integrated loudness and true peak from the
-        // engine's loudness meter (M1) into `shared`; until then they stay NaN.
+        let loud = &meter.out_loudness;
+        s.momentary
+            .store(finite_or_none(loud.momentary), Ordering::Relaxed);
+        s.short_term
+            .store(finite_or_none(loud.short_term), Ordering::Relaxed);
+        s.integrated
+            .store(finite_or_none(loud.integrated), Ordering::Relaxed);
+        self.true_peak = self
+            .true_peak
+            .max(meter.out_true_peak[0].max(meter.out_true_peak[1]));
+        if self.true_peak > 0.0 {
+            s.true_peak
+                .store(lin_to_db(self.true_peak), Ordering::Relaxed);
+        }
+        self.clamps = self.clamps.saturating_add(meter.clamp_count);
+        s.clamp_count.store(self.clamps, Ordering::Relaxed);
+        s.match_gain_db
+            .store(meter.match_gain_db, Ordering::Relaxed);
+        s.comparing.store(meter.comparing, Ordering::Relaxed);
 
         if !editor_open || self.delay.is_empty() {
             return;
@@ -267,8 +335,7 @@ impl AudioTelemetry {
                 out_peak_db: lin_to_db(f.out_peak),
                 clip_gr_db: f.clip_gr_db,
                 lim_gr_db: f.lim_gr_db,
-                // TODO(M5): short-term loudness from the engine's loudness meter.
-                short_term_lufs: NO_VALUE,
+                short_term_lufs: finite_or_none(meter.out_loudness.short_term),
             };
             // A full ring means the GUI stalled; dropping frames is fine.
             let _ = self.history.push(frame);
@@ -282,6 +349,7 @@ pub struct GuiTelemetry {
     shared: Arc<Shared>,
     history: rtrb::Consumer<HistoryFrame>,
     scope: triple_buffer::Output<ScopeSnapshot>,
+    learn: LearnRunner,
 }
 
 impl TelemetrySource for GuiTelemetry {
@@ -300,6 +368,9 @@ impl TelemetrySource for GuiTelemetry {
             short_term_lufs: s.short_term.load(Ordering::Relaxed),
             integrated_lufs: s.integrated.load(Ordering::Relaxed),
             true_peak_db: s.true_peak.load(Ordering::Relaxed),
+            clamp_count: s.clamp_count.load(Ordering::Relaxed),
+            match_gain_db: s.match_gain_db.load(Ordering::Relaxed),
+            comparing: s.comparing.load(Ordering::Relaxed),
         }
     }
 
@@ -332,11 +403,16 @@ impl TelemetrySource for GuiTelemetry {
     }
 
     fn learn_available(&self) -> bool {
-        // TODO(M5): Learn (auto-set Push from the target loudness) needs the loudness meter.
-        false
+        self.learn.available()
     }
 
-    fn request_learn(&mut self) {}
+    fn request_learn(&mut self, target_lufs: f32) {
+        self.learn.request(target_lufs);
+    }
+
+    fn learn_status(&mut self) -> LearnStatus {
+        self.learn.status()
+    }
 }
 
 #[cfg(test)]
@@ -355,7 +431,7 @@ mod tests {
 
     #[test]
     fn meters_hold_the_max_since_last_read() {
-        let (mut audio, mut gui) = channel();
+        let (mut audio, mut gui) = channel(Arc::new(RkParams::default()));
         audio.prepare(48000.0, 64);
         let silence = [0.0; 16];
         audio.publish(
@@ -377,7 +453,8 @@ mod tests {
         assert!((r.out_peak_db - lin_to_db(0.5)).abs() < 1e-4);
         assert_eq!(r.clip_gr_db, 3.0);
         assert_eq!(r.lim_gr_db, 2.0);
-        assert!(r.integrated_lufs.is_nan(), "TODO(M5) values stay unset");
+        assert!(r.integrated_lufs.is_nan(), "silence has no loudness");
+        assert!(r.true_peak_db.is_nan());
         // Reset after reading.
         let r = gui.read_meters();
         assert!(r.in_peak_db.is_nan());
@@ -388,7 +465,7 @@ mod tests {
 
     #[test]
     fn history_and_scope_only_while_open() {
-        let (mut audio, mut gui) = channel();
+        let (mut audio, mut gui) = channel(Arc::new(RkParams::default()));
         audio.prepare(48000.0, 0);
         let input = [0.5; FRAME_SAMPLES];
         let m = meter(0.5, 0.5, 0.0, 0.0);
@@ -419,10 +496,35 @@ mod tests {
 
     #[test]
     fn reset_request_is_taken_once() {
-        let (audio, mut gui) = channel();
+        let (audio, mut gui) = channel(Arc::new(RkParams::default()));
         assert!(!audio.take_reset_request());
         gui.request_reset_integrated();
         assert!(audio.take_reset_request());
         assert!(!audio.take_reset_request());
+    }
+
+    #[test]
+    fn loudness_true_peak_and_clamps_until_reset() {
+        let (mut audio, mut gui) = channel(Arc::new(RkParams::default()));
+        audio.prepare(48000.0, 0);
+        let mut m = meter(0.5, 0.5, 0.0, 0.0);
+        m.out_true_peak = [0.5, 0.25];
+        m.out_loudness.integrated = -9.0;
+        m.clamp_count = 2;
+        let x = [0.0; 4];
+        audio.publish(&x, &x, &x, &m, false);
+        m.out_true_peak = [0.1, 0.1];
+        audio.publish(&x, &x, &x, &m, false);
+        let r = gui.read_meters();
+        assert!(
+            (r.true_peak_db - lin_to_db(0.5)).abs() < 1e-4,
+            "max is held"
+        );
+        assert_eq!(r.integrated_lufs, -9.0);
+        assert_eq!(r.clamp_count, 4);
+        audio.reset_meters();
+        let r = gui.read_meters();
+        assert!(r.true_peak_db.is_nan());
+        assert_eq!(r.clamp_count, 0);
     }
 }
