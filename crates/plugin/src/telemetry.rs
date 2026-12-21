@@ -3,8 +3,10 @@
 //! - Peaks and gain reduction: [`AtomicF32`]s holding the maximum since the GUI last read them
 //!   (`fetch_max` on the audio thread, `swap` on the GUI thread).
 //! - HISTORY: one [`HistoryFrame`] about every [`FRAME_SAMPLES`] samples through an `rtrb` ring.
-//! - SCOPE: 25 ms of input (after Push) and output starting at a transient, published as a
-//!   whole through a `triple_buffer`.
+//! - SCOPE: 100 ms of input (after Push) and output around a trigger (20 ms before it),
+//!   published as a whole through a `triple_buffer`. The trigger is a transient or, when the
+//!   editor asks for it, the input crossing the ceiling ([`ScopeTriggerMode`]). A ring of the
+//!   last 100 ms provides the part before the trigger.
 //!
 //! - Loudness (output, momentary / short-term / integrated), true peak and safety-clamp count
 //!   since the last RESET, matched-bypass state: latest values in atomics. Loudness and true
@@ -18,13 +20,13 @@
 //! which runs in `activate`. History and scope are only produced while the editor is open.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
 
 use nice_plug::prelude::AtomicF32;
 use rozkurwiator_dsp::MeterFrame;
 use rozkurwiator_ui::{
-    HistoryFrame, LearnStatus, MeterReadout, NO_VALUE, SCOPE_CAPACITY, ScopeSnapshot,
-    TelemetrySource,
+    HistoryFrame, LearnStatus, MeterReadout, NO_VALUE, SCOPE_CAPACITY, SCOPE_PRE_SECONDS,
+    SCOPE_SECONDS, ScopeSnapshot, ScopeTriggerMode, TelemetrySource,
 };
 
 use crate::learn::{self, LearnCapture, LearnRunner};
@@ -35,9 +37,6 @@ pub const FRAME_SAMPLES: usize = 256;
 
 /// History frames buffered between GUI frames: about 5 s at 48 kHz.
 const HISTORY_RING: usize = 1024;
-
-/// Scope window, seconds.
-const SCOPE_SECONDS: f32 = 0.025;
 
 /// Minimum time between scope captures, seconds.
 const SCOPE_MIN_GAP: f32 = 0.1;
@@ -75,6 +74,22 @@ struct Shared {
     latency: AtomicU32,
     /// Set by the GUI, cleared by the audio thread.
     reset_integrated: AtomicBool,
+    /// Scope trigger mode, set by the GUI ([`trigger_mode_to_u8`]).
+    scope_trigger: AtomicU8,
+}
+
+fn trigger_mode_to_u8(mode: ScopeTriggerMode) -> u8 {
+    match mode {
+        ScopeTriggerMode::Transient => 0,
+        ScopeTriggerMode::OverCeiling => 1,
+    }
+}
+
+fn trigger_mode_from_u8(v: u8) -> ScopeTriggerMode {
+    match v {
+        1 => ScopeTriggerMode::OverCeiling,
+        _ => ScopeTriggerMode::Transient,
+    }
 }
 
 /// Creates both ends of the bridge. `params` give Learn the settings to search with.
@@ -94,19 +109,22 @@ pub fn channel(params: Arc<RkParams>) -> (AudioTelemetry, GuiTelemetry) {
         sample_rate: AtomicF32::new(0.0),
         latency: AtomicU32::new(NO_LATENCY),
         reset_integrated: AtomicBool::new(false),
+        scope_trigger: AtomicU8::new(0),
     });
     let (history_tx, history_rx) = rtrb::RingBuffer::new(HISTORY_RING);
     let (scope_tx, scope_rx) = triple_buffer::triple_buffer(&ScopeSnapshot::default());
-    let (capture, runner) = learn::channel(params);
+    let (capture, runner) = learn::channel(params.clone());
     (
         AudioTelemetry {
             shared: shared.clone(),
+            params,
             history: history_tx,
             scope: scope_tx,
             delay: Vec::new(),
             delay_pos: 0,
             frame: FrameAccumulator::default(),
             trigger: ScopeTrigger::default(),
+            was_open: false,
             true_peak: 0.0,
             clamps: 0,
             capture,
@@ -143,7 +161,7 @@ struct FrameAccumulator {
     lim_gr_db: f32,
 }
 
-/// Transient detector and capture position for the scope.
+/// Trigger detector, pre-trigger ring and capture state for the scope.
 #[derive(Default)]
 struct ScopeTrigger {
     /// Peak follower of the input, fast release.
@@ -152,46 +170,123 @@ struct ScopeTrigger {
     slow: f32,
     fast_release: f32,
     slow_coeff: f32,
+    /// The previous input sample was above the ceiling.
+    was_over: bool,
     /// Samples since the last capture started.
     since: u32,
     min_gap: u32,
     max_gap: u32,
-    /// Capture length, samples.
+    /// Capture length, samples (also the ring length).
     window: usize,
-    /// Write position while capturing.
-    capture: Option<usize>,
+    /// Samples of the capture before the trigger.
+    pre: usize,
+    /// The last `window` input and output samples; `pos` is the oldest.
+    ring_in: Vec<f32>,
+    ring_out: Vec<f32>,
+    pos: usize,
+    /// While capturing: samples still to record after the trigger, and whether the
+    /// capture was triggered by the ceiling.
+    capture: Option<(usize, bool)>,
 }
 
 impl ScopeTrigger {
+    /// Sizes the ring for `sample_rate` (allocates).
     fn prepare(&mut self, sample_rate: f32) {
         self.fast_release = (-1.0 / (0.005 * sample_rate)).exp();
         self.slow_coeff = 1.0 - (-1.0 / (0.15 * sample_rate)).exp();
         self.min_gap = (SCOPE_MIN_GAP * sample_rate) as u32;
         self.max_gap = (SCOPE_MAX_GAP * sample_rate) as u32;
-        self.window = ((SCOPE_SECONDS * sample_rate) as usize).clamp(1, SCOPE_CAPACITY);
+        self.window = ((SCOPE_SECONDS * sample_rate) as usize).clamp(2, SCOPE_CAPACITY);
+        self.pre = ((SCOPE_PRE_SECONDS * sample_rate) as usize).min(self.window - 1);
+        self.ring_in.clear();
+        self.ring_in.resize(self.window, 0.0);
+        self.ring_out.clear();
+        self.ring_out.resize(self.window, 0.0);
+        self.reset();
+    }
+
+    /// Forgets the signal history and any capture in progress. Real-time safe.
+    fn reset(&mut self) {
         self.fast = 0.0;
         self.slow = 0.0;
+        self.was_over = false;
         self.since = 0;
+        self.ring_in.fill(0.0);
+        self.ring_out.fill(0.0);
+        self.pos = 0;
         self.capture = None;
     }
 
-    /// Feeds one input sample; returns `true` when a capture should start here.
-    fn detect(&mut self, input: f32) -> bool {
+    /// Feeds one input sample; returns `Some(over_ceiling)` when a capture should start here.
+    /// `ceiling` is linear; `None` selects the transient trigger.
+    fn detect(&mut self, input: f32, ceiling: Option<f32>) -> Option<bool> {
         let a = input.abs();
         self.fast = a.max(self.fast * self.fast_release);
         self.slow += self.slow_coeff * (a - self.slow);
         self.since = self.since.saturating_add(1);
+        let crossed = ceiling.is_some_and(|c| {
+            let over = a > c;
+            let rising = over && !self.was_over;
+            self.was_over = over;
+            rising
+        });
         if self.capture.is_some() || self.since < self.min_gap {
+            return None;
+        }
+        match ceiling {
+            Some(_) => crossed.then_some(true),
+            None => {
+                let transient = self.fast > 2.0 * self.slow && a > 0.01;
+                (transient || self.since >= self.max_gap).then_some(false)
+            }
+        }
+    }
+
+    /// Writes one aligned input / output pair into the ring. Returns `true` when a capture
+    /// just finished (copy it out with [`Self::copy_to`]).
+    fn record(&mut self, input: f32, output: f32, trigger: Option<bool>) -> bool {
+        if self.ring_in.is_empty() {
             return false;
         }
-        let transient = self.fast > 2.0 * self.slow && a > 0.01;
-        transient || self.since >= self.max_gap
+        self.ring_in[self.pos] = input;
+        self.ring_out[self.pos] = output;
+        self.pos = (self.pos + 1) % self.ring_in.len();
+        if let Some(over) = trigger {
+            self.since = 0;
+            self.capture = Some((self.window - self.pre - 1, over));
+        }
+        match &mut self.capture {
+            Some((0, _)) => true,
+            Some((left, _)) => {
+                *left -= 1;
+                false
+            }
+            None => false,
+        }
+    }
+
+    /// Copies the finished capture (the whole ring, oldest first) into `snap` and ends the
+    /// capture. No allocation.
+    fn copy_to(&mut self, snap: &mut ScopeSnapshot, sample_rate: f32) {
+        let n = self.ring_in.len();
+        let (head, tail) = (n - self.pos, self.pos);
+        snap.input[..head].copy_from_slice(&self.ring_in[self.pos..]);
+        snap.input[head..n].copy_from_slice(&self.ring_in[..tail]);
+        snap.output[..head].copy_from_slice(&self.ring_out[self.pos..]);
+        snap.output[head..n].copy_from_slice(&self.ring_out[..tail]);
+        snap.len = n;
+        snap.trigger = self.pre;
+        snap.over_ceiling = self.capture.is_some_and(|(_, over)| over);
+        snap.sample_rate = sample_rate;
+        self.capture = None;
     }
 }
 
 /// Audio-thread end of the bridge. Owned by the plugin.
 pub struct AudioTelemetry {
     shared: Arc<Shared>,
+    /// The ceiling for the scope's over-ceiling trigger.
+    params: Arc<RkParams>,
     history: rtrb::Producer<HistoryFrame>,
     scope: triple_buffer::Input<ScopeSnapshot>,
     /// Delay line that aligns the pushed input with the output (engine latency).
@@ -199,6 +294,8 @@ pub struct AudioTelemetry {
     delay_pos: usize,
     frame: FrameAccumulator,
     trigger: ScopeTrigger,
+    /// The editor was open during the previous call.
+    was_open: bool,
     /// Output true peak since the last reset, linear.
     true_peak: f32,
     /// Safety clamp hits since the last reset.
@@ -229,7 +326,7 @@ impl AudioTelemetry {
     pub fn reset(&mut self) {
         self.delay.fill(0.0);
         self.frame = FrameAccumulator::default();
-        self.trigger.capture = None;
+        self.trigger.reset();
     }
 
     /// Whether the GUI asked to reset integrated loudness and true peak. Clears the request.
@@ -297,9 +394,22 @@ impl AudioTelemetry {
         s.comparing.store(meter.comparing, Ordering::Relaxed);
 
         if !editor_open || self.delay.is_empty() {
+            self.was_open = false;
             return;
         }
+        if !self.was_open {
+            // Restart: no capture until the ring holds a window of new audio, so audio from
+            // before the editor closed never shows as the part before a trigger.
+            self.was_open = true;
+            self.trigger.reset();
+        }
         let len = pushed.len().min(out_l.len()).min(out_r.len());
+        let ceiling = match trigger_mode_from_u8(s.scope_trigger.load(Ordering::Relaxed)) {
+            ScopeTriggerMode::Transient => None,
+            // The plain value (an atomic read): the ceiling the engine works towards.
+            ScopeTriggerMode::OverCeiling => Some(10f32.powf(self.params.ceiling.value() / 20.0)),
+        };
+        let sample_rate = s.sample_rate.load(Ordering::Relaxed);
         for i in 0..len {
             // Input delayed by the engine latency, so it lines up with the output. `pushed`
             // comes straight from the host: a NaN would stick in the trigger's slow average
@@ -310,22 +420,11 @@ impl AudioTelemetry {
             let delayed = self.delay[self.delay_pos];
             let out = 0.5 * (out_l[i] + out_r[i]);
 
-            if self.trigger.detect(delayed) {
-                self.trigger.capture = Some(0);
-                self.trigger.since = 0;
-            }
-            if let Some(pos) = self.trigger.capture {
-                let window = self.trigger.window;
-                let buf = self.scope.input_buffer_mut();
-                buf.input[pos] = delayed;
-                buf.output[pos] = out;
-                if pos + 1 >= window {
-                    buf.len = window;
-                    self.scope.publish();
-                    self.trigger.capture = None;
-                } else {
-                    self.trigger.capture = Some(pos + 1);
-                }
+            let trigger = self.trigger.detect(delayed, ceiling);
+            if self.trigger.record(delayed, out, trigger) {
+                self.trigger
+                    .copy_to(self.scope.input_buffer_mut(), sample_rate);
+                self.scope.publish();
             }
 
             let f = &mut self.frame;
@@ -421,6 +520,12 @@ impl TelemetrySource for GuiTelemetry {
     fn learn_status(&mut self) -> LearnStatus {
         self.learn.status()
     }
+
+    fn set_scope_trigger(&mut self, mode: ScopeTriggerMode) {
+        self.shared
+            .scope_trigger
+            .store(trigger_mode_to_u8(mode), Ordering::Relaxed);
+    }
 }
 
 #[cfg(test)]
@@ -482,23 +587,34 @@ mod tests {
         gui.drain_history(&mut |_| count += 1);
         assert_eq!(count, 0);
 
-        // A step from silence is a transient: the scope captures the next 25 ms.
+        // A step from silence is a transient: the scope captures 20 ms before it and 80 ms
+        // after it.
         let silence = [0.0; FRAME_SAMPLES];
         for _ in 0..40 {
             audio.publish(&silence, &silence, &silence, &m, true);
         }
         assert!(gui.new_scope().is_none());
-        for _ in 0..10 {
+        for _ in 0..14 {
             audio.publish(&input, &input, &input, &m, true);
         }
+        assert!(
+            gui.new_scope().is_none(),
+            "80 ms after the trigger not recorded yet"
+        );
+        audio.publish(&input, &input, &input, &m, true);
         let mut frames = Vec::new();
         gui.drain_history(&mut |f| frames.push(f));
-        assert_eq!(frames.len(), 50);
+        assert_eq!(frames.len(), 55);
         assert_eq!(frames[0].samples, FRAME_SAMPLES as u32);
-        assert!((frames[49].pushed_peak_db - lin_to_db(0.5)).abs() < 1e-4);
+        assert!((frames[54].pushed_peak_db - lin_to_db(0.5)).abs() < 1e-4);
         let scope = gui.new_scope().expect("scope captured");
-        assert_eq!(scope.len, 1200);
-        assert_eq!(scope.input()[0], 0.5);
+        assert_eq!(scope.len, 4800);
+        assert_eq!(scope.trigger, 960);
+        assert_eq!(scope.sample_rate, 48000.0);
+        assert!(!scope.over_ceiling);
+        assert_eq!(scope.input()[959], 0.0);
+        assert_eq!(scope.input()[960], 0.5);
+        assert_eq!(scope.output()[4799], 0.5);
         assert!(gui.new_scope().is_none(), "each snapshot is delivered once");
     }
 
@@ -517,12 +633,88 @@ mod tests {
             audio.publish(&silence, &silence, &silence, &m, true);
         }
         assert!(gui.new_scope().is_none());
-        for _ in 0..10 {
+        for _ in 0..15 {
             audio.publish(&input, &input, &input, &m, true);
         }
         let scope = gui.new_scope().expect("transient still triggers");
-        assert_eq!(scope.input()[0], 0.5);
+        assert_eq!(scope.input()[scope.trigger], 0.5);
         assert!(scope.input().iter().all(|v| v.is_finite()));
+    }
+
+    /// OVER CEILING: captures start where the input after Push crosses the ceiling, never
+    /// free-running (#12).
+    #[test]
+    fn scope_triggers_on_the_ceiling() {
+        let params = Arc::new(RkParams::default());
+        let ceiling = 10f32.powf(params.ceiling.value() / 20.0);
+        let (mut audio, mut gui) = channel(params);
+        audio.prepare(48000.0, 32);
+        gui.set_scope_trigger(ScopeTriggerMode::OverCeiling);
+        let m = meter(0.5, 0.5, 0.0, 0.0);
+        // Loud transients below the ceiling: no capture, even after the free-run time.
+        let mut below = [0.0; FRAME_SAMPLES];
+        below[0] = 0.95 * ceiling;
+        for _ in 0..(2 * 48000 / FRAME_SAMPLES) {
+            audio.publish(&below, &below, &below, &m, true);
+        }
+        assert!(gui.new_scope().is_none());
+
+        // A ramp through the ceiling: the trigger is the first sample above it.
+        let ramp: Vec<f32> = (0..FRAME_SAMPLES)
+            .map(|i| -(i as f32 / 100.0)) // negative polarity counts too
+            .collect();
+        audio.publish(&ramp, &ramp, &ramp, &m, true);
+        let silence = [0.0; FRAME_SAMPLES];
+        for _ in 0..20 {
+            audio.publish(&silence, &silence, &silence, &m, true);
+        }
+        let scope = gui.new_scope().expect("over-ceiling capture");
+        assert!(scope.over_ceiling);
+        assert_eq!(scope.trigger, 960);
+        assert!(scope.input()[scope.trigger].abs() > ceiling);
+        assert!(scope.input()[scope.trigger - 1].abs() <= ceiling);
+        // The output is aligned with the delayed input (here the "output" is the raw ramp,
+        // 32 samples earlier).
+        assert!(scope.output()[scope.trigger - 32].abs() > ceiling);
+
+        // Back to the transient trigger: captures are not flagged.
+        gui.set_scope_trigger(ScopeTriggerMode::Transient);
+        for _ in 0..(2 * 48000 / FRAME_SAMPLES) {
+            audio.publish(&below, &below, &below, &m, true);
+        }
+        let scope = gui.new_scope().expect("transient capture");
+        assert!(!scope.over_ceiling);
+    }
+
+    /// After reopening the editor, no capture starts before the ring holds a full window of
+    /// new audio, so audio from before the editor closed never shows as the pre-trigger part.
+    #[test]
+    fn reopening_the_editor_restarts_the_scope() {
+        let (mut audio, mut gui) = channel(Arc::new(RkParams::default()));
+        audio.prepare(48000.0, 0);
+        gui.set_scope_trigger(ScopeTriggerMode::OverCeiling);
+        let m = meter(0.5, 0.5, 0.0, 0.0);
+        let loud = [0.7; FRAME_SAMPLES];
+        let silence = [0.0; FRAME_SAMPLES];
+        let mut step = silence;
+        step[0] = 1.5;
+        for _ in 0..30 {
+            audio.publish(&loud, &loud, &loud, &m, true);
+        }
+        audio.publish(&silence, &silence, &silence, &m, false);
+        // Reopened: a peak right away is ignored.
+        audio.publish(&step, &step, &step, &m, true);
+        for _ in 0..20 {
+            audio.publish(&silence, &silence, &silence, &m, true);
+        }
+        assert!(gui.new_scope().is_none());
+        // Later peaks capture, with only new audio before the trigger.
+        audio.publish(&step, &step, &step, &m, true);
+        for _ in 0..20 {
+            audio.publish(&silence, &silence, &silence, &m, true);
+        }
+        let scope = gui.new_scope().expect("capture");
+        assert!(scope.input()[..scope.trigger].iter().all(|&v| v == 0.0));
     }
 
     #[test]

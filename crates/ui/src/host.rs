@@ -149,26 +149,63 @@ impl Default for HistoryFrame {
     }
 }
 
-/// Largest scope window in samples: 25 ms at 192 kHz.
-pub const SCOPE_CAPACITY: usize = 4800;
+/// Scope capture length, seconds: enough for the widest time zoom.
+pub const SCOPE_SECONDS: f32 = 0.1;
 
-/// A waveform snapshot for the SCOPE display: 25 ms around a transient, mono.
+/// Part of the capture before the trigger sample, seconds.
+pub const SCOPE_PRE_SECONDS: f32 = 0.02;
+
+/// Largest scope capture in samples: [`SCOPE_SECONDS`] at 192 kHz.
+pub const SCOPE_CAPACITY: usize = 19200;
+
+/// What starts a scope capture. GUI state (not a parameter), passed to the audio thread with
+/// [`TelemetrySource::set_scope_trigger`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ScopeTriggerMode {
+    /// A transient in the input after Push, or a free-running capture when none arrives.
+    #[default]
+    Transient,
+    /// The input after Push crossing the ceiling (rising edge, either polarity). No
+    /// free-running: the scope keeps the last such capture.
+    OverCeiling,
+}
+
+/// A waveform snapshot for the SCOPE display: [`SCOPE_SECONDS`] of mono audio, of which
+/// [`SCOPE_PRE_SECONDS`] come before the trigger.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ScopeSnapshot {
     /// Number of valid samples in `input` and `output`.
     pub len: usize,
+    /// Index of the sample that triggered the capture.
+    pub trigger: usize,
+    /// The capture was triggered by the input crossing the ceiling
+    /// ([`ScopeTriggerMode::OverCeiling`]).
+    pub over_ceiling: bool,
+    /// Sample rate of the capture, Hz.
+    pub sample_rate: f32,
     /// Input after Push, aligned with the output (latency removed).
     pub input: Box<[f32; SCOPE_CAPACITY]>,
     /// Output.
     pub output: Box<[f32; SCOPE_CAPACITY]>,
 }
 
+/// A zeroed scope buffer, built on the heap (too large for some threads' stacks).
+fn scope_buffer() -> Box<[f32; SCOPE_CAPACITY]> {
+    vec![0.0; SCOPE_CAPACITY]
+        .into_boxed_slice()
+        .try_into()
+        .unwrap_or_else(|_| unreachable!("the vector has SCOPE_CAPACITY elements"))
+}
+
 impl Default for ScopeSnapshot {
     fn default() -> Self {
         Self {
             len: 0,
-            input: Box::new([0.0; SCOPE_CAPACITY]),
-            output: Box::new([0.0; SCOPE_CAPACITY]),
+            trigger: 0,
+            over_ceiling: false,
+            sample_rate: 48000.0,
+            input: scope_buffer(),
+            output: scope_buffer(),
         }
     }
 }
@@ -207,4 +244,6 @@ pub trait TelemetrySource {
     fn request_learn(&mut self, target_lufs: f32);
     /// Progress of Learn. `Finished` and `Failed` are reported once, then `Idle`.
     fn learn_status(&mut self) -> LearnStatus;
+    /// Sets what starts a scope capture. Called every frame; cheap.
+    fn set_scope_trigger(&mut self, _mode: ScopeTriggerMode) {}
 }

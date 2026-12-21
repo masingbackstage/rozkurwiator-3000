@@ -11,14 +11,14 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-use rozkurwiator_ui::display::Tab;
+use rozkurwiator_ui::display::{ScopeView, ScopeZoom, Tab};
 use rozkurwiator_ui::egui::{
     self, ColorImage, Context, Event, ImageData, Pos2, RawInput, Rect, TextureFilter, TextureId,
     epaint::Primitive, pos2, vec2,
 };
 use rozkurwiator_ui::{
     AbState, EditorUi, HistoryFrame, LearnStatus, MeterReadout, NO_VALUE, PARAM_COUNT, ParamHost,
-    ParamId, ScopeSnapshot, TelemetrySource,
+    ParamId, ScopeSnapshot, ScopeTriggerMode, TelemetrySource,
 };
 
 // ---------------------------------------------------------------------------------------------
@@ -96,7 +96,8 @@ impl ParamHost for DemoHost {
 
 const FS: f32 = 48000.0;
 const BEAT: u64 = 22500;
-const SCOPE_LEN: usize = 1200; // 25 ms
+const SCOPE_LEN: usize = 4800; // 100 ms
+const SCOPE_PRE: usize = 960; // 20 ms before the trigger
 
 fn db(lin: f32) -> f32 {
     20.0 * lin.max(1e-6).log10()
@@ -144,9 +145,15 @@ struct Sim {
     blk_cnt: u32,
     blocks: Vec<f32>,
     gated: Vec<f32>,
-    cap: usize,
-    cap_in: Vec<f32>,
-    cap_out: Vec<f32>,
+    /// Ring of the last 100 ms (input after Push, output); `ring_pos` is the oldest.
+    ring_in: Vec<f32>,
+    ring_out: Vec<f32>,
+    ring_pos: usize,
+    /// While capturing: samples still to record, and whether the ceiling triggered it.
+    capture: Option<(usize, bool)>,
+    since_capture: usize,
+    was_over: bool,
+    trigger: ScopeTriggerMode,
     // Outputs.
     frames: Vec<HistoryFrame>,
     meters: MeterReadout,
@@ -171,9 +178,13 @@ impl Sim {
             blk_cnt: 0,
             blocks: Vec::new(),
             gated: Vec::new(),
-            cap: SCOPE_LEN,
-            cap_in: vec![0.0; SCOPE_LEN],
-            cap_out: vec![0.0; SCOPE_LEN],
+            ring_in: vec![0.0; SCOPE_LEN],
+            ring_out: vec![0.0; SCOPE_LEN],
+            ring_pos: 0,
+            capture: None,
+            since_capture: 0,
+            was_over: false,
+            trigger: ScopeTriggerMode::Transient,
             frames: Vec::new(),
             meters: MeterReadout::default(),
             scope: ScopeSnapshot::default(),
@@ -214,7 +225,6 @@ impl Sim {
             let tk = pos as f32 / FS;
             if pos == 0 {
                 self.kph = 0.0;
-                self.cap = 0;
             }
             self.kph += TAU * (48.0 + 110.0 * (-tk * 30.0).exp()) / FS;
             let click = self.noise();
@@ -267,17 +277,7 @@ impl Sim {
                 min_g = min_g.min(self.g);
             }
             let out = x.clamp(-ceil, ceil) * trim;
-            if self.cap < SCOPE_LEN {
-                self.cap_in[self.cap] = pushed;
-                self.cap_out[self.cap] = out;
-                self.cap += 1;
-                if self.cap == SCOPE_LEN {
-                    self.scope.len = SCOPE_LEN;
-                    self.scope.input[..SCOPE_LEN].copy_from_slice(&self.cap_in);
-                    self.scope.output[..SCOPE_LEN].copy_from_slice(&self.cap_out);
-                    self.scope_new = true;
-                }
-            }
+            self.scope_sample(pushed, out, pos == 0, ceil);
             in_pk = in_pk.max(s.abs());
             out_pk = out_pk.max(out.abs());
             pre_pk = pre_pk.max(pre);
@@ -319,6 +319,46 @@ impl Sim {
             lim_gr_db: lim_gr,
             short_term_lufs: m.short_term_lufs,
         });
+    }
+
+    /// Records one sample pair and runs the scope trigger (like the plugin's telemetry: the
+    /// kick start or the input crossing the ceiling, 20 ms before the trigger kept).
+    fn scope_sample(&mut self, pushed: f32, out: f32, beat: bool, ceil: f32) {
+        self.ring_in[self.ring_pos] = pushed;
+        self.ring_out[self.ring_pos] = out;
+        self.ring_pos = (self.ring_pos + 1) % SCOPE_LEN;
+        self.since_capture += 1;
+        let over = pushed.abs() > ceil;
+        let rising = over && !self.was_over;
+        self.was_over = over;
+        if self.capture.is_none() && self.since_capture >= SCOPE_LEN {
+            let start = match self.trigger {
+                ScopeTriggerMode::Transient => beat.then_some(false),
+                ScopeTriggerMode::OverCeiling => rising.then_some(true),
+            };
+            if let Some(by_ceiling) = start {
+                self.capture = Some((SCOPE_LEN - SCOPE_PRE - 1, by_ceiling));
+                self.since_capture = 0;
+            }
+        }
+        match &mut self.capture {
+            Some((0, by_ceiling)) => {
+                let p = self.ring_pos;
+                let head = SCOPE_LEN - p;
+                self.scope.input[..head].copy_from_slice(&self.ring_in[p..]);
+                self.scope.input[head..SCOPE_LEN].copy_from_slice(&self.ring_in[..p]);
+                self.scope.output[..head].copy_from_slice(&self.ring_out[p..]);
+                self.scope.output[head..SCOPE_LEN].copy_from_slice(&self.ring_out[..p]);
+                self.scope.len = SCOPE_LEN;
+                self.scope.trigger = SCOPE_PRE;
+                self.scope.over_ceiling = *by_ceiling;
+                self.scope.sample_rate = FS;
+                self.scope_new = true;
+                self.capture = None;
+            }
+            Some((left, _)) => *left -= 1,
+            None => {}
+        }
     }
 
     fn new_block(&mut self) {
@@ -393,6 +433,9 @@ impl TelemetrySource for DemoTelemetry {
     fn request_learn(&mut self, _target_lufs: f32) {}
     fn learn_status(&mut self) -> LearnStatus {
         LearnStatus::Idle
+    }
+    fn set_scope_trigger(&mut self, mode: ScopeTriggerMode) {
+        self.sim.trigger = mode;
     }
 }
 
@@ -575,6 +618,27 @@ struct Shot<'a> {
     zoom: f32,
     hover: Option<(f32, f32)>,
     click: Option<(f32, f32)>,
+    /// SCOPE freeze, trigger and zoom.
+    scope: ScopeView,
+    /// Parameters changed from their defaults (plain values).
+    params: &'a [(ParamId, f32)],
+}
+
+impl Shot<'_> {
+    const DEFAULT: Shot<'static> = Shot {
+        name: "",
+        tab: Tab::History,
+        zoom: 1.0,
+        hover: None,
+        click: None,
+        scope: ScopeView {
+            frozen: false,
+            trigger: ScopeTriggerMode::Transient,
+            auto_freeze: false,
+            zoom: ScopeZoom::Ms25,
+        },
+        params: &[],
+    };
 }
 
 /// The window the host made: physical size (`None`: the requested zoom's size) and display
@@ -594,7 +658,11 @@ impl Display {
 
 fn render(out: &Path, shot: &Shot, sim_seconds: f32, display: Display) {
     let mut host = DemoHost::new(shot.zoom);
+    for &(id, plain) in shot.params {
+        host.values[id.index()] = id.normalize(plain);
+    }
     let mut telemetry = DemoTelemetry { sim: Sim::new() };
+    telemetry.sim.trigger = shot.scope.trigger;
     // Warm up like the mockup (about 13 s), in 256-sample frames.
     let chunks = (sim_seconds * FS / 256.0) as usize;
     for _ in 0..chunks {
@@ -604,6 +672,7 @@ fn render(out: &Path, shot: &Shot, sim_seconds: f32, display: Display) {
     let preset_dir = std::env::temp_dir().join("rk-snapshot-presets-none");
     let mut editor = EditorUi::new(Some(preset_dir));
     editor.set_tab(shot.tab);
+    editor.set_scope_view(shot.scope);
     let ctx = Context::default();
     editor.setup(&ctx);
 
@@ -694,41 +763,79 @@ fn main() {
         .nth(1)
         .map_or_else(|| PathBuf::from("."), PathBuf::from);
     std::fs::create_dir_all(&out).expect("output dir");
+    let over_ceiling = ScopeView {
+        trigger: ScopeTriggerMode::OverCeiling,
+        auto_freeze: true,
+        ..ScopeView::default()
+    };
     let shots = [
         Shot {
             name: "history",
-            tab: Tab::History,
-            zoom: 1.0,
             hover: Some((70.0, 118.0)),
-            click: None,
+            ..Shot::DEFAULT
         },
         Shot {
             name: "scope",
             tab: Tab::Scope,
-            zoom: 1.0,
-            hover: None,
-            click: None,
+            ..Shot::DEFAULT
+        },
+        // Auto-freeze on a peak over the ceiling, pushed hard, zoomed in on the peak.
+        Shot {
+            name: "scope-frozen-5ms",
+            tab: Tab::Scope,
+            hover: Some((400.0, 250.0)),
+            scope: ScopeView {
+                zoom: ScopeZoom::Ms5,
+                ..over_ceiling
+            },
+            params: &[(ParamId::Push, 22.0)],
+            ..Shot::DEFAULT
+        },
+        Shot {
+            name: "scope-frozen-100ms",
+            tab: Tab::Scope,
+            hover: Some((333.0, 80.0)),
+            scope: ScopeView {
+                zoom: ScopeZoom::Ms100,
+                ..over_ceiling
+            },
+            params: &[(ParamId::Push, 22.0)],
+            ..Shot::DEFAULT
         },
         Shot {
             name: "curve",
             tab: Tab::Curve,
-            zoom: 1.0,
-            hover: None,
-            click: None,
+            hover: Some((500.0, 56.0)),
+            ..Shot::DEFAULT
+        },
+        Shot {
+            name: "curve-driven",
+            tab: Tab::Curve,
+            params: &[
+                (ParamId::SatAmt, 90.0),
+                (ParamId::ClipShape, 20.0),
+                (ParamId::ClipSym, 40.0),
+            ],
+            ..Shot::DEFAULT
         },
         Shot {
             name: "history-2x",
-            tab: Tab::History,
             zoom: 2.0,
-            hover: None,
-            click: None,
+            ..Shot::DEFAULT
+        },
+        Shot {
+            name: "scope-2x",
+            tab: Tab::Scope,
+            zoom: 2.0,
+            scope: over_ceiling,
+            params: &[(ParamId::Push, 18.0)],
+            ..Shot::DEFAULT
         },
         Shot {
             name: "preset-menu",
-            tab: Tab::History,
-            zoom: 1.0,
             hover: Some((860.0, 18.0)),
             click: Some((860.0, 18.0)),
+            ..Shot::DEFAULT
         },
     ];
     for shot in &shots {

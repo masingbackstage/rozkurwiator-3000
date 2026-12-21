@@ -5,7 +5,7 @@
 use egui::Color32;
 
 use crate::curve::{CurveParams, Transfer};
-use crate::host::{HistoryFrame, ScopeSnapshot};
+use crate::host::{HistoryFrame, SCOPE_PRE_SECONDS, ScopeSnapshot, ScopeTriggerMode};
 use crate::pixel::{PixelBuf, text_width};
 use crate::theme;
 
@@ -184,12 +184,99 @@ pub fn draw_history(buf: &mut PixelBuf, history: &History, ceiling_db: f32) {
     );
 }
 
-/// Min and max row of `samples` mapped through `map` over display column `x` of `width`.
+/// Time span shown by the SCOPE display.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ScopeZoom {
+    /// 5 ms: the shape of a single clipped peak.
+    Ms5,
+    /// 25 ms (the mockup's view).
+    #[default]
+    Ms25,
+    /// 100 ms: the whole capture.
+    Ms100,
+}
+
+impl ScopeZoom {
+    /// All zoom steps, narrowest first.
+    pub const ALL: [ScopeZoom; 3] = [ScopeZoom::Ms5, ScopeZoom::Ms25, ScopeZoom::Ms100];
+
+    /// Shown time, seconds.
+    pub fn seconds(self) -> f32 {
+        match self {
+            ScopeZoom::Ms5 => 0.005,
+            ScopeZoom::Ms25 => 0.025,
+            ScopeZoom::Ms100 => 0.1,
+        }
+    }
+
+    /// Label, as on the time-scale text.
+    pub fn label(self) -> &'static str {
+        match self {
+            ScopeZoom::Ms5 => "5 MS",
+            ScopeZoom::Ms25 => "25 MS",
+            ScopeZoom::Ms100 => "100 MS",
+        }
+    }
+}
+
+/// GUI-only SCOPE state (not parameters, not saved): freeze, trigger and time zoom.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ScopeView {
+    /// The display keeps its snapshot and ignores new ones.
+    pub frozen: bool,
+    /// What starts a capture on the audio thread.
+    pub trigger: ScopeTriggerMode,
+    /// Freeze on the next capture triggered by the ceiling (stays armed after unfreezing).
+    pub auto_freeze: bool,
+    /// Shown time span.
+    pub zoom: ScopeZoom,
+}
+
+impl ScopeView {
+    /// Whether a newly arrived snapshot replaces the shown one. Freezes on it when auto-freeze
+    /// is armed and the ceiling triggered it.
+    pub fn accept(&mut self, snap: &ScopeSnapshot) -> bool {
+        if self.frozen {
+            return false;
+        }
+        if self.auto_freeze && self.trigger == ScopeTriggerMode::OverCeiling && snap.over_ceiling {
+            self.frozen = true;
+        }
+        true
+    }
+
+    /// The sample range of `snap` shown at the current zoom: the trigger sits at the same
+    /// fraction of the view as in the capture ([`SCOPE_PRE_SECONDS`] of 100 ms), clamped to the
+    /// valid samples.
+    pub fn visible(&self, snap: &ScopeSnapshot) -> std::ops::Range<usize> {
+        let len = snap.input().len();
+        let n = ((self.zoom.seconds() * snap.sample_rate.max(1.0)).round() as usize)
+            .clamp(1, len.max(1));
+        let pre = (n as f32 * SCOPE_PRE_SECONDS / 0.1).round() as usize;
+        let start = snap.trigger.saturating_sub(pre).min(len.saturating_sub(n));
+        start..(start + n).min(len)
+    }
+}
+
+/// Min and max row of `samples` mapped through `map` over display column `x` of `width`. With
+/// fewer samples than columns, the trace is interpolated linearly between samples.
 fn column_span(samples: &[f32], x: usize, width: usize, map: impl Fn(f32) -> f32) -> (f32, f32) {
     let n = samples.len();
     if n == 0 {
         let v = map(0.0).round();
         return (v, v);
+    }
+    if n < width {
+        // Value at the left and right edge of the column.
+        let at = |px: usize| {
+            let t = px as f32 / width as f32 * (n - 1) as f32;
+            let i = (t.floor() as usize).min(n - 1);
+            let j = (i + 1).min(n - 1);
+            let f = t - i as f32;
+            map(samples[i] + (samples[j] - samples[i]) * f)
+        };
+        let (a, b) = (at(x), at(x + 1));
+        return (a.min(b).round(), a.max(b).round());
     }
     let a = x * n / width;
     let b = ((x + 1) * n / width).max(a + 1);
@@ -202,18 +289,67 @@ fn column_span(samples: &[f32], x: usize, width: usize, map: impl Fn(f32) -> f32
     (lo.round(), hi.round())
 }
 
+/// Full-scale value of the scope (top edge minus margin), linear: at least 1.7 × the ceiling
+/// (the mockup's range), widened in steps so the largest `peak` always fits.
+pub fn scope_range(ceiling: f32, peak: f32) -> f32 {
+    const STEPS: [f32; 8] = [1.7, 2.5, 4.0, 6.0, 10.0, 16.0, 25.0, 40.0];
+    let need = if peak.is_finite() {
+        peak / ceiling
+    } else {
+        0.0
+    };
+    for step in STEPS {
+        if need <= step {
+            return step * ceiling;
+        }
+    }
+    need * ceiling
+}
+
+/// Lines and labels on the scope besides the waveforms.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ScopeMarks {
+    /// Output ceiling, dBFS (blue dashed lines).
+    pub ceiling_db: f32,
+    /// Clipper threshold above the ceiling, dB (red dashed lines when above 0).
+    pub clip_offset_db: f32,
+    /// Delta monitoring: the output trace is the delta signal (yellow), no input trace.
+    pub delta: bool,
+}
+
 /// Draws the scope display (the mockup's `drawScope`): input after Push in grey, output in white
-/// (yellow in delta mode), the ceiling as dashed lines.
-pub fn draw_scope(buf: &mut PixelBuf, scope: &ScopeSnapshot, ceiling_db: f32, delta: bool) {
+/// (yellow in delta mode), the ceiling as dashed lines. The vertical range grows so the
+/// highest visible peak is never cut off; `view` picks the time span and shows FROZEN.
+pub fn draw_scope(buf: &mut PixelBuf, scope: &ScopeSnapshot, view: &ScopeView, marks: &ScopeMarks) {
     let (wu, w, h) = (buf.width(), buf.width() as f32, buf.height() as f32);
     buf.clear(theme::WELL);
-    let ceil = 10f32.powf(ceiling_db / 20.0);
-    let sc = 1.7 * ceil;
+    let range = view.visible(scope);
+    let input = &scope.input()[range.clone()];
+    let output = &scope.output()[range.clone()];
+    let ceil = 10f32.powf(marks.ceiling_db / 20.0);
+    let peak_of = |s: &[f32]| s.iter().fold(0.0_f32, |m, v| m.max(v.abs()));
+    let in_peak = if marks.delta { 0.0 } else { peak_of(input) };
+    let sc = scope_range(ceil, in_peak.max(peak_of(output)));
     let mid = (h / 2.0).floor();
     let yy = |v: f32| mid - v.clamp(-sc * 1.1, sc * 1.1) / sc * (h / 2.0 - 4.0);
     buf.hdash(mid, theme::CV_ZERO, 1, 1);
+    let thr = ceil * 10f32.powf(marks.clip_offset_db.max(0.0) / 20.0);
+    if marks.clip_offset_db > 0.05 {
+        buf.hdash(yy(thr).round(), theme::CLIP, 1, 3);
+        buf.hdash(yy(-thr).round(), theme::CLIP, 1, 3);
+    }
     buf.hdash(yy(ceil).round(), theme::LIM, 3, 2);
     buf.hdash(yy(-ceil).round(), theme::LIM, 3, 2);
+    // Trigger position: a dotted vertical line (a tick is added after the labels).
+    let trigger_x = ((range.start..range.end).contains(&scope.trigger) && scope.len > 0)
+        .then(|| ((scope.trigger - range.start) as f32 / range.len() as f32 * w).floor());
+    if let Some(x) = trigger_x {
+        let mut y = 0.0;
+        while y < h {
+            buf.rect(x, y, 1.0, 1.0, theme::CV_ZERO);
+            y += 2.0;
+        }
+    }
 
     let mut trace = |samples: &[f32], color: Color32| {
         let mut prev: Option<(f32, f32)> = None;
@@ -228,24 +364,61 @@ pub fn draw_scope(buf: &mut PixelBuf, scope: &ScopeSnapshot, ceiling_db: f32, de
             prev = Some(span);
         }
     };
-    if !delta {
-        trace(scope.input(), theme::CV_SCOPE_IN);
+    if !marks.delta {
+        trace(input, theme::CV_SCOPE_IN);
     }
     trace(
-        scope.output(),
-        if delta {
+        output,
+        if marks.delta {
             theme::DELTA
         } else {
             theme::CV_SCOPE_OUT
         },
     );
+
+    // Labels: time span (bottom right), input peak over the ceiling (top right), FROZEN and
+    // the trigger mode (top left).
+    let label = view.zoom.label();
     buf.text(
-        "25 MS",
-        w - text_width("25 MS") - 2.0,
+        label,
+        w - text_width(label) - 2.0,
         h - 7.0,
         theme::CV_LABEL,
         Some(theme::WELL),
     );
+    if in_peak > ceil {
+        let over = format!("IN +{:.1} DB OVER", 20.0 * (in_peak / ceil).log10());
+        buf.text(
+            &over,
+            w - text_width(&over) - 2.0,
+            2.0,
+            theme::CLIP,
+            Some(theme::WELL),
+        );
+    }
+    let mut x = 2.0;
+    if view.frozen {
+        buf.text("FROZEN", x, 2.0, theme::BTN_ON_TEXT, Some(theme::DELTA));
+        x += text_width("FROZEN") + 6.0;
+    }
+    if view.trigger == ScopeTriggerMode::OverCeiling {
+        let text = if view.auto_freeze && !view.frozen {
+            "TRIG OVER CEIL  ARMED"
+        } else {
+            "TRIG OVER CEIL"
+        };
+        buf.text(text, x, 2.0, theme::CV_LABEL, Some(theme::WELL));
+    }
+    if let Some(x) = trigger_x {
+        // Red when the ceiling triggered the capture.
+        let color = if scope.over_ceiling {
+            theme::CLIP
+        } else {
+            theme::CV_LABEL
+        };
+        buf.rect(x - 1.0, h - 2.0, 3.0, 2.0, color);
+        buf.rect(x, h - 4.0, 1.0, 2.0, color);
+    }
 }
 
 /// Draws the transfer curve (the mockup's `drawCurve`).
@@ -398,8 +571,25 @@ mod tests {
             scope.input[i] = (i as f32 * 0.05).sin() * 1.5;
             scope.output[i] = scope.input[i].clamp(-0.98, 0.98);
         }
-        draw_scope(&mut buf, &scope, -0.1, false);
-        draw_scope(&mut buf, &ScopeSnapshot::default(), -0.1, true);
+        let marks = ScopeMarks {
+            ceiling_db: -0.1,
+            clip_offset_db: 0.0,
+            delta: false,
+        };
+        let mut view = ScopeView::default();
+        draw_scope(&mut buf, &scope, &view, &marks);
+        for zoom in ScopeZoom::ALL {
+            view.zoom = zoom;
+            view.frozen = true;
+            view.trigger = ScopeTriggerMode::OverCeiling;
+            draw_scope(&mut buf, &scope, &view, &marks);
+        }
+        let delta = ScopeMarks {
+            delta: true,
+            clip_offset_db: 3.0,
+            ..marks
+        };
+        draw_scope(&mut buf, &ScopeSnapshot::default(), &view, &delta);
         let params = CurveParams {
             ceiling_db: -0.1,
             sat_on: true,
@@ -415,5 +605,6 @@ mod tests {
         let mut tiny = PixelBuf::new(2, 2);
         draw_history(&mut tiny, &h, 0.0);
         draw_curve(&mut tiny, &params, &Transfer::default());
+        draw_scope(&mut tiny, &scope, &view, &marks);
     }
 }
