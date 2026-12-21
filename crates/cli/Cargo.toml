@@ -1,0 +1,19 @@
+[package]
+name = "rozkurwiator-cli"
+description = "rk3k: run the Rozkurwiator 3000 engine on WAV files."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "rk3k"
+path = "src/main.rs"
+
+[dependencies]
+rozkurwiator-dsp.workspace = true
+clap.workspace = true
+hound.workspace = true
+

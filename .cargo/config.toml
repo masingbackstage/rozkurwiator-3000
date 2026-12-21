@@ -1,0 +1,5 @@
+[alias]
+# The xtask runs in release mode so serde and friends are only compiled once when
+# bundling release builds.
+xtask = "run --package xtask --release --"
+xtask-debug = "run --package xtask --"

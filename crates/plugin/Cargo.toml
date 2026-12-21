@@ -1,0 +1,17 @@
+[package]
+name = "rozkurwiator"
+description = "Rozkurwiator 3000 mastering maximizer: VST3 and CLAP plugin."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = ["cdylib", "lib"]
+
+[dependencies]
+rozkurwiator-dsp.workspace = true
+nice-plug.workspace = true
+serde.workspace = true

@@ -1,0 +1,12 @@
+[package]
+name = "rozkurwiator-ui"
+description = "Pixel-art editor for Rozkurwiator 3000 (placeholder until M6)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+# No dependencies yet. M6 adds nice-plug-egui 0.6 (egui 0.37 pinned) and rozkurwiator-dsp.
+[dependencies]
