@@ -410,6 +410,12 @@ impl Engine {
         self.set_external_shape_tables(external);
     }
 
+    /// Diagnostic: switches the clipper's trim stage (on in the chain; see #20 in
+    /// `docs/PLAN.md` §3). For measurements; `prepare` turns it back on.
+    pub fn set_clipper_trim_enabled(&mut self, enabled: bool) {
+        self.clipper.set_trim_enabled(enabled);
+    }
+
     /// Latency in samples that the host must compensate for.
     ///
     /// Constant for a given sample rate: it does not depend on oversampling, lookahead,
