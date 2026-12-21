@@ -1,0 +1,125 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  # https://github.com/free-audio/clap-validator/releases
+  CLAP_VALIDATOR_TAG: "0.4.1"
+  CLAP_VALIDATOR_BUILD: "0.4.1-127-g152b982"
+  # https://github.com/Tracktion/pluginval/releases
+  PLUGINVAL_TAG: "v1.0.4"
+  BUNDLE_NAME: "Rozkurwiator 3000"
+
+jobs:
+  build:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: linux
+            os: ubuntu-22.04
+          - name: windows
+            os: windows-2025
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+
+      # M0 needs no system libraries to build. xvfb is for pluginval. The egui editor (M6)
+      # will add: pkg-config libgl-dev libx11-xcb-dev libxcb1-dev libxcb-dri2-0-dev
+      # libxcb-icccm4-dev libxcursor-dev libxkbcommon-dev libxcb-shape0-dev libxcb-xfixes0-dev
+      - name: Install Linux packages
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends xvfb
+
+      - name: Install toolchain (rust-toolchain.toml)
+        run: |
+          rustup toolchain install
+          rustup show active-toolchain
+          cargo --version
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Format
+        if: runner.os == 'Linux'
+        run: cargo fmt --all --check
+
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: Test
+        run: cargo test --workspace --locked
+
+      - name: cargo-deny
+        if: runner.os == 'Linux'
+        uses: EmbarkStudios/cargo-deny-action@v2
+
+      - name: Bundle
+        run: cargo xtask bundle rozkurwiator --release --locked
+
+      - name: Download clap-validator
+        run: |
+          cd "$RUNNER_TEMP"
+          base="https://github.com/free-audio/clap-validator/releases/download/$CLAP_VALIDATOR_TAG"
+          if [ "$RUNNER_OS" = "Linux" ]; then
+            curl -sSLf -o clap-validator.zip "$base/clap-validator-$CLAP_VALIDATOR_BUILD-ubuntu-22.04.zip"
+            unzip -o clap-validator.zip
+            # The Linux zip wraps a tarball.
+            tar xzf clap-validator-*.tar.gz
+            echo "CLAP_VALIDATOR=$RUNNER_TEMP/clap-validator" >> "$GITHUB_ENV"
+          else
+            curl -sSLf -o clap-validator.zip "$base/clap-validator-$CLAP_VALIDATOR_BUILD-windows.zip"
+            7z x -y clap-validator.zip
+            echo "CLAP_VALIDATOR=$RUNNER_TEMP/clap-validator.exe" >> "$GITHUB_ENV"
+          fi
+
+      - name: clap-validator
+        run: |
+          "$CLAP_VALIDATOR" --version
+          "$CLAP_VALIDATOR" validate "target/bundled/$BUNDLE_NAME.clap"
+
+      - name: Download pluginval
+        continue-on-error: true
+        run: |
+          cd "$RUNNER_TEMP"
+          base="https://github.com/Tracktion/pluginval/releases/download/$PLUGINVAL_TAG"
+          if [ "$RUNNER_OS" = "Linux" ]; then
+            curl -sSLf -o pluginval.zip "$base/pluginval_Linux.zip"
+            unzip -o pluginval.zip
+            chmod +x pluginval
+            echo "PLUGINVAL=$RUNNER_TEMP/pluginval" >> "$GITHUB_ENV"
+          else
+            curl -sSLf -o pluginval.zip "$base/pluginval_Windows.zip"
+            7z x -y pluginval.zip
+            echo "PLUGINVAL=$RUNNER_TEMP/pluginval.exe" >> "$GITHUB_ENV"
+          fi
+
+      # Informational until it has a track record on CI runners.
+      - name: pluginval (VST3)
+        continue-on-error: true
+        run: |
+          args=(--strictness-level 8 --skip-gui-tests --validate-in-process
+                --validate "target/bundled/$BUNDLE_NAME.vst3")
+          if [ "$RUNNER_OS" = "Linux" ]; then
+            xvfb-run -a "$PLUGINVAL" "${args[@]}"
+          else
+            "$PLUGINVAL" "${args[@]}"
+          fi
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: rozkurwiator-3000-${{ matrix.name }}-${{ github.sha }}
+          path: target/bundled/
+          if-no-files-found: error
