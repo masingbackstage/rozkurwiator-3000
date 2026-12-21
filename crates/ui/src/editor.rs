@@ -1672,7 +1672,7 @@ impl EditorUi {
             self.toggle_menu(Menu::Dither);
         }
 
-        // Right side, from the right edge: COMPARE, DELTA, MATCH indicator, LAT.
+        // Right side, from the right edge: COMPARE, DELTA, DELTA SOLO, MATCH indicator, LAT.
         let mut right = BASE_WIDTH - 10.0;
         let (cx, hovered) = self.segmented(
             ui,
@@ -1704,7 +1704,28 @@ impl EditorUi {
         right -= cw + 12.0;
         let wd = Self::button_width(draw, "DELTA");
         self.toggle(ui, draw, host, ParamId::Delta, (right - wd, y, wd, h), now);
-        right -= wd + 8.0;
+        right -= wd + 4.0;
+        // DELTA SOLO (#13): which module delta plays; yellow only while delta plays.
+        let delta_on = host.normalized(ParamId::Delta) >= 0.5;
+        let (sx, hovered) = self.segmented(
+            ui,
+            draw,
+            host,
+            ParamId::DeltaSolo,
+            crate::spec::DELTA_SOLO_CHOICES,
+            right,
+            (y, h),
+            if delta_on {
+                theme::DELTA
+            } else {
+                theme::NEUTRAL
+            },
+            now,
+        );
+        if hovered {
+            self.param_hint(ParamId::DeltaSolo, "DELTA SOLO");
+        }
+        right = sx - 8.0;
         // Whenever the output is turned down for the comparison, say so.
         if compare == 1 && r.match_gain_db < -0.05 {
             let text = format!("MATCH {:.1} dB", r.match_gain_db);

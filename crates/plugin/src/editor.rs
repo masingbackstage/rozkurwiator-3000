@@ -131,6 +131,10 @@ macro_rules! with_param {
                 let $p = &params.delta;
                 $body
             }
+            ParamId::DeltaSolo => {
+                let $p = &params.delta_solo;
+                $body
+            }
             ParamId::Compare => {
                 let $p = &params.compare;
                 $body

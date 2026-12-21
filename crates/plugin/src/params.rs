@@ -9,7 +9,9 @@
 use std::sync::{Arc, RwLock};
 
 use nice_plug::prelude::*;
-use rozkurwiator_dsp::{Compare, DEFAULT_BALANCE, DitherMode, EngineParams, Oversampling};
+use rozkurwiator_dsp::{
+    Compare, DEFAULT_BALANCE, DeltaSolo, DitherMode, EngineParams, Oversampling,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::format::{s2v, v2s};
@@ -105,6 +107,38 @@ impl From<CompareChoice> for Compare {
             CompareChoice::Off => Compare::Off,
             CompareChoice::Wet => Compare::Wet,
             CompareChoice::Dry => Compare::Dry,
+        }
+    }
+}
+
+/// DELTA SOLO choice shown to the user (#13).
+#[derive(Enum, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeltaSoloChoice {
+    /// Everything the modules do.
+    #[id = "all"]
+    #[name = "All"]
+    All,
+    /// Saturation only.
+    #[id = "sat"]
+    #[name = "Sat"]
+    Sat,
+    /// Clipper only.
+    #[id = "clip"]
+    #[name = "Clip"]
+    Clip,
+    /// Limiter only.
+    #[id = "lim"]
+    #[name = "Lim"]
+    Lim,
+}
+
+impl From<DeltaSoloChoice> for DeltaSolo {
+    fn from(value: DeltaSoloChoice) -> Self {
+        match value {
+            DeltaSoloChoice::All => DeltaSolo::All,
+            DeltaSoloChoice::Sat => DeltaSolo::Sat,
+            DeltaSoloChoice::Clip => DeltaSolo::Clip,
+            DeltaSoloChoice::Lim => DeltaSolo::Lim,
         }
     }
 }
@@ -211,6 +245,9 @@ pub struct RkParams {
     /// Delta listening.
     #[id = "delta"]
     pub delta: BoolParam,
+    /// Which module delta plays.
+    #[id = "delta_solo"]
+    pub delta_solo: EnumParam<DeltaSoloChoice>,
     /// COMPARE: off, wet at the dry loudness, or dry.
     #[id = "compare"]
     pub compare: EnumParam<CompareChoice>,
@@ -303,6 +340,7 @@ impl Default for RkParams {
             offline16: BoolParam::new("16x Render", true),
             dither: EnumParam::new("Dither", DitherChoice::Off),
             delta: BoolParam::new("Delta", false),
+            delta_solo: EnumParam::new("Delta Solo", DeltaSoloChoice::All),
             compare: EnumParam::new("Compare", CompareChoice::Off),
             bypass: BoolParam::new("Bypass", false).make_bypass(),
 
@@ -345,6 +383,7 @@ impl RkParams {
             offline16: self.offline16.value(),
             dither: self.dither.value().into(),
             delta: self.delta.value(),
+            delta_solo: self.delta_solo.value().into(),
             compare: self.compare.value().into(),
             bypass: self.bypass.value(),
         }
@@ -379,6 +418,7 @@ mod tests {
         "offline16",
         "dither",
         "delta",
+        "delta_solo",
         "compare",
         "bypass",
     ];

@@ -15,7 +15,7 @@ use std::process::ExitCode;
 use clap::{Parser, Subcommand, ValueEnum};
 use rozkurwiator_cli::analyze::{self, Analysis};
 use rozkurwiator_cli::{bench, corpus, render, wav};
-use rozkurwiator_dsp::{DitherMode, EngineParams, Oversampling, presets};
+use rozkurwiator_dsp::{DeltaSolo, DitherMode, EngineParams, Oversampling, presets};
 
 #[derive(Parser)]
 #[command(name = "rk3k", version, about = "Rozkurwiator 3000 command-line tool")]
@@ -199,6 +199,9 @@ struct ParamArgs {
     /// Output only the difference the processing makes.
     #[arg(long)]
     delta: bool,
+    /// With --delta: play only one module's work (the three add up to all).
+    #[arg(long, value_enum, default_value = "all")]
+    delta_solo: DeltaSoloArg,
     /// Diagnostic: disable saturation (same as --sat off).
     #[arg(long)]
     no_sat: bool,
@@ -243,6 +246,14 @@ enum DitherArg {
     Tpdf16,
     #[value(name = "16-shaped")]
     Shaped16,
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+enum DeltaSoloArg {
+    All,
+    Sat,
+    Clip,
+    Lim,
 }
 
 impl ParamArgs {
@@ -309,6 +320,12 @@ impl ParamArgs {
         p.clip_on &= !self.no_clip;
         p.lim_on &= !self.no_lim;
         p.delta = self.delta;
+        p.delta_solo = match self.delta_solo {
+            DeltaSoloArg::All => DeltaSolo::All,
+            DeltaSoloArg::Sat => DeltaSolo::Sat,
+            DeltaSoloArg::Clip => DeltaSolo::Clip,
+            DeltaSoloArg::Lim => DeltaSolo::Lim,
+        };
         Ok(p)
     }
 }

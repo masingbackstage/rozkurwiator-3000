@@ -36,12 +36,13 @@ pub enum ParamId {
     Offline16,
     Dither,
     Delta,
+    DeltaSolo,
     Compare,
     Bypass,
 }
 
 /// Number of parameters.
-pub const PARAM_COUNT: usize = 24;
+pub const PARAM_COUNT: usize = 25;
 
 /// How a normalized value maps to the plain value of a float parameter.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -118,6 +119,9 @@ const fn float(
 pub const OVERSAMPLING_CHOICES: &[&str] = &["1x", "2x", "4x", "8x"];
 /// COMPARE choices.
 pub const COMPARE_CHOICES: &[&str] = &["OFF", "WET", "DRY"];
+
+/// DELTA SOLO choices (#13), in parameter order.
+pub const DELTA_SOLO_CHOICES: &[&str] = &["ALL", "SAT", "CLIP", "LIM"];
 /// Dither choices.
 pub const DITHER_CHOICES: &[&str] = &["Off", "24-bit", "16-bit TPDF", "16-bit shaped"];
 
@@ -308,6 +312,14 @@ static SPECS: [ParamSpec; PARAM_COUNT] = [
         hint: "Plays only the difference between input and output.",
     },
     ParamSpec {
+        key: "delta_solo",
+        label: "SOLO",
+        kind: Kind::Choice(DELTA_SOLO_CHOICES),
+        default: 0.0,
+        color: theme::DELTA,
+        hint: "Which module DELTA plays: ALL, or only what saturation, the clipper or the limiter adds. The three add up to ALL. TP safety is never in delta.",
+    },
+    ParamSpec {
         key: "compare",
         label: "COMPARE",
         kind: Kind::Choice(COMPARE_CHOICES),
@@ -350,6 +362,7 @@ impl ParamId {
         ParamId::Offline16,
         ParamId::Dither,
         ParamId::Delta,
+        ParamId::DeltaSolo,
         ParamId::Compare,
         ParamId::Bypass,
     ];
@@ -375,14 +388,17 @@ impl ParamId {
     }
 
     /// Whether presets, A/B slots and snapshot undo include this parameter. Monitoring switches
-    /// (delta, compare, host bypass) are left alone so loading a preset never changes
+    /// (delta, delta solo, compare, host bypass) are left alone so loading a preset never changes
     /// what the user is listening to.
     pub fn in_snapshot(self) -> bool {
-        !matches!(self, ParamId::Delta | ParamId::Compare | ParamId::Bypass)
+        !matches!(
+            self,
+            ParamId::Delta | ParamId::DeltaSolo | ParamId::Compare | ParamId::Bypass
+        )
     }
 
     /// Whether changing this parameter from the editor creates an undo step. As in the mockup,
-    /// delta and compare are monitoring switches and are not undoable.
+    /// delta, delta solo and compare are monitoring switches and are not undoable.
     pub fn undoable(self) -> bool {
         self.in_snapshot()
     }
@@ -550,6 +566,7 @@ mod tests {
     fn monitoring_switches_are_not_in_snapshots() {
         assert!(!ParamId::Delta.in_snapshot());
         assert!(!ParamId::Compare.in_snapshot());
+        assert!(!ParamId::DeltaSolo.in_snapshot());
         assert!(!ParamId::Bypass.in_snapshot());
         assert!(ParamId::Oversampling.in_snapshot());
         assert!(ParamId::Push.undoable());

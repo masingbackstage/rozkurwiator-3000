@@ -99,6 +99,32 @@ impl Compare {
     }
 }
 
+/// DELTA SOLO (#13): which module's work delta plays.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DeltaSolo {
+    /// Everything the modules do (saturation, clipper and limiter together).
+    #[default]
+    All,
+    /// Saturation only: its output minus its time-aligned input.
+    Sat,
+    /// The detail clipper (with its trim) only.
+    Clip,
+    /// The limiter only.
+    Lim,
+}
+
+impl DeltaSolo {
+    /// From a choice index (0 All, 1 Sat, 2 Clip, 3 Lim); anything else is All.
+    pub fn from_index(index: usize) -> Self {
+        match index {
+            1 => DeltaSolo::Sat,
+            2 => DeltaSolo::Clip,
+            3 => DeltaSolo::Lim,
+            _ => DeltaSolo::All,
+        }
+    }
+}
+
 /// Largest clipper threshold offset above the ceiling that BALANCE can set, dB.
 pub const MAX_CLIP_OFFSET_DB: f32 = 6.0;
 
@@ -186,6 +212,8 @@ pub struct EngineParams {
 
     /// Output only the difference the processing makes.
     pub delta: bool,
+    /// Which module delta plays (see [`DeltaSolo`]).
+    pub delta_solo: DeltaSolo,
     /// COMPARE: off, wet at the dry loudness, or dry (see [`Compare`]).
     pub compare: Compare,
     /// Host bypass: output the dry signal, delayed by the reported latency.
@@ -220,6 +248,7 @@ impl Default for EngineParams {
             offline16: true,
             dither: DitherMode::Off,
             delta: false,
+            delta_solo: DeltaSolo::All,
             compare: Compare::Off,
             bypass: false,
         }

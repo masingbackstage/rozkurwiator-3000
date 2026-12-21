@@ -57,6 +57,12 @@
 //!   limiter) do, without the backstops (TP safety and the clamp), out trim or dither (#8). It
 //!   is silent (−∞, or rounding noise near −130 dB) when the modules change nothing, however
 //!   hard TP safety works.
+//! - **DELTA SOLO** (#13): delta for one module. Each module's output is tapped and delayed to
+//!   line up with `y_pre` (saturation by the clipper, limiter and TP safety latencies, the
+//!   clipper by the limiter and TP safety latencies), so with taps `s`, `k` and `y_pre`:
+//!   SAT = `C_aligned·s − Push_aligned·dry_aligned`, CLIP = `C_aligned·(k − s)`, LIM =
+//!   `C_aligned·(y_pre − k)`. Each is the module's output minus its time-aligned input; they
+//!   add up to ALL (to float rounding). Switching crossfades over [`ROUTE_FADE_MS`].
 //! - **COMPARE** (#11, decision 2: never boost the dry signal), a three-way switch. OFF is
 //!   the full wet signal. WET is the wet signal turned down to the dry loudness, DRY the
 //!   aligned dry input at unity. [`LoudnessMatch`] runs all the time (K-weighted energy over
@@ -86,7 +92,7 @@ use crate::dither::Dither;
 use crate::limiter::{Limiter, LimiterParams};
 use crate::loudness::LoudnessMeter;
 use crate::matching::LoudnessMatch;
-use crate::params::{Compare, DitherMode, EngineParams, clip_offset_db};
+use crate::params::{Compare, DeltaSolo, DitherMode, EngineParams, clip_offset_db};
 use crate::saturation::{Saturation, SaturationParams};
 use crate::telemetry::{Loudness, MeterFrame};
 use crate::true_peak::TruePeakDetector;
@@ -148,11 +154,18 @@ pub struct Engine {
 
     /// The limiter's output delayed by the TP safety's latency, for delta.
     pre_safety_delay: [DelayLine; 2],
+    /// DELTA SOLO taps: the saturation output delayed by the clipper, limiter and TP safety
+    /// latencies, and the clipper output delayed by the limiter and TP safety latencies.
+    sat_tap_delay: [DelayLine; 2],
+    clip_tap_delay: [DelayLine; 2],
 
     /// Scratch, `max_block` each.
     dry: [Vec<f32>; 2],
     /// Limiter output aligned with the TP safety's output.
     pre_safety: [Vec<f32>; 2],
+    /// Saturation and clipper outputs aligned with the TP safety's output.
+    sat_tap: [Vec<f32>; 2],
+    clip_tap: [Vec<f32>; 2],
     delta: [Vec<f32>; 2],
     ceiling_aligned: Vec<f32>,
     /// The last output-side ceiling gain (for the dither margin).
@@ -160,7 +173,9 @@ pub struct Engine {
     push_aligned: Vec<f32>,
     trim: Vec<f32>,
 
-    routes: RouteMix,
+    routes: RouteMix<3>,
+    /// DELTA SOLO weights of the saturation, clipper and limiter deltas.
+    solo: RouteMix<3>,
     matcher: LoudnessMatch,
     match_gain: Ramp,
     /// The COMPARE setting of the last `apply_params`.
@@ -321,25 +336,47 @@ impl Route {
     }
 }
 
-/// Linear crossfade weights of the three routes.
+/// Linear crossfade weights over [`ROUTE_FADE_MS`]: of the three routes (wet, dry, delta), or
+/// of the three module deltas (DELTA SOLO).
 #[derive(Debug, Clone, Copy)]
-struct RouteMix {
-    /// Weights of wet, dry and delta.
-    w: [f32; 3],
+struct RouteMix<const N: usize> {
+    w: [f32; N],
     step: f32,
 }
 
-impl RouteMix {
-    fn target(route: Route) -> [f32; 3] {
-        match route {
+impl Route {
+    /// Weights of wet, dry and delta.
+    fn weights(self) -> [f32; 3] {
+        match self {
             Route::Wet => [1.0, 0.0, 0.0],
             Route::Dry => [0.0, 1.0, 0.0],
             Route::Delta => [0.0, 0.0, 1.0],
         }
     }
+}
+
+impl DeltaSolo {
+    /// Weights of the saturation, clipper and limiter deltas; they sum to ALL.
+    fn weights(self) -> [f32; 3] {
+        match self {
+            DeltaSolo::All => [1.0, 1.0, 1.0],
+            DeltaSolo::Sat => [1.0, 0.0, 0.0],
+            DeltaSolo::Clip => [0.0, 1.0, 0.0],
+            DeltaSolo::Lim => [0.0, 0.0, 1.0],
+        }
+    }
+}
+
+impl<const N: usize> RouteMix<N> {
+    fn new(w: [f32; N], sample_rate: f32) -> Self {
+        Self {
+            w,
+            step: 1.0 / (ROUTE_FADE_MS * 1e-3 * sample_rate),
+        }
+    }
 
     #[inline]
-    fn next(&mut self, target: &[f32; 3]) -> [f32; 3] {
+    fn next(&mut self, target: &[f32; N]) -> [f32; N] {
         for (w, &t) in self.w.iter_mut().zip(target) {
             *w = if *w < t {
                 (*w + self.step).min(t)
@@ -348,6 +385,15 @@ impl RouteMix {
             };
         }
         self.w
+    }
+}
+
+/// Writes `left`/`right` through the delays into `out`.
+fn tap(left: &[f32], right: &[f32], out: &mut [Vec<f32>; 2], delays: &mut [DelayLine; 2]) {
+    for ((x, o), delay) in [left, right].into_iter().zip(out).zip(delays) {
+        for (o, &v) in o.iter_mut().zip(x) {
+            *o = delay.process(v);
+        }
     }
 }
 
@@ -370,10 +416,9 @@ impl Engine {
         let limiter = Limiter::new(sample_rate, max_block);
         let safety = Limiter::tp_safety(sample_rate, max_block);
         let safety_latency = safety.latency_samples();
-        let latency = saturation.latency_samples()
-            + clipper.latency_samples()
-            + limiter.latency_samples()
-            + safety_latency;
+        let lim_tap_latency = limiter.latency_samples() + safety_latency;
+        let sat_tap_latency = clipper.latency_samples() + lim_tap_latency;
+        let latency = saturation.latency_samples() + sat_tap_latency;
         let delay_of = |samples: usize| {
             let mut d = DelayLine::new();
             d.allocate(samples);
@@ -394,6 +439,8 @@ impl Engine {
             dither: Dither::new(sample_rate),
             dry_delay: [delay(), delay()],
             pre_safety_delay: [delay_of(safety_latency), delay_of(safety_latency)],
+            sat_tap_delay: [delay_of(sat_tap_latency), delay_of(sat_tap_latency)],
+            clip_tap_delay: [delay_of(lim_tap_latency), delay_of(lim_tap_latency)],
             ceiling_delay: delay(),
             push_delay: delay(),
             push: Smoother::new(GAIN_SMOOTH_MS, sample_rate),
@@ -407,15 +454,15 @@ impl Engine {
             fresh: true,
             dry: [buf(), buf()],
             pre_safety: [buf(), buf()],
+            sat_tap: [buf(), buf()],
+            clip_tap: [buf(), buf()],
             delta: [buf(), buf()],
             ceiling_aligned: buf(),
             last_aligned_ceiling: 1.0,
             push_aligned: buf(),
             trim: buf(),
-            routes: RouteMix {
-                w: [1.0, 0.0, 0.0],
-                step: 1.0 / (ROUTE_FADE_MS * 1e-3 * sample_rate),
-            },
+            routes: RouteMix::new(Route::Wet.weights(), sample_rate),
+            solo: RouteMix::new(DeltaSolo::All.weights(), sample_rate),
             matcher: LoudnessMatch::new(sample_rate),
             match_gain: Ramp::new(MATCH_GLIDE_MS, sample_rate),
             compare: Compare::Off,
@@ -473,7 +520,13 @@ impl Engine {
         self.limiter.reset();
         self.safety.reset();
         self.dither.reset();
-        for d in self.dry_delay.iter_mut().chain(&mut self.pre_safety_delay) {
+        for d in self
+            .dry_delay
+            .iter_mut()
+            .chain(&mut self.pre_safety_delay)
+            .chain(&mut self.sat_tap_delay)
+            .chain(&mut self.clip_tap_delay)
+        {
             d.reset();
         }
         self.ceiling_delay.reset();
@@ -653,9 +706,9 @@ impl Engine {
             self.frozen_match = self.matcher.is_valid().then(|| self.matcher.gain());
         }
         self.compare = p.compare;
-        let route = Route::from_params(p);
         if self.fresh {
-            self.routes.w = RouteMix::target(route);
+            self.routes.w = Route::from_params(p).weights();
+            self.solo.w = p.delta_solo.weights();
         }
     }
 
@@ -724,20 +777,21 @@ impl Engine {
             }
         }
 
+        // Each module's output is tapped and delayed to line up with the TP safety's output:
+        // the module deltas (DELTA SOLO) are differences of neighbouring taps.
         self.saturation.process(left, right);
+        tap(left, right, &mut self.sat_tap, &mut self.sat_tap_delay);
         self.process_clipper(left, right, meter);
+        tap(left, right, &mut self.clip_tap, &mut self.clip_tap_delay);
         self.limiter.process(left, right);
         meter.lim_gr_db = meter.lim_gr_db.max(self.limiter.gain_reduction_db());
-        // Delta is tapped here, before the backstops, aligned with the TP safety's output.
-        for ((x, pre), delay) in [&*left, &*right]
-            .into_iter()
-            .zip(&mut self.pre_safety)
-            .zip(&mut self.pre_safety_delay)
-        {
-            for (p, &v) in pre[..n].iter_mut().zip(x) {
-                *p = delay.process(v);
-            }
-        }
+        // Delta is tapped here, before the backstops.
+        tap(
+            left,
+            right,
+            &mut self.pre_safety,
+            &mut self.pre_safety_delay,
+        );
         self.safety.process(left, right);
         meter.safety_gr_db = meter.safety_gr_db.max(self.safety.gain_reduction_db());
 
@@ -746,20 +800,40 @@ impl Engine {
         let [dry_l, dry_r] = &self.dry;
         let [delta_l, delta_r] = &mut self.delta;
         let [pre_l, pre_r] = &self.pre_safety;
+        let [sat_l, sat_r] = &self.sat_tap;
+        let [clip_l, clip_r] = &self.clip_tap;
+        let solo_target = params.delta_solo.weights();
         for i in 0..n {
             let c = self.ceiling_aligned[i];
             let level = c * clamp;
             let push = self.push_aligned[i];
-            for (y, d, pre, dl) in [
-                (&mut left[i], dry_l[i], pre_l[i], &mut delta_l[i]),
-                (&mut right[i], dry_r[i], pre_r[i], &mut delta_r[i]),
+            let solo = self.solo.next(&solo_target);
+            for (y, d, taps, dl) in [
+                (
+                    &mut left[i],
+                    dry_l[i],
+                    [sat_l[i], clip_l[i], pre_l[i]],
+                    &mut delta_l[i],
+                ),
+                (
+                    &mut right[i],
+                    dry_r[i],
+                    [sat_r[i], clip_r[i], pre_r[i]],
+                    &mut delta_r[i],
+                ),
             ] {
                 let mut z = *y * c;
                 if z.abs() > level {
                     z = level.copysign(z);
                     meter.clamp_count = meter.clamp_count.saturating_add(1);
                 }
-                *dl = c * pre - push * d;
+                let [sat, clip, pre] = taps;
+                *dl = if solo == [1.0; 3] {
+                    c * pre - push * d
+                } else {
+                    let [ws, wc, wl] = solo;
+                    ws * (c * sat - push * d) + c * (wc * (clip - sat) + wl * (pre - clip))
+                };
                 *y = z * self.trim[i];
             }
         }
@@ -776,7 +850,7 @@ impl Engine {
             .process(left, right, &mut meter.out_true_peak);
 
         // COMPARE and routing. The matcher always runs; a comparison holds its frozen gain.
-        let target = RouteMix::target(Route::from_params(params));
+        let target = Route::from_params(params).weights();
         let comparing = self.compare != Compare::Off;
         for i in 0..n {
             let wet = [left[i], right[i]];
@@ -957,6 +1031,129 @@ mod tests {
         let y = run(&mut e, &x, &lim);
         let peak = y.iter().fold(0.0f32, |m, v| m.max(v.abs()));
         assert!(peak > 2.0, "limiter work missing from delta: {peak}");
+    }
+
+    /// A dense test signal: bass, mids, highs and a decaying hit every 0.25 s.
+    fn busy_signal(fs: f32, n: usize, amp: f32) -> Vec<f32> {
+        use std::f32::consts::TAU;
+        (0..n)
+            .map(|i| {
+                let t = i as f32 / fs;
+                let hit = (-((i % 12_000) as f32) / 400.0).exp();
+                amp * (0.5 * (TAU * 55.0 * t).sin()
+                    + 0.3 * (TAU * 440.0 * t).sin()
+                    + 0.2 * (TAU * 3_100.0 * t).sin()
+                    + 0.6 * hit * (TAU * 180.0 * t).sin())
+            })
+            .collect()
+    }
+
+    fn peak(x: &[f32]) -> f32 {
+        x.iter().fold(0.0f32, |m, v| m.max(v.abs()))
+    }
+
+    fn delta_of(x: &[f32], p: &EngineParams, solo: DeltaSolo) -> Vec<f32> {
+        let mut e = Engine::new();
+        let p = EngineParams {
+            delta: true,
+            delta_solo: solo,
+            ..*p
+        };
+        run(&mut e, x, &p)
+    }
+
+    /// DELTA SOLO (#13): saturation with no drive does nothing, so its delta is silent while
+    /// the clipper and limiter deltas carry the work.
+    #[test]
+    fn delta_solo_sat_nulls_at_drive_zero() {
+        let x = busy_signal(48_000.0, 24_000, 0.5);
+        let p = EngineParams {
+            sat_amount: 0.0,
+            ..EngineParams::default()
+        };
+        let sat = peak(&delta_of(&x, &p, DeltaSolo::Sat));
+        let clip = peak(&delta_of(&x, &p, DeltaSolo::Clip));
+        let lim = peak(&delta_of(&x, &p, DeltaSolo::Lim));
+        eprintln!("drive 0: sat {sat:e} clip {clip} lim {lim}");
+        assert!(sat < 1e-6, "SAT delta at drive 0: {sat:e}");
+        assert!(clip > 0.05 && lim > 0.01, "clip {clip} lim {lim}");
+    }
+
+    /// DELTA SOLO (#13): below the clipper threshold the clipper does nothing (its SHAPE curve
+    /// is linear to about −135 dB there) and neither does the limiter, so their deltas are
+    /// silent; saturation still shows.
+    #[test]
+    fn delta_solo_clip_nulls_below_threshold() {
+        let x = busy_signal(48_000.0, 24_000, 0.02);
+        let p = EngineParams {
+            push_db: 6.0,
+            sat_amount: 60.0,
+            ..quiet_params()
+        };
+        let sat = peak(&delta_of(&x, &p, DeltaSolo::Sat));
+        let clip = peak(&delta_of(&x, &p, DeltaSolo::Clip));
+        let lim = peak(&delta_of(&x, &p, DeltaSolo::Lim));
+        eprintln!("below threshold: sat {sat:e} clip {clip:e} lim {lim:e}");
+        assert!(clip < 1e-6, "CLIP delta below threshold: {clip:e}");
+        assert!(lim < 1e-6, "LIM delta below threshold: {lim:e}");
+        assert!(sat > 1e-4, "SAT delta missing: {sat:e}");
+    }
+
+    /// DELTA SOLO (#13): the three module deltas add up to ALL, and each one carries work when
+    /// every module is busy.
+    #[test]
+    fn delta_solos_sum_to_all() {
+        let x = busy_signal(48_000.0, 48_000, 0.5);
+        let p = EngineParams {
+            push_db: 16.0,
+            sat_amount: 60.0,
+            ..EngineParams::default()
+        };
+        let all = delta_of(&x, &p, DeltaSolo::All);
+        let parts = [DeltaSolo::Sat, DeltaSolo::Clip, DeltaSolo::Lim].map(|s| delta_of(&x, &p, s));
+        let err = (0..x.len())
+            .map(|i| (parts[0][i] + parts[1][i] + parts[2][i] - all[i]).abs())
+            .fold(0.0f32, f32::max);
+        let peaks = parts.each_ref().map(|d| peak(d));
+        eprintln!("all {} parts {peaks:?} sum error {err:e}", peak(&all));
+        assert!(peaks.iter().all(|&p| p > 0.01), "{peaks:?}");
+        assert!(err < 1e-5, "SAT + CLIP + LIM differs from ALL by {err:e}");
+    }
+
+    /// Changing DELTA SOLO while delta plays crossfades: no step in the output.
+    #[test]
+    fn delta_solo_switch_is_smooth() {
+        let x = busy_signal(48_000.0, 24_000, 0.5);
+        let p = EngineParams {
+            delta: true,
+            ..EngineParams::default()
+        };
+        let mut e = Engine::new();
+        let (mut l, mut r) = (x.clone(), x.clone());
+        for (k, (a, b)) in l.chunks_mut(256).zip(r.chunks_mut(256)).enumerate() {
+            let delta_solo = if k < 50 {
+                DeltaSolo::Lim
+            } else {
+                DeltaSolo::Sat
+            };
+            e.process(a, b, &EngineParams { delta_solo, ..p });
+        }
+        // Around the switch (block 50), the largest sample-to-sample change stays in line
+        // with the rest of the signal.
+        let jump = |range: std::ops::Range<usize>| {
+            l[range]
+                .windows(2)
+                .map(|w| (w[1] - w[0]).abs())
+                .fold(0.0f32, f32::max)
+        };
+        let around = jump(50 * 256 - 64..50 * 256 + 1024);
+        let before = jump(30 * 256..48 * 256);
+        let after = jump(60 * 256..90 * 256);
+        eprintln!("jump around {around} before {before} after {after}");
+        assert!(
+            around <= before.max(after) * 1.2,
+            "around {around} before {before} after {after}"
+        );
     }
 
     #[test]

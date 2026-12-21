@@ -857,6 +857,13 @@ fn main() {
             click: Some((1040.0, 668.0)),
         },
         Shot {
+            name: "delta-solo",
+            tab: Tab::History,
+            zoom: 1.0,
+            hover: Some((842.0, 668.0)),
+            click: Some((842.0, 668.0)),
+        },
+        Shot {
             name: "preset-menu",
             hover: Some((860.0, 18.0)),
             click: Some((860.0, 18.0)),
