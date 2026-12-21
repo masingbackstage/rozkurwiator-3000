@@ -119,11 +119,11 @@ fn lf_hold_keeps_bass_clean() {
 /// peak-normalised). The raw mix (no pre-clip) is reported too: there 2 dB average GR means
 /// 7–9 dB on every kick.
 ///
-/// PLAN.md's goal is a drop below 1 dB. Measured (pre-clip 4 dB, sample mode): auto release
-/// 0.72 dB on kicks and 0.91 dB on snares at 1.5 ms lookahead (0.77 and 0.85 dB at 5 ms),
-/// manual 80 ms 0.60 and 0.82 dB. (M4's auto release, `max(F, S)`, snapped back to the slow
-/// envelope right after each hit and measured 1.2–1.4 dB.) Asserted: every pre-clipped case
-/// under 1 dB; the raw mix is reported only.
+/// PLAN.md's goal is a drop below 1 dB. Measured (pre-clip 4 dB, sample mode): density-driven
+/// auto release (#14) 0.14 dB on kicks and 0.23 dB on snares at 1.5 ms lookahead (0.21 and
+/// 0.20 dB at 5 ms), manual 80 ms 0.60 and 0.82 dB. (M7's `min(h, F, S)` measured 0.72 / 0.91
+/// dB; M4's `max(F, S)` snapped back right after each hit and measured 1.2–1.4 dB.) Asserted:
+/// every pre-clipped case under 1 dB; the raw mix is reported only.
 #[test]
 fn punch_survives_two_db_of_limiting() {
     const PRE_CLIP_DB: f64 = 4.0;
@@ -219,7 +219,8 @@ fn punch_survives_two_db_of_limiting() {
 }
 
 /// Auto release recovers faster after a short transient than after sustained limiting;
-/// manual release recovers the same way after both.
+/// manual release recovers the same way after both. Measured: auto 100 ms after a 5 ms burst,
+/// 505 ms after a 1 s burst; manual 199 ms after both.
 #[test]
 fn auto_release_is_program_dependent() {
     let sr = 48_000.0f32;
@@ -265,6 +266,134 @@ fn auto_release_is_program_dependent() {
         "auto: transient {at} ms, sustained {asus} ms"
     );
     assert!((mt - msus).abs() < 0.2 * msus, "manual: {mt} vs {msus}");
+}
+
+/// Effective release time of a gain curve, ms: the median over every sample where the gain is
+/// at least 0.5 dB down and rising of `GR / (dGR/dt)` (exact for a log-domain one-pole
+/// releasing towards 0 dB). The time to recover 3 dB scales with it.
+fn effective_release_ms(gain: &[f32], sr: f32) -> f64 {
+    let g: Vec<f64> = gain.iter().map(|&v| db(f64::from(v))).collect();
+    let mut taus: Vec<f64> = (1..g.len() - 1)
+        .filter_map(|i| {
+            let slope = 0.5 * (g[i + 1] - g[i - 1]) * f64::from(sr);
+            (g[i] < -0.5 && slope > 1e-3).then(|| -g[i] / slope * 1000.0)
+        })
+        .collect();
+    if taus.is_empty() {
+        return 0.0;
+    }
+    let mid = taus.len() / 2;
+    *taus.select_nth_unstable_by(mid, f64::total_cmp).1
+}
+
+/// RMS of `a − b` relative to the RMS of `b`, dB.
+fn null_db(a: &[f32], b: &[f32]) -> f64 {
+    let e: f64 = a
+        .iter()
+        .zip(b)
+        .map(|(x, y)| (f64::from(x - y)).powi(2))
+        .sum();
+    let r: f64 = b.iter().map(|y| f64::from(*y).powi(2)).sum();
+    10.0 * (e / r).log10()
+}
+
+/// Mean gain reduction of a gain curve, dB (positive).
+fn mean_gr_db(gain: &[f32]) -> f64 {
+    -gain.iter().map(|&v| db(f64::from(v))).sum::<f64>() / gain.len() as f64
+}
+
+/// Isolated kicks (no bass, one every 500 ms) peaking 6 dB over the ceiling: time from each
+/// kick's deepest gain reduction until 3 dB has been recovered, averaged, ms.
+fn kick_recovery_ms(sr: f32, p: &LimiterParams) -> f64 {
+    let period = (0.5 * sr) as usize;
+    let n = 8 * period;
+    let x: Vec<f64> = (0..n)
+        .map(|i| kick((i % period) as f64 / f64::from(sr), f64::from(sr)))
+        .collect();
+    let peak = x.iter().fold(0.0f64, |m, v| m.max(v.abs()));
+    let amp = db_to_lin_f64(6.0 - 0.1) / peak;
+    let x: Vec<f32> = x.iter().map(|v| (v * amp) as f32).collect();
+    let (_, gain) = limit_with_probe(
+        sr,
+        &LimiterParams {
+            ceiling_db: -0.1,
+            ..*p
+        },
+        &x,
+    );
+    let mut total = 0.0;
+    let mut count = 0;
+    for k in 2..8 {
+        let seg = &gain[k * period..(k + 1) * period];
+        let (at, low) = seg
+            .iter()
+            .enumerate()
+            .fold((0, 1.0f32), |m, (i, &g)| if g < m.1 { (i, g) } else { m });
+        let target = db(f64::from(low)) + 3.0;
+        if let Some(back) = seg[at..].iter().position(|&g| db(f64::from(g)) >= target) {
+            total += back as f64 * 1000.0 / f64::from(sr);
+            count += 1;
+        }
+    }
+    total / f64::from(count)
+}
+
+/// Issue #14: auto release adapts to the program. Limiter only, mono mix of the corpus signal
+/// pushed into the limiter; auto against manual at the same Release (80 ms).
+///
+/// - Sustained material (pink noise, drum-and-bass loop, +12 dB): auto's effective release
+///   is at least twice manual's. On the drum-and-bass loop auto and manual differ by more
+///   than −15 dB (null), an audible difference (before #14: −27 dB).
+/// - +3 to +10 dB are reported: light limiting stays fast, 3–6 dB average reduction (what
+///   the limiter does when the clipper hands it more work) is already slow.
+/// - Isolated kicks: auto recovers 3 dB no slower than manual.
+#[test]
+fn auto_release_adapts_to_density() {
+    let sr = 48_000.0f32;
+    let auto = params(|p| p.release_ms = 80.0);
+    let manual = params(|p| {
+        p.release_ms = 80.0;
+        p.auto_release = false;
+    });
+    let mut report = String::new();
+    let mut checks = Vec::new();
+    for (index, name) in [(4, "pink noise"), (5, "drum-and-bass loop")] {
+        let (l, r) = corpus(index, sr, 8.0);
+        let mono: Vec<f32> = l.iter().zip(&r).map(|(a, b)| 0.5 * (a + b)).collect();
+        for push in [3.0, 6.0, 8.0, 10.0, 12.0] {
+            let g = db_to_lin_f64(push) as f32;
+            let x: Vec<f32> = mono.iter().map(|v| v * g).collect();
+            let skip = sr as usize;
+            let (ya, ga) = limit_with_probe(sr, &auto, &x);
+            let (ym, gm) = limit_with_probe(sr, &manual, &x);
+            let (ta, tm) = (
+                effective_release_ms(&ga[skip..], sr),
+                effective_release_ms(&gm[skip..], sr),
+            );
+            let null = null_db(&ya[skip..], &ym[skip..]);
+            report += &format!(
+                "  {name}, +{push} dB: mean GR auto {:.2} / manual {:.2} dB; effective release auto {ta:.0} ms / manual {tm:.0} ms ({:.1}x); null {null:.1} dB\n",
+                mean_gr_db(&ga[skip..]),
+                mean_gr_db(&gm[skip..]),
+                if tm > 0.0 { ta / tm } else { 1.0 }
+            );
+            if push == 12.0 {
+                checks.push((name, ta / tm, null));
+            }
+        }
+    }
+    let (ka, km) = (kick_recovery_ms(sr, &auto), kick_recovery_ms(sr, &manual));
+    report += &format!(
+        "  isolated kicks, 6 dB over: 3 dB recovery auto {ka:.1} ms / manual {km:.1} ms\n"
+    );
+    eprintln!("auto vs manual release (80 ms), limiter only:\n{report}");
+    for (name, ratio, null) in checks {
+        assert!(ratio >= 2.0, "{name}: auto release only {ratio}x manual");
+        if name.starts_with("drum") {
+            assert!(null >= -15.0, "{name}: auto and manual null to {null} dB");
+        }
+    }
+    assert!(ka <= km, "kicks: auto {ka} ms, manual {km} ms");
 }
 
 /// Lookahead changes crossfade between two safe lanes: no overshoot while sweeping it.

@@ -253,7 +253,7 @@ static SPECS: [ParamSpec; PARAM_COUNT] = [
         },
         default: 80.0,
         color: theme::LIM,
-        hint: "Limiter release time.",
+        hint: "Limiter release time. With AUTO: about half this after hits, up to 8x under dense limiting.",
     },
     ParamSpec {
         key: "auto_rel",
@@ -261,7 +261,7 @@ static SPECS: [ParamSpec; PARAM_COUNT] = [
         kind: Kind::Toggle,
         default: 1.0,
         color: theme::LIM,
-        hint: "Release adapts to the material. Fast after transients, slow during sustained reduction.",
+        hint: "Release follows how dense the limiting is: fast after isolated hits, slow when sustained.",
     },
     ParamSpec {
         key: "lim_link",
