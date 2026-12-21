@@ -203,6 +203,24 @@ fn residual_form_passes_clean_audio_as_pure_delay() {
     }
 }
 
+/// Switching factor mid-stream must not interrupt the residual form's dry path: with an
+/// identity nonlinearity the output stays exactly the delayed input.
+#[test]
+fn residual_form_switching_factor_keeps_clean_audio() {
+    for family in FAMILIES {
+        let latency = latency_samples(family);
+        let mut os = Oversampler::new(family, MAX_FACTOR_LOG2, 128);
+        let mut rng = Rng(11);
+        let input: Vec<f32> = (0..6000).map(|_| rng.next()).collect();
+        let mut y = input.clone();
+        for (i, chunk) in y.chunks_mut(100).enumerate() {
+            let factor = [8, 1, 16, 2, 4][i % 5];
+            os.process_residual(chunk, factor, |_| {});
+        }
+        assert_eq!(&y[latency..], &input[..input.len() - latency], "{family:?}");
+    }
+}
+
 /// A nonlinearity in the residual form: the change it makes comes out band-limited and
 /// aligned with the delayed input.
 #[test]

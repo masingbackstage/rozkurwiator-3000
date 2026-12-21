@@ -59,7 +59,8 @@ enum Command {
         realtime: bool,
     },
     /// Print sample peak, true peak (BS.1770 4x), loudness (integrated, max short-term, max
-    /// momentary) and loudness range of WAV files. Several files print as a table.
+    /// momentary) and loudness range of WAV files. Several files print as a table. Mono,
+    /// stereo and 5.1 (L R C LFE Ls Rs, BS.1770 channel weights) are supported.
     Analyze {
         /// WAV files to analyze.
         #[arg(required = true)]
@@ -372,7 +373,7 @@ fn process(
     let audio = wav::read_stereo(input)?;
     let sr = audio.sample_rate as f32;
     let frames = audio.left.len();
-    let before = Analysis::measure(audio.sample_rate, &[&audio.left, &audio.right]);
+    let before = Analysis::measure(audio.sample_rate, &[&audio.left, &audio.right])?;
 
     let mut params = *params;
     if let Some(target) = target {
@@ -397,7 +398,7 @@ fn process(
     }
     let out = render::render(&audio.left, &audio.right, sr, &params, block_size, offline);
     wav::write_stereo_f32(output, audio.sample_rate, &out.left, &out.right)?;
-    let after = Analysis::measure(audio.sample_rate, &[&out.left, &out.right]);
+    let after = Analysis::measure(audio.sample_rate, &[&out.left, &out.right])?;
     eprintln!(
         "{} → {}: {} frames at {} Hz, latency {} samples, oversampling {}x, push {:+.2} dB",
         input.display(),
@@ -465,7 +466,7 @@ fn render_corpus(
     for input in &inputs {
         let audio = wav::read_stereo(input)?;
         let sr = audio.sample_rate as f32;
-        let before = Analysis::measure(audio.sample_rate, &[&audio.left, &audio.right]);
+        let before = Analysis::measure(audio.sample_rate, &[&audio.left, &audio.right])?;
         let mut p = params;
         match render::learn(&audio.left, &audio.right, sr, &p, target, 1024, offline) {
             Ok(r) => p.push_db = r.push_db,
@@ -481,7 +482,7 @@ fn render_corpus(
             &out.left,
             &out.right,
         )?;
-        let after = Analysis::measure(audio.sample_rate, &[&out.left, &out.right]);
+        let after = Analysis::measure(audio.sample_rate, &[&out.left, &out.right])?;
         println!(
             "{:<28} {:>8.2} {:>8} {:>8} {:>8} {:>8} {:>8} {:>8.2} {:>8.2} {:>6}",
             name,
@@ -504,10 +505,9 @@ fn analyze(inputs: &[PathBuf], json: bool) -> Result<(), String> {
     for input in inputs {
         let audio = wav::read(input)?;
         let channels: Vec<&[f32]> = audio.channels.iter().map(Vec::as_slice).collect();
-        results.push((
-            input.display().to_string(),
-            Analysis::measure(audio.sample_rate, &channels),
-        ));
+        let analysis = Analysis::measure(audio.sample_rate, &channels)
+            .map_err(|e| format!("{}: {e}", input.display()))?;
+        results.push((input.display().to_string(), analysis));
     }
     match (json, results.as_slice()) {
         (true, [(name, a)]) => println!("{}", a.to_json(name)),

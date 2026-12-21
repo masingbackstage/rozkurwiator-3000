@@ -1292,6 +1292,52 @@ mod tests {
         }
     }
 
+    /// The detectors are FIR with no feedback: a NaN or infinity only affects the values whose
+    /// window holds it (at most the history length), then every path reads exactly what it
+    /// reads when that sample was 0 (the review asked whether they stick like the K-filter).
+    #[test]
+    fn non_finite_samples_do_not_stick() {
+        let clean = noise(2000);
+        let mut bad = clean.clone();
+        bad[500] = f32::NAN;
+        bad[501] = f32::INFINITY;
+        bad[502] = f32::NEG_INFINITY;
+        let mut zeroed = clean.clone();
+        zeroed[500..503].fill(0.0);
+        let settle = 503 + 2 * REFINED_TAPS;
+        for make in [
+            TruePeakDetector::bs1770 as fn() -> TruePeakDetector,
+            TruePeakDetector::refined8x,
+            || TruePeakDetector::oversampled(16, 32),
+        ] {
+            for avx2 in [false, detect_avx2()] {
+                for lanes in [true, false] {
+                    let mut a = make();
+                    a.avx2 = avx2;
+                    if !lanes {
+                        a.lanes = None;
+                    }
+                    let mut b = a.clone();
+                    // Per sample, then in blocks.
+                    for (n, (&x, &z)) in bad.iter().zip(&zeroed).enumerate().take(1000) {
+                        let (ya, yb) = (a.process_sample(x), b.process_sample(z));
+                        if n >= settle {
+                            assert_eq!(ya.to_bits(), yb.to_bits(), "{n}");
+                        }
+                    }
+                    let (mut s, mut ip) = ([0.0; 100], [0.0; 100]);
+                    let (mut s2, mut ip2) = ([0.0; 100], [0.0; 100]);
+                    for (x, z) in bad[1000..].chunks(100).zip(zeroed[1000..].chunks(100)) {
+                        a.process_block_split(x, &mut s, &mut ip);
+                        b.process_block_split(z, &mut s2, &mut ip2);
+                        assert_eq!(s, s2);
+                        assert_eq!(ip, ip2);
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn refined_reads_at_least_both_detectors() {
         let x = noise(3000);

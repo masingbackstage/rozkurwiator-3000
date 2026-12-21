@@ -330,8 +330,10 @@ impl BlockDelay {
 /// nothing allocates. Use one instance per channel.
 ///
 /// Changing the factor between calls clears the filter state (the stages that become active
-/// hold stale history), so the first block after a switch starts from silence. Click-free
-/// switching (PLAN.md §1: 20 ms crossfade from a pre-rolled state) is the engine's job.
+/// hold stale history), so the oversampled signal after a switch starts from silence.
+/// Click-free switching (PLAN.md §1: 20 ms crossfade from a pre-rolled state) is the
+/// caller's job. The residual form's dry delay is not cleared, so with an identity `f`
+/// [`Oversampler::process_residual`] stays an exact delay across a switch.
 #[derive(Debug, Clone)]
 pub struct Oversampler {
     family: RateFamily,
@@ -416,17 +418,24 @@ impl Oversampler {
 
     /// Clears all filter and delay state. Real-time safe.
     pub fn reset(&mut self) {
+        self.reset_filters();
+        self.dry.reset();
+    }
+
+    /// Clears the state that depends on the factor: the up/down stages and the padding.
+    fn reset_filters(&mut self) {
         self.up.iter_mut().for_each(UpStage::reset);
         self.down.iter_mut().for_each(DownStage::reset);
         self.pads.iter_mut().for_each(BlockDelay::reset);
-        self.dry.reset();
         self.up_len = 0;
     }
 
     fn select_factor(&mut self, factor: u32) -> usize {
         let log2 = factor_log2(factor, self.max_log2);
         if log2 != self.factor_log2 {
-            self.reset();
+            // The base-rate dry delay of the residual form does not depend on the factor; it
+            // keeps running so clean audio is not muted for a round trip.
+            self.reset_filters();
             self.factor_log2 = log2;
         }
         log2
