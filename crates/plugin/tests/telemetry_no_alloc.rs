@@ -36,14 +36,21 @@ fn publish_does_not_allocate() {
         // Two seconds with the editor open: history frames, scope captures, ring overflow.
         for _ in 0..(2 * 48_000 / FRAME_SAMPLES) {
             audio.capture_input(&signal, &signal);
-            audio.publish(&signal, &signal, &signal, &meter, true);
-            audio.publish(&signal[..7], &signal[..7], &signal[..7], &meter, true);
+            audio.publish(&signal, &signal, &signal, &signal, &meter, true);
+            audio.publish(
+                &signal[..7],
+                &signal[..7],
+                &signal[..7],
+                &signal[..7],
+                &meter,
+                true,
+            );
         }
         // Over-ceiling trigger (the GUI sets it from its own thread; here in between calls),
         // and closing / reopening the editor, which restarts the scope.
         gui.set_scope_trigger(ScopeTriggerMode::OverCeiling);
         for k in 0..(2 * 48_000 / FRAME_SAMPLES) {
-            audio.publish(&over, &over, &over, &meter, k % 200 != 100);
+            audio.publish(&over, &over, &over, &over, &meter, k % 200 != 100);
         }
         let _ = audio.take_reset_request();
         audio.reset_meters();

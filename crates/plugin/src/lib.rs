@@ -52,7 +52,7 @@ pub struct Rozkurwiator {
     /// Moved into the editor by [`Plugin::editor`].
     gui_telemetry: Option<GuiTelemetry>,
     /// Mono input after Push for the current engine call (scope and history).
-    pushed: [f32; FRAME_SAMPLES],
+    pushed: [[f32; FRAME_SAMPLES]; 2],
 }
 
 impl Default for Rozkurwiator {
@@ -73,7 +73,7 @@ impl Default for Rozkurwiator {
             editor_state: editor::default_state(),
             telemetry,
             gui_telemetry: Some(gui_telemetry),
-            pushed: [0.0; FRAME_SAMPLES],
+            pushed: [[0.0; FRAME_SAMPLES]; 2],
         }
     }
 }
@@ -174,13 +174,18 @@ impl Plugin for Rozkurwiator {
                 .zip(right.chunks_mut(FRAME_SAMPLES))
             {
                 self.telemetry.capture_input(l, r);
-                let pushed = &mut self.pushed[..l.len()];
-                for ((p, &a), &b) in pushed.iter_mut().zip(l.iter()).zip(r.iter()) {
-                    *p = 0.5 * (a + b) * push;
+                let n = l.len();
+                let [pushed_l, pushed_r] = &mut self.pushed;
+                for (p, &x) in pushed_l[..n].iter_mut().zip(l.iter()) {
+                    *p = x * push;
+                }
+                for (p, &x) in pushed_r[..n].iter_mut().zip(r.iter()) {
+                    *p = x * push;
                 }
                 self.engine.process(l, r, &params);
                 let meter: MeterFrame = self.engine.meter();
-                self.telemetry.publish(pushed, l, r, &meter, editor_open);
+                self.telemetry
+                    .publish(&pushed_l[..n], &pushed_r[..n], l, r, &meter, editor_open);
             }
         }
         ProcessStatus::Normal

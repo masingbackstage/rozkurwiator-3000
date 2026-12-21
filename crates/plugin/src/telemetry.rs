@@ -180,9 +180,10 @@ struct ScopeTrigger {
     window: usize,
     /// Samples of the capture before the trigger.
     pre: usize,
-    /// The last `window` input and output samples; `pos` is the oldest.
-    ring_in: Vec<f32>,
-    ring_out: Vec<f32>,
+    /// The last `window` input and output samples per channel (`[left, right]`); `pos` is
+    /// the oldest.
+    ring_in: Vec<[f32; 2]>,
+    ring_out: Vec<[f32; 2]>,
     pos: usize,
     /// While capturing: samples still to record after the trigger, and whether the
     /// capture was triggered by the ceiling.
@@ -199,9 +200,9 @@ impl ScopeTrigger {
         self.window = ((SCOPE_SECONDS * sample_rate) as usize).clamp(2, SCOPE_CAPACITY);
         self.pre = ((SCOPE_PRE_SECONDS * sample_rate) as usize).min(self.window - 1);
         self.ring_in.clear();
-        self.ring_in.resize(self.window, 0.0);
+        self.ring_in.resize(self.window, [0.0; 2]);
         self.ring_out.clear();
-        self.ring_out.resize(self.window, 0.0);
+        self.ring_out.resize(self.window, [0.0; 2]);
         self.reset();
     }
 
@@ -211,16 +212,17 @@ impl ScopeTrigger {
         self.slow = 0.0;
         self.was_over = false;
         self.since = 0;
-        self.ring_in.fill(0.0);
-        self.ring_out.fill(0.0);
+        self.ring_in.fill([0.0; 2]);
+        self.ring_out.fill([0.0; 2]);
         self.pos = 0;
         self.capture = None;
     }
 
-    /// Feeds one input sample; returns `Some(over_ceiling)` when a capture should start here.
-    /// `ceiling` is linear; `None` selects the transient trigger.
-    fn detect(&mut self, input: f32, ceiling: Option<f32>) -> Option<bool> {
-        let a = input.abs();
+    /// Feeds one input sample's peak (the larger of the two channels' magnitudes, since the
+    /// clipper works on each channel); returns `Some(over_ceiling)` when a capture should
+    /// start here. `ceiling` is linear; `None` selects the transient trigger.
+    fn detect(&mut self, peak: f32, ceiling: Option<f32>) -> Option<bool> {
+        let a = peak.abs();
         self.fast = a.max(self.fast * self.fast_release);
         self.slow += self.slow_coeff * (a - self.slow);
         self.since = self.since.saturating_add(1);
@@ -244,7 +246,7 @@ impl ScopeTrigger {
 
     /// Writes one aligned input / output pair into the ring. Returns `true` when a capture
     /// just finished (copy it out with [`Self::copy_to`]).
-    fn record(&mut self, input: f32, output: f32, trigger: Option<bool>) -> bool {
+    fn record(&mut self, input: [f32; 2], output: [f32; 2], trigger: Option<bool>) -> bool {
         if self.ring_in.is_empty() {
             return false;
         }
@@ -267,13 +269,17 @@ impl ScopeTrigger {
 
     /// Copies the finished capture (the whole ring, oldest first) into `snap` and ends the
     /// capture. No allocation.
+    /// Shows the channel whose input went highest in the capture, with that channel's output,
+    /// so a peak that only one channel takes over the ceiling is shown as the clipper sees it.
     fn copy_to(&mut self, snap: &mut ScopeSnapshot, sample_rate: f32) {
         let n = self.ring_in.len();
-        let (head, tail) = (n - self.pos, self.pos);
-        snap.input[..head].copy_from_slice(&self.ring_in[self.pos..]);
-        snap.input[head..n].copy_from_slice(&self.ring_in[..tail]);
-        snap.output[..head].copy_from_slice(&self.ring_out[self.pos..]);
-        snap.output[head..n].copy_from_slice(&self.ring_out[..tail]);
+        let peak = |c: usize| self.ring_in.iter().fold(0.0_f32, |m, s| m.max(s[c].abs()));
+        let ch = usize::from(peak(1) > peak(0));
+        let ordered = (self.pos..n).chain(0..self.pos);
+        for (k, i) in ordered.enumerate() {
+            snap.input[k] = self.ring_in[i][ch];
+            snap.output[k] = self.ring_out[i][ch];
+        }
         snap.len = n;
         snap.trigger = self.pre;
         snap.over_ceiling = self.capture.is_some_and(|(_, over)| over);
@@ -289,8 +295,9 @@ pub struct AudioTelemetry {
     params: Arc<RkParams>,
     history: rtrb::Producer<HistoryFrame>,
     scope: triple_buffer::Input<ScopeSnapshot>,
-    /// Delay line that aligns the pushed input with the output (engine latency).
-    delay: Vec<f32>,
+    /// Delay line that aligns the pushed input (`[left, right]`) with the output (engine
+    /// latency).
+    delay: Vec<[f32; 2]>,
     delay_pos: usize,
     frame: FrameAccumulator,
     trigger: ScopeTrigger,
@@ -308,7 +315,7 @@ impl AudioTelemetry {
     /// (may allocate).
     pub fn prepare(&mut self, sample_rate: f32, latency_samples: u32) {
         self.delay.clear();
-        self.delay.resize(latency_samples as usize + 1, 0.0);
+        self.delay.resize(latency_samples as usize + 1, [0.0; 2]);
         self.delay_pos = 0;
         self.frame = FrameAccumulator::default();
         self.trigger.prepare(sample_rate);
@@ -324,7 +331,7 @@ impl AudioTelemetry {
 
     /// Clears the delay line and the frame being built. Real-time safe.
     pub fn reset(&mut self) {
-        self.delay.fill(0.0);
+        self.delay.fill([0.0; 2]);
         self.frame = FrameAccumulator::default();
         self.trigger.reset();
     }
@@ -353,14 +360,15 @@ impl AudioTelemetry {
 
     /// Publishes one engine call of at most [`FRAME_SAMPLES`] samples.
     ///
-    /// `pushed` is the mono input after Push (before processing; non-finite samples count as
-    /// 0), `out_l` / `out_r` the output as heard, `meter` the engine's meter for this call.
+    /// `pushed_l` / `pushed_r` are the input after Push (before processing; non-finite samples
+    /// count as 0), `out_l` / `out_r` the output as heard, `meter` the engine's meter for this call.
     /// Peaks, history and scope show what is heard; loudness and true peak come from `meter`
     /// and measure the processed signal whatever the monitoring route (see the engine docs). With `editor_open == false`
     /// only the atomics are updated.
     pub fn publish(
         &mut self,
-        pushed: &[f32],
+        pushed_l: &[f32],
+        pushed_r: &[f32],
         out_l: &[f32],
         out_r: &[f32],
         meter: &MeterFrame,
@@ -403,7 +411,11 @@ impl AudioTelemetry {
             self.was_open = true;
             self.trigger.reset();
         }
-        let len = pushed.len().min(out_l.len()).min(out_r.len());
+        let len = pushed_l
+            .len()
+            .min(pushed_r.len())
+            .min(out_l.len())
+            .min(out_r.len());
         let ceiling = match trigger_mode_from_u8(s.scope_trigger.load(Ordering::Relaxed)) {
             ScopeTriggerMode::Transient => None,
             // The plain value (an atomic read): the ceiling the engine works towards.
@@ -414,21 +426,22 @@ impl AudioTelemetry {
             // Input delayed by the engine latency, so it lines up with the output. `pushed`
             // comes straight from the host: a NaN would stick in the trigger's slow average
             // (and the engine reads non-finite input as 0 too).
-            let x = pushed[i];
-            self.delay[self.delay_pos] = if x.is_finite() { x } else { 0.0 };
+            let finite = |x: f32| if x.is_finite() { x } else { 0.0 };
+            self.delay[self.delay_pos] = [finite(pushed_l[i]), finite(pushed_r[i])];
             self.delay_pos = (self.delay_pos + 1) % self.delay.len();
             let delayed = self.delay[self.delay_pos];
-            let out = 0.5 * (out_l[i] + out_r[i]);
+            // Per channel, like the clipper: a peak over the ceiling in one channel counts.
+            let peak = delayed[0].abs().max(delayed[1].abs());
 
-            let trigger = self.trigger.detect(delayed, ceiling);
-            if self.trigger.record(delayed, out, trigger) {
+            let trigger = self.trigger.detect(peak, ceiling);
+            if self.trigger.record(delayed, [out_l[i], out_r[i]], trigger) {
                 self.trigger
                     .copy_to(self.scope.input_buffer_mut(), sample_rate);
                 self.scope.publish();
             }
 
             let f = &mut self.frame;
-            f.pushed_peak = f.pushed_peak.max(delayed.abs());
+            f.pushed_peak = f.pushed_peak.max(peak);
             f.out_peak = f.out_peak.max(out_l[i].abs().max(out_r[i].abs()));
         }
         let f = &mut self.frame;
@@ -551,10 +564,12 @@ mod tests {
             &silence,
             &silence,
             &silence,
+            &silence,
             &meter(0.5, 0.25, 1.0, 2.0),
             false,
         );
         audio.publish(
+            &silence,
             &silence,
             &silence,
             &silence,
@@ -582,7 +597,7 @@ mod tests {
         audio.prepare(48000.0, 0);
         let input = [0.5; FRAME_SAMPLES];
         let m = meter(0.5, 0.5, 0.0, 0.0);
-        audio.publish(&input, &input, &input, &m, false);
+        audio.publish(&input, &input, &input, &input, &m, false);
         let mut count = 0;
         gui.drain_history(&mut |_| count += 1);
         assert_eq!(count, 0);
@@ -591,17 +606,17 @@ mod tests {
         // after it.
         let silence = [0.0; FRAME_SAMPLES];
         for _ in 0..40 {
-            audio.publish(&silence, &silence, &silence, &m, true);
+            audio.publish(&silence, &silence, &silence, &silence, &m, true);
         }
         assert!(gui.new_scope().is_none());
         for _ in 0..14 {
-            audio.publish(&input, &input, &input, &m, true);
+            audio.publish(&input, &input, &input, &input, &m, true);
         }
         assert!(
             gui.new_scope().is_none(),
             "80 ms after the trigger not recorded yet"
         );
-        audio.publish(&input, &input, &input, &m, true);
+        audio.publish(&input, &input, &input, &input, &m, true);
         let mut frames = Vec::new();
         gui.drain_history(&mut |f| frames.push(f));
         assert_eq!(frames.len(), 55);
@@ -628,13 +643,13 @@ mod tests {
         let silence = [0.0; FRAME_SAMPLES];
         let mut bad = silence;
         bad[10] = f32::NAN;
-        audio.publish(&bad, &silence, &silence, &m, true);
+        audio.publish(&bad, &bad, &silence, &silence, &m, true);
         for _ in 0..40 {
-            audio.publish(&silence, &silence, &silence, &m, true);
+            audio.publish(&silence, &silence, &silence, &silence, &m, true);
         }
         assert!(gui.new_scope().is_none());
         for _ in 0..15 {
-            audio.publish(&input, &input, &input, &m, true);
+            audio.publish(&input, &input, &input, &input, &m, true);
         }
         let scope = gui.new_scope().expect("transient still triggers");
         assert_eq!(scope.input()[scope.trigger], 0.5);
@@ -643,6 +658,35 @@ mod tests {
 
     /// OVER CEILING: captures start where the input after Push crosses the ceiling, never
     /// free-running (#12).
+    #[test]
+    fn scope_triggers_on_a_one_sided_over() {
+        // A hard-panned over must trigger even though the mono sum stays below the ceiling,
+        // and the snapshot must show the channel that went over.
+        let params = Arc::new(RkParams::default());
+        let ceiling = 10f32.powf(params.ceiling.value() / 20.0);
+        let (mut audio, mut gui) = channel(params);
+        audio.prepare(48000.0, 32);
+        gui.set_scope_trigger(ScopeTriggerMode::OverCeiling);
+        let m = meter(0.5, 0.5, 0.0, 0.0);
+        let silence = [0.0; FRAME_SAMPLES];
+        let mut left = [0.0; FRAME_SAMPLES];
+        let mut right = [0.0; FRAME_SAMPLES];
+        left[100] = 1.5 * ceiling;
+        right[100] = 0.1 * ceiling;
+        assert!(0.5 * (left[100] + right[100]) < ceiling);
+        // Past the minimum gap since the last capture.
+        for _ in 0..(48000 / FRAME_SAMPLES) {
+            audio.publish(&silence, &silence, &silence, &silence, &m, true);
+        }
+        audio.publish(&left, &right, &left, &right, &m, true);
+        for _ in 0..20 {
+            audio.publish(&silence, &silence, &silence, &silence, &m, true);
+        }
+        let scope = gui.new_scope().expect("one-sided over must capture");
+        assert!(scope.over_ceiling);
+        assert!((scope.input()[scope.trigger] - 1.5 * ceiling).abs() < 1e-6);
+    }
+
     #[test]
     fn scope_triggers_on_the_ceiling() {
         let params = Arc::new(RkParams::default());
@@ -655,7 +699,7 @@ mod tests {
         let mut below = [0.0; FRAME_SAMPLES];
         below[0] = 0.95 * ceiling;
         for _ in 0..(2 * 48000 / FRAME_SAMPLES) {
-            audio.publish(&below, &below, &below, &m, true);
+            audio.publish(&below, &below, &below, &below, &m, true);
         }
         assert!(gui.new_scope().is_none());
 
@@ -663,10 +707,10 @@ mod tests {
         let ramp: Vec<f32> = (0..FRAME_SAMPLES)
             .map(|i| -(i as f32 / 100.0)) // negative polarity counts too
             .collect();
-        audio.publish(&ramp, &ramp, &ramp, &m, true);
+        audio.publish(&ramp, &ramp, &ramp, &ramp, &m, true);
         let silence = [0.0; FRAME_SAMPLES];
         for _ in 0..20 {
-            audio.publish(&silence, &silence, &silence, &m, true);
+            audio.publish(&silence, &silence, &silence, &silence, &m, true);
         }
         let scope = gui.new_scope().expect("over-ceiling capture");
         assert!(scope.over_ceiling);
@@ -680,7 +724,7 @@ mod tests {
         // Back to the transient trigger: captures are not flagged.
         gui.set_scope_trigger(ScopeTriggerMode::Transient);
         for _ in 0..(2 * 48000 / FRAME_SAMPLES) {
-            audio.publish(&below, &below, &below, &m, true);
+            audio.publish(&below, &below, &below, &below, &m, true);
         }
         let scope = gui.new_scope().expect("transient capture");
         assert!(!scope.over_ceiling);
@@ -699,19 +743,19 @@ mod tests {
         let mut step = silence;
         step[0] = 1.5;
         for _ in 0..30 {
-            audio.publish(&loud, &loud, &loud, &m, true);
+            audio.publish(&loud, &loud, &loud, &loud, &m, true);
         }
-        audio.publish(&silence, &silence, &silence, &m, false);
+        audio.publish(&silence, &silence, &silence, &silence, &m, false);
         // Reopened: a peak right away is ignored.
-        audio.publish(&step, &step, &step, &m, true);
+        audio.publish(&step, &step, &step, &step, &m, true);
         for _ in 0..20 {
-            audio.publish(&silence, &silence, &silence, &m, true);
+            audio.publish(&silence, &silence, &silence, &silence, &m, true);
         }
         assert!(gui.new_scope().is_none());
         // Later peaks capture, with only new audio before the trigger.
-        audio.publish(&step, &step, &step, &m, true);
+        audio.publish(&step, &step, &step, &step, &m, true);
         for _ in 0..20 {
-            audio.publish(&silence, &silence, &silence, &m, true);
+            audio.publish(&silence, &silence, &silence, &silence, &m, true);
         }
         let scope = gui.new_scope().expect("capture");
         assert!(scope.input()[..scope.trigger].iter().all(|&v| v == 0.0));
@@ -735,9 +779,9 @@ mod tests {
         m.out_loudness.integrated = -9.0;
         m.clamp_count = 2;
         let x = [0.0; 4];
-        audio.publish(&x, &x, &x, &m, false);
+        audio.publish(&x, &x, &x, &x, &m, false);
         m.out_true_peak = [0.1, 0.1];
-        audio.publish(&x, &x, &x, &m, false);
+        audio.publish(&x, &x, &x, &x, &m, false);
         let r = gui.read_meters();
         assert!(
             (r.true_peak_db - lin_to_db(0.5)).abs() < 1e-4,
