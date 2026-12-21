@@ -275,6 +275,7 @@ mod tests {
                 ("sat_on".to_owned(), ParamValue::Bool(false)),
                 ("clip_on".to_owned(), ParamValue::Bool(false)),
                 ("lim_on".to_owned(), ParamValue::Bool(false)),
+                ("matched_bypass".to_owned(), ParamValue::Bool(true)),
                 ("true_peak".to_owned(), ParamValue::Bool(true)),
             ]),
             fields: BTreeMap::new(),

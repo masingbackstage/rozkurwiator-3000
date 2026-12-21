@@ -63,10 +63,10 @@ pub struct MeterFrame {
     /// Number of samples the sample clamps after the TP safety stage changed. The test suite
     /// asserts this stays 0.
     pub clamp_count: u32,
-    /// Attenuation the matched bypass applies to the wet signal while comparing (or would
-    /// apply), dB, `≤ 0`.
+    /// Attenuation COMPARE applies to what is heard at the end of the block, dB, `≤ 0` (0
+    /// unless COMPARE is WET, or while gliding back from it).
     pub match_gain_db: f32,
-    /// A matched-bypass comparison is running.
+    /// COMPARE is WET or DRY.
     pub comparing: bool,
     /// The clipper threshold's offset above the ceiling at the end of the block, dB, `≥ 0`
     /// (BALANCE, see [`clip_offset_db`](crate::params::clip_offset_db)).

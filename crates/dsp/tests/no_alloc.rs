@@ -5,7 +5,7 @@ use rozkurwiator_dsp::clipper::ShapeTables;
 use rozkurwiator_dsp::loudness::LoudnessMeter;
 use rozkurwiator_dsp::oversampling::{DryEquivalent, MAX_FACTOR_LOG2, Oversampler, RateFamily};
 use rozkurwiator_dsp::true_peak::TruePeakDetector;
-use rozkurwiator_dsp::{DitherMode, Engine, EngineParams, Oversampling};
+use rozkurwiator_dsp::{Compare, DitherMode, Engine, EngineParams, Oversampling};
 
 #[global_allocator]
 static ALLOC: AllocDisabler = AllocDisabler;
@@ -33,7 +33,11 @@ fn process_and_reset_do_not_allocate() {
             ..base
         },
         EngineParams {
-            matched_bypass: true,
+            compare: Compare::Wet,
+            ..base
+        },
+        EngineParams {
+            compare: Compare::Dry,
             ..base
         },
         EngineParams { ..base },

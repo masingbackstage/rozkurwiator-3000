@@ -57,13 +57,15 @@
 //!   limiter) do, without the backstops (TP safety and the clamp), out trim or dither (#8). It
 //!   is silent (−∞, or rounding noise near −130 dB) when the modules change nothing, however
 //!   hard TP safety works.
-//! - **Matched bypass** (decision 2, never boost the dry signal): pressing it plays the dry
-//!   input at unity and starts a *comparison*. While the comparison lasts, releasing it plays
-//!   the wet signal turned down to the dry loudness ([`LoudnessMatch`]: K-weighted energy over
-//!   10 s, gated below −50 LUFS, smoothed 1.5 s), so toggling the button is a loudness-fair
-//!   A/B. Changing any parameter that shapes the sound (anything except Delta, Matched
-//!   Bypass and host Bypass) ends the comparison, and the wet signal returns to full level
-//!   with a 0.5 s glide. Dither is never heard in the dry or delta routes.
+//! - **COMPARE** (#11, decision 2: never boost the dry signal), a three-way switch. OFF is
+//!   the full wet signal. WET is the wet signal turned down to the dry loudness, DRY the
+//!   aligned dry input at unity. [`LoudnessMatch`] runs all the time (K-weighted energy over
+//!   10 s, gated below −50 LUFS, smoothed 1.5 s); its gain is frozen when COMPARE leaves OFF
+//!   (or, if nothing has passed the gate yet, at its first valid estimate) and held while
+//!   switching between WET and DRY, so the comparison does not drift. The attenuation glides
+//!   over 10 ms both ways; OFF always returns to the full wet signal, with nothing left
+//!   over. COMPARE takes precedence over Delta. Dither is never heard in the dry or delta
+//!   routes.
 //!
 //! Input is sanitised before anything else sees it: non-finite samples become 0 and the rest
 //! is limited to ±`INPUT_LIMIT` (+80 dBFS). The meters, the wet chain and the dry delay all
@@ -75,8 +77,8 @@
 //!
 //! The input meters measure the sanitised input before Push. The output loudness (momentary,
 //! short-term, integrated) and output true peak measure the processed signal after out trim
-//! and dither, before route mixing and matched-bypass attenuation, so auditioning delta,
-//! bypass or a matched comparison never changes them. The output sample peak
+//! and dither, before route mixing and the COMPARE attenuation, so auditioning delta,
+//! bypass or a comparison never changes them. The output sample peak
 //! ([`MeterFrame::out_peak`], the OUT bar) is what leaves the plugin.
 
 use crate::clipper::{ClipperParams, DetailClipper, ShapeTables};
@@ -84,7 +86,7 @@ use crate::dither::Dither;
 use crate::limiter::{Limiter, LimiterParams};
 use crate::loudness::LoudnessMeter;
 use crate::matching::LoudnessMatch;
-use crate::params::{DitherMode, EngineParams, clip_offset_db};
+use crate::params::{Compare, DitherMode, EngineParams, clip_offset_db};
 use crate::saturation::{Saturation, SaturationParams};
 use crate::telemetry::{Loudness, MeterFrame};
 use crate::true_peak::TruePeakDetector;
@@ -105,10 +107,8 @@ pub const CLIP_STEP: usize = 32;
 /// Crossfade between routes (wet, dry, delta), ms.
 pub const ROUTE_FADE_MS: f32 = 10.0;
 
-/// Glide of the matched-bypass attenuation, ms: towards the match while comparing, and back
-/// to unity when the comparison ends.
-const MATCH_ENTER_MS: f32 = 10.0;
-const MATCH_LEAVE_MS: f32 = 500.0;
+/// Glide of the COMPARE attenuation, ms, both ways.
+const MATCH_GLIDE_MS: f32 = 10.0;
 
 /// Inputs beyond this magnitude are limited before processing (+80 dBFS); non-finite
 /// samples become 0.
@@ -162,10 +162,12 @@ pub struct Engine {
 
     routes: RouteMix,
     matcher: LoudnessMatch,
-    match_gain: Smoother,
-    comparing: bool,
-    /// Sound-shaping parameters when the comparison started (or last changed during it).
-    compare_params: EngineParams,
+    match_gain: Ramp,
+    /// The COMPARE setting of the last `apply_params`.
+    compare: Compare,
+    /// Match gain frozen for the running comparison; `None` until the matcher has a valid
+    /// estimate (or while COMPARE is off).
+    frozen_match: Option<f32>,
     safety_clamps: u64,
 
     meter: MeterFrame,
@@ -229,10 +231,6 @@ impl Smoother {
         }
     }
 
-    fn set_time(&mut self, ms: f32, sample_rate: f32) {
-        self.coef = 1.0 - (-1.0 / (ms * 1e-3 * sample_rate)).exp();
-    }
-
     #[inline]
     fn next(&mut self) -> f32 {
         if self.value != self.target {
@@ -251,21 +249,70 @@ impl Smoother {
     }
 }
 
+/// A linear glide of fixed duration towards a target: exactly at the target when it ends.
+#[derive(Debug, Clone, Copy)]
+struct Ramp {
+    value: f32,
+    target: f32,
+    step: f32,
+    remaining: u32,
+    len: u32,
+}
+
+impl Ramp {
+    fn new(ms: f32, sample_rate: f32) -> Self {
+        Self {
+            value: 1.0,
+            target: 1.0,
+            step: 0.0,
+            remaining: 0,
+            len: ((ms * 1e-3 * sample_rate).round() as u32).max(1),
+        }
+    }
+
+    /// Advances one sample towards `target` (a new target restarts the glide).
+    #[inline]
+    fn next(&mut self, target: f32) -> f32 {
+        if target != self.target {
+            self.target = target;
+            self.remaining = self.len;
+            self.step = (target - self.value) / self.len as f32;
+        }
+        if self.remaining > 0 {
+            self.remaining -= 1;
+            self.value = if self.remaining == 0 {
+                self.target
+            } else {
+                self.value + self.step
+            };
+        }
+        self.value
+    }
+
+    fn snap(&mut self, value: f32) {
+        self.value = value;
+        self.target = value;
+        self.remaining = 0;
+    }
+}
+
 /// Which signal reaches the output.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Route {
-    /// Processed signal (normal operation, or the matched wet signal while comparing).
+    /// Processed signal (normal operation, or COMPARE WET at the dry loudness).
     Wet,
     /// Wet minus the pushed dry signal.
     Delta,
-    /// Latency-aligned dry signal at unity gain (host bypass and matched bypass).
+    /// Latency-aligned dry signal at unity gain (host bypass and COMPARE DRY).
     Dry,
 }
 
 impl Route {
     fn from_params(p: &EngineParams) -> Self {
-        if p.bypass || p.matched_bypass {
+        if p.bypass || p.compare == Compare::Dry {
             Route::Dry
+        } else if p.compare == Compare::Wet {
+            Route::Wet
         } else if p.delta {
             Route::Delta
         } else {
@@ -301,17 +348,6 @@ impl RouteMix {
             };
         }
         self.w
-    }
-}
-
-/// `p` with the monitoring switches cleared: what decides whether a comparison is still about
-/// the same sound.
-fn sound_params(p: &EngineParams) -> EngineParams {
-    EngineParams {
-        delta: false,
-        matched_bypass: false,
-        bypass: false,
-        ..*p
     }
 }
 
@@ -381,9 +417,9 @@ impl Engine {
                 step: 1.0 / (ROUTE_FADE_MS * 1e-3 * sample_rate),
             },
             matcher: LoudnessMatch::new(sample_rate),
-            match_gain: Smoother::new(MATCH_ENTER_MS, sample_rate),
-            comparing: false,
-            compare_params: EngineParams::default(),
+            match_gain: Ramp::new(MATCH_GLIDE_MS, sample_rate),
+            compare: Compare::Off,
+            frozen_match: None,
             safety_clamps: 0,
             meter: MeterFrame::default(),
             in_meters: Meters::new(sample_rate),
@@ -445,9 +481,9 @@ impl Engine {
         self.last_aligned_ceiling = 1.0;
         self.fresh = true;
         self.matcher.reset();
-        self.match_gain.target = 1.0;
-        self.match_gain.snap();
-        self.comparing = false;
+        self.match_gain.snap(1.0);
+        self.compare = Compare::Off;
+        self.frozen_match = None;
         self.safety_clamps = 0;
         self.in_meters.reset();
         self.out_meters.reset();
@@ -489,9 +525,14 @@ impl Engine {
         self.meter
     }
 
-    /// Whether a matched-bypass comparison is running (see the module docs).
+    /// Whether a COMPARE comparison (WET or DRY) is running (see the module docs).
     pub fn is_comparing(&self) -> bool {
-        self.comparing
+        self.compare != Compare::Off
+    }
+
+    /// The match gain frozen for the running comparison, dB (`≤ 0`), if there is one.
+    pub fn frozen_match_db(&self) -> Option<f32> {
+        self.frozen_match.map(lin_to_db)
     }
 
     /// Hands the clipper's SHAPE tables to the caller: from now on SHAPE changes are reported
@@ -554,9 +595,8 @@ impl Engine {
             .saturating_add(safety_hits.min(u64::from(u32::MAX)) as u32);
         meter.in_loudness = self.in_meters.readings();
         meter.out_loudness = self.out_meters.readings();
-        meter.match_gain_db = lin_to_db(self.match_gain.value.min(1.0)).min(0.0);
         meter.clip_offset_db = lin_to_db(self.clip_offset.value).max(0.0);
-        meter.comparing = self.comparing;
+        meter.comparing = self.compare != Compare::Off;
         self.meter = meter;
     }
 
@@ -606,14 +646,13 @@ impl Engine {
         self.safety.set_params(&lim);
         self.dither.set_mode(p.dither);
 
-        // Matched bypass comparison.
-        let sound = sound_params(p);
-        if p.matched_bypass {
-            self.comparing = true;
-            self.compare_params = sound;
-        } else if self.comparing && sound != self.compare_params {
-            self.comparing = false;
+        // COMPARE: freeze the match gain when a comparison starts.
+        if p.compare == Compare::Off {
+            self.frozen_match = None;
+        } else if self.compare == Compare::Off || self.fresh {
+            self.frozen_match = self.matcher.is_valid().then(|| self.matcher.gain());
         }
+        self.compare = p.compare;
         let route = Route::from_params(p);
         if self.fresh {
             self.routes.w = RouteMix::target(route);
@@ -731,26 +770,26 @@ impl Engine {
 
         // Output loudness and true peak measure the processed signal (after out trim and
         // dither), whatever route is heard: auditioning delta or a bypass must not corrupt
-        // integrated loudness, true peak or PLR, and matched bypass would otherwise read the
+        // integrated loudness, true peak or PLR, and COMPARE WET would otherwise read the
         // attenuated wet signal.
         self.out_meters
             .process(left, right, &mut meter.out_true_peak);
 
-        // Matched bypass and routing.
+        // COMPARE and routing. The matcher always runs; a comparison holds its frozen gain.
         let target = RouteMix::target(Route::from_params(params));
-        let match_target = if self.comparing {
-            self.match_gain.set_time(MATCH_ENTER_MS, self.sample_rate);
-            None
-        } else {
-            self.match_gain.set_time(MATCH_LEAVE_MS, self.sample_rate);
-            Some(1.0)
-        };
+        let comparing = self.compare != Compare::Off;
         for i in 0..n {
             let wet = [left[i], right[i]];
             let dry = [dry_l[i], dry_r[i]];
             let m = self.matcher.process(wet, dry);
-            self.match_gain.target = match_target.unwrap_or(m);
-            let g = self.match_gain.next();
+            if comparing && self.frozen_match.is_none() && self.matcher.is_valid() {
+                self.frozen_match = Some(m);
+            }
+            let g = self.match_gain.next(if comparing {
+                self.frozen_match.unwrap_or(1.0)
+            } else {
+                1.0
+            });
             let [ww, wd, wx] = self.routes.next(&target);
             if ww == 1.0 && g == 1.0 {
                 continue;
@@ -758,6 +797,10 @@ impl Engine {
             left[i] = ww * g * wet[0] + wd * dry[0] + wx * delta_l[i];
             right[i] = ww * g * wet[1] + wd * dry[1] + wx * delta_r[i];
         }
+        // The attenuation the wet part of the output carries (0 dB when it is not heard).
+        let ww = self.routes.w[0];
+        let heard = 1.0 - ww * (1.0 - self.match_gain.value.min(1.0));
+        meter.match_gain_db = lin_to_db(heard.max(1e-6)).min(0.0);
 
         // The sample peak (the OUT bar) is what is heard, like the history and scope.
         for ch in 0..2 {
@@ -924,7 +967,7 @@ mod tests {
                 ..EngineParams::default()
             },
             EngineParams {
-                matched_bypass: true,
+                compare: Compare::Dry,
                 delta: true,
                 ..EngineParams::default()
             },
@@ -996,7 +1039,7 @@ mod tests {
         assert_eq!(e.meter().out_loudness.integrated, f32::NEG_INFINITY);
     }
 
-    /// Auditioning delta, host bypass or matched bypass must not change the output loudness
+    /// Auditioning delta, host bypass or COMPARE must not change the output loudness
     /// and true-peak readings: they measure the processed signal, not the monitored route.
     #[test]
     fn output_meters_ignore_monitoring_route() {
@@ -1015,7 +1058,11 @@ mod tests {
                 ..normal
             },
             4 => EngineParams {
-                matched_bypass: true,
+                compare: Compare::Dry,
+                ..normal
+            },
+            5 => EngineParams {
+                compare: Compare::Wet,
                 ..normal
             },
             _ => normal,
@@ -1069,7 +1116,12 @@ mod tests {
                 ..EngineParams::default()
             },
             EngineParams {
-                matched_bypass: true,
+                compare: Compare::Dry,
+                ..EngineParams::default()
+            },
+            EngineParams {
+                compare: Compare::Wet,
+                delta: true,
                 ..EngineParams::default()
             },
         ] {
@@ -1111,48 +1163,142 @@ mod tests {
         assert_eq!(e.effective_oversampling(&p), 8);
     }
 
+    fn tone_at(fs: f32, n: usize, start: usize, amp: f32) -> Vec<f32> {
+        (start..start + n)
+            .map(|i| amp * (std::f32::consts::TAU * 200.0 * i as f32 / fs).sin())
+            .collect()
+    }
+
+    fn compare_params(compare: Compare) -> EngineParams {
+        EngineParams {
+            oversampling: crate::params::Oversampling::X1,
+            compare,
+            ..EngineParams::default()
+        }
+    }
+
     #[test]
-    fn matched_bypass_compares_at_dry_loudness() {
+    fn compare_wet_plays_at_dry_loudness() {
         let fs = 48_000.0;
         let mut e = Engine::new();
         e.prepare(fs, 512, false);
-        let tone = |n: usize| {
-            (0..n)
-                .map(|i| 0.1 * (std::f32::consts::TAU * 200.0 * i as f32 / fs).sin())
-                .collect::<Vec<f32>>()
-        };
-        let normal = EngineParams::default();
-        let pressed = EngineParams {
-            matched_bypass: true,
-            ..normal
-        };
         let loud = |y: &[f32]| {
             let mut m = LoudnessMeter::new(fs, 2);
             m.process(&[y, y]);
             m.integrated()
         };
-        // Normal: loud.
-        let wet = run(&mut e, &tone(4 * 48_000), &normal);
-        // Pressed: dry at unity.
-        let dry = run(&mut e, &tone(4 * 48_000), &pressed);
-        assert!(e.is_comparing());
-        // Released: the wet signal at the dry loudness.
-        let matched = run(&mut e, &tone(4 * 48_000), &normal);
-        assert!(e.is_comparing());
-        let (lw, ld, lm) = (
-            loud(&wet[48_000..]),
-            loud(&dry[48_000..]),
-            loud(&matched[48_000..]),
+        let sec = 48_000;
+        let wet = run(
+            &mut e,
+            &tone_at(fs, 4 * sec, 0, 0.1),
+            &compare_params(Compare::Off),
         );
+        let dry = run(
+            &mut e,
+            &tone_at(fs, 4 * sec, 0, 0.1),
+            &compare_params(Compare::Dry),
+        );
+        assert!(e.is_comparing());
+        let matched = run(
+            &mut e,
+            &tone_at(fs, 4 * sec, 0, 0.1),
+            &compare_params(Compare::Wet),
+        );
+        assert!(e.is_comparing());
+        let (lw, ld, lm) = (loud(&wet[sec..]), loud(&dry[sec..]), loud(&matched[sec..]));
         assert!(lw > ld + 6.0, "{lw} {ld}");
         assert!((lm - ld).abs() < 0.3, "matched {lm} dry {ld}");
-        // Touching a sound parameter ends the comparison: full level again.
+        assert!(e.meter().match_gain_db < -6.0);
+        // Changing a sound parameter does not end the comparison (COMPARE is explicit).
         let tweaked = EngineParams {
             push_db: 13.5,
-            ..normal
+            ..compare_params(Compare::Wet)
         };
-        let back = run(&mut e, &tone(4 * 48_000), &tweaked);
+        run(&mut e, &tone_at(fs, sec / 10, 0, 0.1), &tweaked);
+        assert!(e.is_comparing());
+        run(
+            &mut e,
+            &tone_at(fs, sec / 10, 0, 0.1),
+            &compare_params(Compare::Off),
+        );
         assert!(!e.is_comparing());
-        assert!(loud(&back[2 * 48_000..]) > lw - 1.0);
+        assert_eq!(e.meter().match_gain_db, 0.0);
+    }
+
+    /// OFF restores the full wet signal: 50 ms after leaving a comparison the output is the
+    /// wet signal of an engine that never compared (within 0.1 dB; in fact identical once
+    /// the 10 ms glides have settled).
+    #[test]
+    fn compare_off_restores_full_wet() {
+        let fs = 48_000.0;
+        let sec = 48_000;
+        let (mut a, mut b) = (Engine::new(), Engine::new());
+        a.prepare(fs, 480, false);
+        b.prepare(fs, 480, false);
+        let schedule = |s: usize| match s {
+            30..=39 => Compare::Wet,
+            40..=44 => Compare::Dry,
+            45..=49 => Compare::Wet,
+            _ => Compare::Off,
+        };
+        let (mut ya, mut yb) = (Vec::new(), Vec::new());
+        for block in 0..70 {
+            // 100 ms blocks of a tone whose level changes, so the matcher is busy.
+            let amp = if block < 20 { 0.1 } else { 0.25 };
+            let x = tone_at(fs, sec / 10, block * sec / 10, amp);
+            ya.extend(run(&mut a, &x, &compare_params(Compare::Off)));
+            yb.extend(run(&mut b, &x, &compare_params(schedule(block))));
+        }
+        // OFF from 5.0 s; compare from 5.05 s.
+        let from = 5 * sec + sec / 20;
+        let rms = |y: &[f32]| (y.iter().map(|v| v * v).sum::<f32>() / y.len() as f32).sqrt();
+        let diff_db = 20.0 * (rms(&yb[from..]) / rms(&ya[from..])).log10();
+        assert!(
+            diff_db.abs() < 0.1,
+            "level after OFF differs by {diff_db} dB"
+        );
+        let worst = ya[from..]
+            .iter()
+            .zip(&yb[from..])
+            .fold(0.0f32, |m, (p, q)| m.max((p - q).abs()));
+        assert!(worst < 1e-6, "OFF left something behind: {worst}");
+        assert_eq!(b.meter().match_gain_db, 0.0);
+    }
+
+    /// The match gain is frozen while comparing: after entering WET, 30 s of material that
+    /// would move the live estimate by several dB moves the applied gain by < 0.2 dB.
+    #[test]
+    fn compare_freezes_the_match_gain() {
+        let fs = 48_000.0;
+        let sec = 48_000;
+        let mut e = Engine::new();
+        e.prepare(fs, 480, false);
+        let mut n = 0;
+        let mut feed = |e: &mut Engine, secs: usize, amp: f32, c: Compare| {
+            let mut out = Vec::new();
+            for _ in 0..secs * 10 {
+                run(e, &tone_at(fs, sec / 10, n, amp), &compare_params(c));
+                n += sec / 10;
+                out.push(e.meter().match_gain_db);
+            }
+            out
+        };
+        feed(&mut e, 12, 0.05, Compare::Off);
+        let live_before = lin_to_db(e.matcher.gain());
+        let gains = feed(&mut e, 30, 0.3, Compare::Wet);
+        let live_after = lin_to_db(e.matcher.gain());
+        let frozen = e.frozen_match_db().unwrap();
+        assert!((gains[0] - frozen).abs() < 0.01, "{} {frozen}", gains[0]);
+        let drift = gains
+            .iter()
+            .fold(0.0f32, |m, g| m.max((g - gains[0]).abs()));
+        println!(
+            "frozen {frozen:.2} dB, drift {drift:.4} dB; live estimate {live_before:.2} -> {live_after:.2} dB"
+        );
+        assert!(drift < 0.2, "frozen gain drifted {drift} dB");
+        assert!(
+            (live_after - live_before).abs() > 2.0,
+            "the material should move the live estimate: {live_before} -> {live_after}"
+        );
     }
 }

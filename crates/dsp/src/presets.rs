@@ -5,7 +5,7 @@
 //! index (oversampling 1x/2x/4x/8x, dither Off/24-bit/16-bit TPDF/16-bit shaped). Parameters a
 //! preset does not list load at their defaults.
 
-use crate::params::{DitherMode, EngineParams, Oversampling};
+use crate::params::{Compare, DitherMode, EngineParams, Oversampling};
 
 /// A compiled-in preset.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -163,7 +163,7 @@ impl EngineParams {
                 ][index.min(3)]
             }
             "delta" => self.delta = on,
-            "matched_bypass" => self.matched_bypass = on,
+            "compare" => self.compare = Compare::from_index(index),
             "bypass" => self.bypass = on,
             _ => return false,
         }

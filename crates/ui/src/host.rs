@@ -76,9 +76,9 @@ pub struct MeterReadout {
     /// Largest gain reduction of the TP safety stage (the backstop after the limiter) since
     /// the last reset, dB, positive. Normally 0 or a few thousandths of a dB.
     pub safety_gr_db: f32,
-    /// Attenuation of the wet signal for the matched bypass, dB (`≤ 0`).
+    /// COMPARE attenuation of what is heard, dB (`≤ 0`; 0 unless COMPARE is WET).
     pub match_gain_db: f32,
-    /// A matched-bypass comparison is running: the wet signal is heard at the dry loudness.
+    /// COMPARE is WET or DRY.
     pub comparing: bool,
     /// Clipper threshold above the ceiling, dB (`≥ 0`), set by BALANCE and Push.
     pub clip_offset_db: f32,

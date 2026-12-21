@@ -634,6 +634,50 @@ impl EditorUi {
         resp.hovered()
     }
 
+    /// A row of buttons for a choice parameter, right-aligned at `right`. Returns the left
+    /// edge and whether any button is hovered.
+    #[allow(clippy::too_many_arguments)]
+    fn segmented(
+        &mut self,
+        ui: &Ui,
+        draw: &Draw,
+        host: &mut dyn ParamHost,
+        id: ParamId,
+        choices: &[&str],
+        right: f32,
+        (y, h): (f32, f32),
+        color: Color32,
+        now: f64,
+    ) -> (f32, bool) {
+        let current = id.unnormalize(host.normalized(id)) as usize;
+        let widths: Vec<f32> = choices
+            .iter()
+            .map(|c| Self::button_width(draw, c))
+            .collect();
+        // Adjacent buttons share their 2-px edge, like the OS buttons.
+        let total = widths.iter().sum::<f32>() - 2.0 * (choices.len() as f32 - 1.0);
+        let mut x = right - total;
+        let left = x;
+        let mut hovered = false;
+        for (i, (label, w)) in choices.iter().zip(widths).enumerate() {
+            let key = format!("{}{i}", id.key());
+            let r = self.button(
+                ui,
+                draw,
+                &key,
+                (x, y, w, h),
+                label,
+                Look::lit(current == i, color),
+            );
+            hovered |= r.hovered();
+            if r.clicked() {
+                self.set_param(host, id, id.normalize(i as f32), now);
+            }
+            x += w - 2.0;
+        }
+        (left, hovered)
+    }
+
     /// A pixel knob centred on `cx`, element top at `y`.
     #[allow(clippy::too_many_arguments)]
     fn knob(
@@ -1628,33 +1672,57 @@ impl EditorUi {
             self.toggle_menu(Menu::Dither);
         }
 
-        // Right side, from the right edge: MATCHED BYPASS, DELTA, LAT.
+        // Right side, from the right edge: COMPARE, DELTA, MATCH indicator, LAT.
         let mut right = BASE_WIDTH - 10.0;
-        let wb = Self::button_width(draw, "MATCHED BYPASS");
-        let hovered = self.toggle(
+        let (cx, hovered) = self.segmented(
             ui,
             draw,
             host,
-            ParamId::MatchedBypass,
-            (right - wb, y, wb, h),
+            ParamId::Compare,
+            crate::spec::COMPARE_CHOICES,
+            right,
+            (y, h),
+            theme::NEUTRAL,
             now,
         );
+        let compare = ParamId::Compare.unnormalize(host.normalized(ParamId::Compare)) as usize;
+        let r = self.meters.readout;
         if hovered {
-            let r = self.meters.readout;
-            let text = if r.comparing {
-                format!(
-                    "Comparing: the wet signal plays {:.1} dB down, at the dry loudness. Any other change ends the comparison.",
+            let text = match compare {
+                1 => format!(
+                    "Comparing: the processed signal plays {:.1} dB down, at the dry loudness. The match is frozen while you compare; OFF returns to full level.",
                     -r.match_gain_db
-                )
-            } else {
-                "Plays the dry input. Released, the wet signal plays at the dry loudness until you change a setting.".to_owned()
+                ),
+                2 => "Comparing: the dry input at unity. WET plays the processed signal at the dry loudness; OFF returns to full level.".to_owned(),
+                _ => ParamId::Compare.spec().hint.to_owned(),
             };
-            self.hint = Some(("MATCHED BYPASS".to_owned(), text));
+            self.hint = Some(("COMPARE".to_owned(), text));
         }
-        right -= wb + 8.0;
+        right = cx - 4.0;
+        let cw = draw.text_width("COMPARE", 8.0);
+        draw.text(right - cw, y + 6.0, "COMPARE", 8.0, theme::DIM);
+        right -= cw + 12.0;
         let wd = Self::button_width(draw, "DELTA");
         self.toggle(ui, draw, host, ParamId::Delta, (right - wd, y, wd, h), now);
         right -= wd + 8.0;
+        // Whenever the output is turned down for the comparison, say so.
+        if compare == 1 && r.match_gain_db < -0.05 {
+            let text = format!("MATCH {:.1} dB", r.match_gain_db);
+            let tw = draw.text_width(&text, 8.0) + 12.0;
+            draw.fill(right - tw, y, tw, h, theme::DELTA);
+            draw.text_centered(right - tw / 2.0, y + 6.0, &text, 8.0, theme::BTN_ON_TEXT);
+            let resp = self.interact(ui, draw, "match", (right - tw, y, tw, h), Sense::hover());
+            if resp.hovered() {
+                self.hint = Some((
+                    "MATCH".to_owned(),
+                    format!(
+                        "The processed signal is {:.1} dB down so it is as loud as the dry input (frozen when COMPARE left OFF).",
+                        -r.match_gain_db
+                    ),
+                ));
+            }
+            right -= tw + 8.0;
+        }
         let lat = match (telemetry.latency_samples(), telemetry.sample_rate()) {
             (Some(samples), Some(rate)) if rate > 0.0 => {
                 format!("LAT {:.1} ms", samples as f32 / rate * 1000.0)

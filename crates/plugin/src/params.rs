@@ -9,7 +9,7 @@
 use std::sync::{Arc, RwLock};
 
 use nice_plug::prelude::*;
-use rozkurwiator_dsp::{DEFAULT_BALANCE, DitherMode, EngineParams, Oversampling};
+use rozkurwiator_dsp::{Compare, DEFAULT_BALANCE, DitherMode, EngineParams, Oversampling};
 use serde::{Deserialize, Serialize};
 
 use crate::format::{s2v, v2s};
@@ -82,6 +82,33 @@ impl From<DitherChoice> for DitherMode {
     }
 }
 
+/// COMPARE choice shown to the user (#11).
+#[derive(Enum, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CompareChoice {
+    /// Full wet signal.
+    #[id = "off"]
+    #[name = "Off"]
+    Off,
+    /// Wet signal at the dry loudness.
+    #[id = "wet"]
+    #[name = "Wet"]
+    Wet,
+    /// Dry input at unity.
+    #[id = "dry"]
+    #[name = "Dry"]
+    Dry,
+}
+
+impl From<CompareChoice> for Compare {
+    fn from(value: CompareChoice) -> Self {
+        match value {
+            CompareChoice::Off => Compare::Off,
+            CompareChoice::Wet => Compare::Wet,
+            CompareChoice::Dry => Compare::Dry,
+        }
+    }
+}
+
 // A/B slots are edited by the editor, so their types live in the ui crate.
 pub use rozkurwiator_ui::{AbSlot, AbState, ParamSnapshot};
 
@@ -97,10 +124,11 @@ pub struct EditorSize {
 /// Parameter IDs of earlier versions that no longer exist. Never reuse them.
 ///
 /// - `sat_on`, `clip_on`, `lim_on`: module switches, removed in #9 (the chain always runs).
+/// - `matched_bypass`: replaced by the three-way `compare` in #11.
 ///
 /// nice-plug skips unknown IDs in saved state anyway (with a warning in debug builds);
 /// `Plugin::filter_state` removes these first so old alpha projects load silently.
-pub const RETIRED_IDS: &[&str] = &["sat_on", "clip_on", "lim_on"];
+pub const RETIRED_IDS: &[&str] = &["sat_on", "clip_on", "lim_on", "matched_bypass"];
 
 /// All host parameters plus persisted non-parameter state.
 ///
@@ -183,9 +211,9 @@ pub struct RkParams {
     /// Delta listening.
     #[id = "delta"]
     pub delta: BoolParam,
-    /// Loudness-matched bypass.
-    #[id = "matched_bypass"]
-    pub matched_bypass: BoolParam,
+    /// COMPARE: off, wet at the dry loudness, or dry.
+    #[id = "compare"]
+    pub compare: EnumParam<CompareChoice>,
     /// Host bypass.
     #[id = "bypass"]
     pub bypass: BoolParam,
@@ -275,7 +303,7 @@ impl Default for RkParams {
             offline16: BoolParam::new("16x Render", true),
             dither: EnumParam::new("Dither", DitherChoice::Off),
             delta: BoolParam::new("Delta", false),
-            matched_bypass: BoolParam::new("Matched Bypass", false),
+            compare: EnumParam::new("Compare", CompareChoice::Off),
             bypass: BoolParam::new("Bypass", false).make_bypass(),
 
             target_lufs: Arc::new(AtomicF32::new(DEFAULT_TARGET_LUFS)),
@@ -317,7 +345,7 @@ impl RkParams {
             offline16: self.offline16.value(),
             dither: self.dither.value().into(),
             delta: self.delta.value(),
-            matched_bypass: self.matched_bypass.value(),
+            compare: self.compare.value().into(),
             bypass: self.bypass.value(),
         }
     }
@@ -351,7 +379,7 @@ mod tests {
         "offline16",
         "dither",
         "delta",
-        "matched_bypass",
+        "compare",
         "bypass",
     ];
 

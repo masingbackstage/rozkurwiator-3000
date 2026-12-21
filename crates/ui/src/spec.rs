@@ -36,7 +36,7 @@ pub enum ParamId {
     Offline16,
     Dither,
     Delta,
-    MatchedBypass,
+    Compare,
     Bypass,
 }
 
@@ -116,6 +116,8 @@ const fn float(
 
 /// Oversampling choices.
 pub const OVERSAMPLING_CHOICES: &[&str] = &["1x", "2x", "4x", "8x"];
+/// COMPARE choices.
+pub const COMPARE_CHOICES: &[&str] = &["OFF", "WET", "DRY"];
 /// Dither choices.
 pub const DITHER_CHOICES: &[&str] = &["Off", "24-bit", "16-bit TPDF", "16-bit shaped"];
 
@@ -306,12 +308,12 @@ static SPECS: [ParamSpec; PARAM_COUNT] = [
         hint: "Plays only the difference between input and output.",
     },
     ParamSpec {
-        key: "matched_bypass",
-        label: "MATCHED BYPASS",
-        kind: Kind::Toggle,
+        key: "compare",
+        label: "COMPARE",
+        kind: Kind::Choice(COMPARE_CHOICES),
         default: 0.0,
         color: theme::NEUTRAL,
-        hint: "Bypass at matched loudness, for a fair comparison.",
+        hint: "Loudness-fair A/B. WET plays the processed signal turned down to the dry loudness, DRY the input at unity, OFF the full processed signal. The match is frozen while you compare.",
     },
     ParamSpec {
         key: "bypass",
@@ -348,7 +350,7 @@ impl ParamId {
         ParamId::Offline16,
         ParamId::Dither,
         ParamId::Delta,
-        ParamId::MatchedBypass,
+        ParamId::Compare,
         ParamId::Bypass,
     ];
 
@@ -373,17 +375,14 @@ impl ParamId {
     }
 
     /// Whether presets, A/B slots and snapshot undo include this parameter. Monitoring switches
-    /// (delta, matched bypass, host bypass) are left alone so loading a preset never changes
+    /// (delta, compare, host bypass) are left alone so loading a preset never changes
     /// what the user is listening to.
     pub fn in_snapshot(self) -> bool {
-        !matches!(
-            self,
-            ParamId::Delta | ParamId::MatchedBypass | ParamId::Bypass
-        )
+        !matches!(self, ParamId::Delta | ParamId::Compare | ParamId::Bypass)
     }
 
     /// Whether changing this parameter from the editor creates an undo step. As in the mockup,
-    /// delta and matched bypass are monitoring switches and are not undoable.
+    /// delta and compare are monitoring switches and are not undoable.
     pub fn undoable(self) -> bool {
         self.in_snapshot()
     }
@@ -550,7 +549,7 @@ mod tests {
     #[test]
     fn monitoring_switches_are_not_in_snapshots() {
         assert!(!ParamId::Delta.in_snapshot());
-        assert!(!ParamId::MatchedBypass.in_snapshot());
+        assert!(!ParamId::Compare.in_snapshot());
         assert!(!ParamId::Bypass.in_snapshot());
         assert!(ParamId::Oversampling.in_snapshot());
         assert!(ParamId::Push.undoable());

@@ -75,6 +75,30 @@ pub enum DitherMode {
     Shaped16,
 }
 
+/// COMPARE (#11): a loudness-fair A/B against the dry input.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Compare {
+    /// Normal operation: the full wet signal.
+    #[default]
+    Off,
+    /// The wet signal turned down to the dry loudness (never boosted). The match gain is
+    /// frozen when the comparison starts.
+    Wet,
+    /// The latency-aligned dry input at unity.
+    Dry,
+}
+
+impl Compare {
+    /// From a choice index (0 Off, 1 Wet, 2 Dry); anything else is Off.
+    pub fn from_index(index: usize) -> Self {
+        match index {
+            1 => Compare::Wet,
+            2 => Compare::Dry,
+            _ => Compare::Off,
+        }
+    }
+}
+
 /// Largest clipper threshold offset above the ceiling that BALANCE can set, dB.
 pub const MAX_CLIP_OFFSET_DB: f32 = 6.0;
 
@@ -162,8 +186,8 @@ pub struct EngineParams {
 
     /// Output only the difference the processing makes.
     pub delta: bool,
-    /// Compare against the dry signal at matched loudness (see [`Engine::process`](crate::Engine::process)).
-    pub matched_bypass: bool,
+    /// COMPARE: off, wet at the dry loudness, or dry (see [`Compare`]).
+    pub compare: Compare,
     /// Host bypass: output the dry signal, delayed by the reported latency.
     pub bypass: bool,
 }
@@ -196,7 +220,7 @@ impl Default for EngineParams {
             offline16: true,
             dither: DitherMode::Off,
             delta: false,
-            matched_bypass: false,
+            compare: Compare::Off,
             bypass: false,
         }
     }

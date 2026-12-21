@@ -131,8 +131,8 @@ macro_rules! with_param {
                 let $p = &params.delta;
                 $body
             }
-            ParamId::MatchedBypass => {
-                let $p = &params.matched_bypass;
+            ParamId::Compare => {
+                let $p = &params.compare;
                 $body
             }
             ParamId::Bypass => {

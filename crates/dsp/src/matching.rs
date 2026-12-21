@@ -1,4 +1,4 @@
-//! Loudness match for the matched bypass (PLAN.md §6, decision 2).
+//! Loudness match for COMPARE (formerly the matched bypass) (PLAN.md §6, decision 2).
 //!
 //! [`LoudnessMatch`] measures the K-weighted energy of the processed output and of the
 //! latency-aligned dry input over the last [`WINDOW_S`] seconds and returns the gain that

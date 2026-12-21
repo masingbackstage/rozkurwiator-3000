@@ -217,6 +217,13 @@ impl Sim {
             ..curve
         };
         self.meters.clip_offset_db = offset;
+        // COMPARE WET: a plausible frozen match for the demo material.
+        self.meters.comparing = host.plain(ParamId::Compare) >= 0.5;
+        self.meters.match_gain_db = if host.plain(ParamId::Compare) == 1.0 {
+            -8.6
+        } else {
+            0.0
+        };
         let transfer = rozkurwiator_ui::curve::Transfer::default();
         let ceil = lin(host.plain(ParamId::Ceiling));
         let push = lin(host.plain(ParamId::Push));
@@ -841,6 +848,13 @@ fn main() {
             scope: over_ceiling,
             params: &[(ParamId::Push, 18.0)],
             ..Shot::DEFAULT
+        },
+        Shot {
+            name: "compare-wet",
+            tab: Tab::History,
+            zoom: 1.0,
+            hover: Some((1040.0, 668.0)),
+            click: Some((1040.0, 668.0)),
         },
         Shot {
             name: "preset-menu",
