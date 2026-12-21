@@ -846,10 +846,7 @@ fn main() {
     // ignores the resize request: the editor scales down to fit instead of being cropped.
     let fitted = Shot {
         name: "fit-150pct",
-        tab: Tab::History,
-        zoom: 1.0,
-        hover: None,
-        click: None,
+        ..Shot::DEFAULT
     };
     for (name, ppp) in [("fit-150pct", 1.5), ("fit-125pct", 1.25)] {
         let shot = Shot { name, ..fitted };
