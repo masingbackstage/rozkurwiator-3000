@@ -204,12 +204,28 @@ trait Lanes: Copy {
     fn refined_chunk(chunk: &[f32], window: &[f32], state: &mut [f32; 2]) -> f32 {
         let mut out = [0.0f32; 16];
         chunk_values::<Self>(chunk, window, 8, &mut out);
-        let grid = [
-            state[0], state[1], out[0], out[1], out[2], out[3], out[4], out[5], out[6], out[7],
-        ];
-        *state = [out[6], out[7]];
-        refined_peak(&grid)
+        refine_grid(&out, state)
     }
+
+    /// [`Lanes::refined_chunk`] for two consecutive samples (`w` as in [`chunk_lanes2`]),
+    /// evaluated together so their dot products overlap.
+    #[inline(always)]
+    fn refined_chunk2(chunk: &[f32], w: &[f32], state: &mut [f32; 2]) -> (f32, f32) {
+        let (mut out0, mut out1) = ([0.0f32; 16], [0.0f32; 16]);
+        chunk_values2::<Self>(chunk, w, 8, &mut out0, &mut out1);
+        (refine_grid(&out0, state), refine_grid(&out1, state))
+    }
+}
+
+/// The refined peak of one 8x interval from the chunk outputs `out[..8]` (see
+/// [`Lanes::refined_chunk`]); updates `state`.
+#[inline(always)]
+fn refine_grid(out: &[f32; 16], state: &mut [f32; 2]) -> f32 {
+    let grid = [
+        state[0], state[1], out[0], out[1], out[2], out[3], out[4], out[5], out[6], out[7],
+    ];
+    *state = [out[6], out[7]];
+    refined_peak(&grid)
 }
 
 /// Portable fallback.
@@ -249,12 +265,12 @@ impl Lanes for Scalar4 {
 
 #[cfg(target_arch = "x86_64")]
 mod x86 {
-    use super::{Lanes, chunk_lanes, fmax};
+    use super::{Lanes, chunk_lanes, chunk_lanes2, fmax};
     use std::arch::x86_64::*;
 
     /// SSE (part of the x86-64 baseline).
     #[derive(Clone, Copy)]
-    pub(super) struct Sse4(__m128);
+    pub(super) struct Sse4(pub(super) __m128);
 
     impl Lanes for Sse4 {
         const N: usize = 4;
@@ -293,7 +309,7 @@ mod x86 {
     /// AVX2. Only used inside `evaluate_avx2`, which is compiled with AVX2 enabled and only
     /// called after runtime detection; that is the safety argument for every intrinsic here.
     #[derive(Clone, Copy)]
-    pub(super) struct Avx8(__m256);
+    pub(super) struct Avx8(pub(super) __m256);
 
     impl Lanes for Avx8 {
         const N: usize = 8;
@@ -333,8 +349,21 @@ mod x86 {
         /// same order; `maxps(a, b)` is `if a > b { a } else { b }`, i.e. [`fmax`].
         #[inline(always)]
         fn refined_chunk(chunk: &[f32], window: &[f32], state: &mut [f32; 2]) -> f32 {
-            let c = chunk_lanes::<Self>(chunk, window, 8, 0).0;
-            // SAFETY: see the type's docs.
+            refine(chunk_lanes::<Self>(chunk, window, 8, 0).0, state)
+        }
+
+        #[inline(always)]
+        fn refined_chunk2(chunk: &[f32], w: &[f32], state: &mut [f32; 2]) -> (f32, f32) {
+            let (c0, c1) = chunk_lanes2::<Self>(chunk, w, 8, 0);
+            (refine(c0.0, state), refine(c1.0, state))
+        }
+    }
+
+    /// The refinement of [`Avx8::refined_chunk`] on the chunk's eight outputs `c`.
+    #[inline(always)]
+    fn refine(c: __m256, state: &mut [f32; 2]) -> f32 {
+        {
+            // SAFETY: only reached from `Avx8` (see its docs).
             unsafe {
                 let s0 = _mm256_set1_ps(state[0]);
                 let s1 = _mm256_set1_ps(state[1]);
@@ -406,6 +435,56 @@ fn chunk_values<V: Lanes>(chunk: &[f32], window: &[f32], width: usize, out: &mut
         let y = chunk_lanes::<V>(chunk, window, width, o);
         // SAFETY: o + N ≤ width ≤ 16.
         unsafe { y.store(out.as_mut_ptr().add(o)) };
+    }
+}
+
+/// [`chunk_lanes`] for two consecutive samples at once. `w` is `taps + 1` long: the later
+/// sample's window is `w[..taps]`, the earlier one's `w[1..]`. Each sample has its own
+/// accumulators and gets the same operations in the same order as [`chunk_lanes`]; the
+/// coefficient loads and input broadcasts are shared (the later sample's tap `k` reads the
+/// input the earlier one's tap `k − 1` read).
+#[inline(always)]
+fn chunk_lanes2<V: Lanes>(chunk: &[f32], w: &[f32], width: usize, o: usize) -> (V, V) {
+    let taps = w.len() - 1;
+    assert!(taps.is_multiple_of(4) && o + V::N <= width && chunk.len() == taps * width);
+    let c = chunk.as_ptr();
+    let mut a0 = [V::zero(); 4];
+    let mut a1 = [V::zero(); 4];
+    let mut prev = V::splat(w[0]);
+    for (g, x4) in w[1..].as_chunks::<4>().0.iter().enumerate() {
+        for j in 0..4 {
+            // SAFETY: (4g + j)·width + o + N ≤ taps·width = chunk.len() (asserted above).
+            let cv = unsafe { V::load(c.add((4 * g + j) * width + o)) };
+            let cur = V::splat(x4[j]);
+            a0[j] = a0[j].mul_add(cv, cur);
+            a1[j] = a1[j].mul_add(cv, prev);
+            prev = cur;
+        }
+    }
+    (
+        a0[0].add(a0[1]).add(a0[2].add(a0[3])),
+        a1[0].add(a1[1]).add(a1[2].add(a1[3])),
+    )
+}
+
+/// [`chunk_values`] for two consecutive samples (`w` as in [`chunk_lanes2`]); `out0` gets the
+/// earlier one.
+#[inline(always)]
+fn chunk_values2<V: Lanes>(
+    chunk: &[f32],
+    w: &[f32],
+    width: usize,
+    out0: &mut [f32; 16],
+    out1: &mut [f32; 16],
+) {
+    assert!(width <= 16 && width.is_multiple_of(V::N));
+    for o in (0..width).step_by(V::N) {
+        let (y0, y1) = chunk_lanes2::<V>(chunk, w, width, o);
+        // SAFETY: o + N ≤ width ≤ 16.
+        unsafe {
+            y0.store(out0.as_mut_ptr().add(o));
+            y1.store(out1.as_mut_ptr().add(o));
+        }
     }
 }
 
@@ -505,6 +584,71 @@ fn evaluate_avx2(
     evaluate::<x86::Sse4, x86::Avx8>(banks, window, refine, state)
 }
 
+/// [`evaluate`] for two consecutive samples: `w` is `len + 1` long, the later sample's
+/// window followed by the oldest sample of the earlier one's. Returns the earlier sample's
+/// value first.
+#[inline(always)]
+fn evaluate2<V4: Lanes, V8: Lanes>(
+    banks: &[Bank],
+    w: &[f32],
+    refine: Option<usize>,
+    state: &mut [f32; 2],
+) -> (f32, f32) {
+    let (mut peak0, mut peak1) = (0.0f32, 0.0f32);
+    let (mut out0, mut out1) = ([0.0f32; 16], [0.0f32; 16]);
+    for (i, b) in banks.iter().enumerate() {
+        let v = &w[b.offset..b.offset + b.taps + 1];
+        if refine == Some(i) {
+            let (r0, r1) = V8::refined_chunk2(&b.coeffs, v, state);
+            peak0 = fmax(peak0, r0);
+            peak1 = fmax(peak1, r1);
+            continue;
+        }
+        let len = b.taps * b.width;
+        for c in 0..b.chunks {
+            let chunk = &b.coeffs[c * len..(c + 1) * len];
+            if b.width % V8::N == 0 {
+                chunk_values2::<V8>(chunk, v, b.width, &mut out0, &mut out1);
+            } else {
+                chunk_values2::<V4>(chunk, v, b.width, &mut out0, &mut out1);
+            }
+            for (&y0, &y1) in out0[..b.width].iter().zip(&out1[..b.width]) {
+                peak0 = fmax(peak0, y0.abs());
+                peak1 = fmax(peak1, y1.abs());
+            }
+        }
+    }
+    (peak0, peak1)
+}
+
+#[inline(always)]
+fn evaluate2_generic(
+    banks: &[Bank],
+    w: &[f32],
+    refine: Option<usize>,
+    state: &mut [f32; 2],
+) -> (f32, f32) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        evaluate2::<x86::Sse4, x86::Sse4>(banks, w, refine, state)
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        evaluate2::<Scalar4, Scalar4>(banks, w, refine, state)
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+fn evaluate2_avx2(
+    banks: &[Bank],
+    w: &[f32],
+    refine: Option<usize>,
+    state: &mut [f32; 2],
+) -> (f32, f32) {
+    evaluate2::<x86::Sse4, x86::Avx8>(banks, w, refine, state)
+}
+
 /// Streaming true-peak detector for one channel. Allocates only in its constructors.
 ///
 /// Stays `Clone`/`Debug` so stages that own it can be cloned (e.g. for Learn).
@@ -514,9 +658,11 @@ pub struct TruePeakDetector {
     banks: Vec<Bank>,
     /// History index of the sample that ends the reported interval; equals the latency.
     sample_tap: usize,
-    /// History length (largest bank span, at least `sample_tap + 1`).
+    /// Window length (largest bank span, at least `sample_tap + 1`).
     len: usize,
-    /// Mirrored ring: `hist[pos..pos + len]` is `x[n], x[n − 1], ...` without wrapping.
+    /// Ring length, `len + 1`, so the previous sample's window is still whole.
+    ring: usize,
+    /// Mirrored ring: `hist[pos..pos + ring]` is `x[n], x[n − 1], ...` without wrapping.
     hist: Vec<f32>,
     pos: usize,
     avx2: bool,
@@ -524,6 +670,10 @@ pub struct TruePeakDetector {
     refine: Option<usize>,
     /// Refinement carry-over: the previous interval's last phase and `x[t − 1]`.
     refine_state: [f32; 2],
+    /// The BS.1770 detector runs with one sample per SIMD lane ([`bs1770_block`]) on this
+    /// linear history: the last `BS1770_TAPS − 1` inputs, oldest first, then the current
+    /// piece. `hist` is unused then.
+    lanes: Option<Vec<f32>>,
 }
 
 impl TruePeakDetector {
@@ -531,7 +681,9 @@ impl TruePeakDetector {
     pub fn bs1770() -> Self {
         // Phases sit at n − 5.875 + p/4 (the 48-tap filter delays by 23.5 high-rate samples),
         // i.e. between x[n − 6] and x[n − 5]; the interval ends at x[n − 5].
-        Self::from_banks(4, vec![Self::bs1770_bank(0)], BS1770_LATENCY)
+        let mut d = Self::from_banks(4, vec![Self::bs1770_bank(0)], BS1770_LATENCY);
+        d.lanes = Some(vec![0.0; BS1770_HIST + LANE_PIECE]);
+        d
     }
 
     /// A `factor`x detector with `taps_per_phase` taps per phase (rounded up to even),
@@ -600,11 +752,13 @@ impl TruePeakDetector {
             banks,
             sample_tap,
             len,
-            hist: vec![0.0; 2 * len],
+            ring: len + 1,
+            hist: vec![0.0; 2 * (len + 1)],
             pos: 0,
             avx2: detect_avx2(),
             refine: None,
             refine_state: [0.0; 2],
+            lanes: None,
         }
     }
 
@@ -629,14 +783,34 @@ impl TruePeakDetector {
         self.hist.fill(0.0);
         self.pos = 0;
         self.refine_state = [0.0; 2];
+        if let Some(lin) = &mut self.lanes {
+            lin.fill(0.0);
+        }
     }
 
     #[inline]
     fn push(&mut self, x: f32) {
-        let len = self.len;
-        self.pos = if self.pos == 0 { len - 1 } else { self.pos - 1 };
+        let ring = self.ring;
+        self.pos = if self.pos == 0 {
+            ring - 1
+        } else {
+            self.pos - 1
+        };
         self.hist[self.pos] = x;
-        self.hist[self.pos + len] = x;
+        self.hist[self.pos + ring] = x;
+    }
+
+    /// [`TruePeakDetector::interpolated_peak`] of the previous sample and of the current one.
+    #[inline]
+    fn interpolated_peak2(&mut self) -> (f32, f32) {
+        // `ring = len + 1`, so this is both samples' windows.
+        let w = &self.hist[self.pos..self.pos + self.ring];
+        #[cfg(target_arch = "x86_64")]
+        if self.avx2 {
+            // SAFETY: `avx2` is only set when the CPU reports AVX2.
+            return unsafe { evaluate2_avx2(&self.banks, w, self.refine, &mut self.refine_state) };
+        }
+        evaluate2_generic(&self.banks, w, self.refine, &mut self.refine_state)
     }
 
     #[inline]
@@ -664,6 +838,11 @@ impl TruePeakDetector {
     /// the largest interpolated magnitude in `(t − 1, t)` separately.
     #[inline]
     pub fn process_sample_split(&mut self, x: f32) -> (f32, f32) {
+        if self.lanes.is_some() {
+            let (mut s, mut ip) = ([0.0], [0.0]);
+            self.process_block_split(&[x], &mut s, &mut ip);
+            return (s[0], ip[0]);
+        }
         self.push(x);
         let sample = self.hist[self.pos + self.sample_tap].abs();
         (sample, self.interpolated_peak())
@@ -676,6 +855,10 @@ impl TruePeakDetector {
     /// interval's last phase, which can only raise the refined value of `x[t − 1]`).
     #[inline]
     pub fn process_sample_peak_only(&mut self, x: f32) -> f32 {
+        if self.lanes.is_some() {
+            // No refinement state to keep; the interpolation is cheap here.
+            return self.process_sample_split(x).0;
+        }
         self.push(x);
         let xt = self.hist[self.pos + self.sample_tap];
         // Keep `x[t − 1]` exact for a later switch; the last phase is unknown, use x[t].
@@ -683,12 +866,171 @@ impl TruePeakDetector {
         xt.abs()
     }
 
+    /// [`TruePeakDetector::process_sample_split`] for each sample of `x`, into `sample` and
+    /// `interpolated` (identical values; two samples at a time, which is faster).
+    pub fn process_block_split(&mut self, x: &[f32], sample: &mut [f32], interpolated: &mut [f32]) {
+        let n = x.len();
+        let (sample, interpolated) = (&mut sample[..n], &mut interpolated[..n]);
+        if let Some(lin) = &mut self.lanes {
+            let phases = &BS1770_PHASES;
+            let mut start = 0;
+            while start < n {
+                let m = LANE_PIECE.min(n - start);
+                lin[BS1770_HIST..BS1770_HIST + m].copy_from_slice(&x[start..start + m]);
+                let (s, ip) = (
+                    &mut sample[start..start + m],
+                    &mut interpolated[start..start + m],
+                );
+                #[cfg(target_arch = "x86_64")]
+                if self.avx2 {
+                    // SAFETY: `avx2` is only set when the CPU reports AVX2.
+                    unsafe { bs1770_block_avx2(phases, &lin[..BS1770_HIST + m], s, ip) };
+                } else {
+                    bs1770_block(phases, &lin[..BS1770_HIST + m], s, ip);
+                }
+                #[cfg(not(target_arch = "x86_64"))]
+                bs1770_block(phases, &lin[..BS1770_HIST + m], s, ip);
+                lin.copy_within(m..m + BS1770_HIST, 0);
+                start += m;
+            }
+            return;
+        }
+        let mut i = 0;
+        while i + 2 <= n {
+            self.push(x[i]);
+            sample[i] = self.hist[self.pos + self.sample_tap].abs();
+            self.push(x[i + 1]);
+            sample[i + 1] = self.hist[self.pos + self.sample_tap].abs();
+            (interpolated[i], interpolated[i + 1]) = self.interpolated_peak2();
+            i += 2;
+        }
+        if i < n {
+            (sample[i], interpolated[i]) = self.process_sample_split(x[i]);
+        }
+    }
+
     /// Processes a block and returns its largest true-peak value (linear).
     pub fn process_block(&mut self, block: &[f32]) -> f32 {
-        block
-            .iter()
-            .fold(0.0, |peak, &x| peak.max(self.process_sample(x)))
+        const PIECE: usize = 64;
+        let (mut s, mut ip) = ([0.0f32; PIECE], [0.0f32; PIECE]);
+        let mut peak = 0.0f32;
+        for x in block.chunks(PIECE) {
+            self.process_block_split(x, &mut s, &mut ip);
+            for (&s, &ip) in s.iter().zip(&ip).take(x.len()) {
+                peak = peak.max(s.max(ip));
+            }
+        }
+        peak
     }
+}
+
+/// Taps per BS.1770 phase.
+const BS1770_TAPS: usize = 12;
+/// Inputs kept from earlier pieces by the lane path.
+const BS1770_HIST: usize = BS1770_TAPS - 1;
+/// Samples per call of the lane kernel.
+const LANE_PIECE: usize = 64;
+
+/// The BS.1770 detector with one sample per lane. `lin` holds [`BS1770_HIST`] earlier inputs
+/// then the `n` new ones; the outputs are those of [`TruePeakDetector::process_sample_split`]
+/// bit for bit: each phase sums tap `k` into accumulator `k mod 4` from 0 upwards, adds them
+/// as `(a0 + a1) + (a2 + a3)`, and the peak is `fmax` over the phases in order, from 0.
+#[inline(always)]
+fn bs1770_lanes<V: Lanes>(
+    phases: &[[f32; BS1770_TAPS]; 4],
+    lin: &[f32],
+    sample: &mut [f32],
+    interpolated: &mut [f32],
+    abs: impl Fn(V) -> V,
+    max: impl Fn(V, V) -> V,
+) -> usize {
+    let n = lin.len() - BS1770_HIST;
+    assert!(sample.len() >= n && interpolated.len() >= n);
+    let mut i = 0;
+    while i + V::N <= n {
+        // Sample `i` is `lin[BS1770_HIST + i]`; tap `k` reads `lin[BS1770_HIST + i − k]`.
+        let base = lin[i..].as_ptr();
+        let mut peak = V::zero();
+        for phase in phases {
+            let mut acc = [V::zero(); 4];
+            for (k, &c) in phase.iter().enumerate() {
+                // SAFETY: `i + BS1770_HIST − k + N ≤ BS1770_HIST + n = lin.len()`.
+                let xv = unsafe { V::load(base.add(BS1770_HIST - k)) };
+                acc[k % 4] = acc[k % 4].mul_add(V::splat(c), xv);
+            }
+            let y = acc[0].add(acc[1]).add(acc[2].add(acc[3]));
+            peak = max(peak, abs(y));
+        }
+        // SAFETY: `i + N ≤ n` for both outputs; the input read is as above.
+        unsafe {
+            peak.store(interpolated.as_mut_ptr().add(i));
+            abs(V::load(base.add(BS1770_HIST - BS1770_LATENCY))).store(sample.as_mut_ptr().add(i));
+        }
+        i += V::N;
+    }
+    i
+}
+
+/// [`bs1770_lanes`] in scalar code for the samples from `start` on.
+#[inline(always)]
+fn bs1770_tail(
+    phases: &[[f32; BS1770_TAPS]; 4],
+    lin: &[f32],
+    sample: &mut [f32],
+    interpolated: &mut [f32],
+    start: usize,
+) {
+    let n = lin.len() - BS1770_HIST;
+    for i in start..n {
+        let t = BS1770_HIST + i;
+        let mut peak = 0.0f32;
+        for phase in phases {
+            let mut acc = [0.0f32; 4];
+            for (k, &c) in phase.iter().enumerate() {
+                acc[k % 4] += c * lin[t - k];
+            }
+            let y = (acc[0] + acc[1]) + (acc[2] + acc[3]);
+            peak = fmax(peak, y.abs());
+        }
+        interpolated[i] = peak;
+        sample[i] = lin[t - BS1770_LATENCY].abs();
+    }
+}
+
+#[inline(always)]
+fn bs1770_block(
+    phases: &[[f32; BS1770_TAPS]; 4],
+    lin: &[f32],
+    sample: &mut [f32],
+    interpolated: &mut [f32],
+) {
+    #[cfg(target_arch = "x86_64")]
+    let done = {
+        use std::arch::x86_64::*;
+        // SAFETY: SSE is always available on x86-64.
+        let abs = |v: x86::Sse4| x86::Sse4(unsafe { _mm_andnot_ps(_mm_set1_ps(-0.0), v.0) });
+        // `maxps(a, b)` is `if a > b { a } else { b }`, i.e. `fmax`.
+        let max = |a: x86::Sse4, b: x86::Sse4| x86::Sse4(unsafe { _mm_max_ps(a.0, b.0) });
+        bs1770_lanes::<x86::Sse4>(phases, lin, sample, interpolated, abs, max)
+    };
+    #[cfg(not(target_arch = "x86_64"))]
+    let done = 0;
+    bs1770_tail(phases, lin, sample, interpolated, done);
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+fn bs1770_block_avx2(
+    phases: &[[f32; BS1770_TAPS]; 4],
+    lin: &[f32],
+    sample: &mut [f32],
+    interpolated: &mut [f32],
+) {
+    use std::arch::x86_64::*;
+    let abs = |v: x86::Avx8| x86::Avx8(_mm256_andnot_ps(_mm256_set1_ps(-0.0), v.0));
+    let max = |a: x86::Avx8, b: x86::Avx8| x86::Avx8(_mm256_max_ps(a.0, b.0));
+    let done = bs1770_lanes::<x86::Avx8>(phases, lin, sample, interpolated, abs, max);
+    bs1770_tail(phases, lin, sample, interpolated, done);
 }
 
 fn detect_avx2() -> bool {
@@ -755,6 +1097,33 @@ fn bessel_i0(x: f64) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn block_matches_per_sample() {
+        let x: Vec<f32> = (0..1001)
+            .map(|i| ((i as f32 * 0.37).sin() * 0.8 + (i as f32 * 2.9).cos() * 0.3) * 1.1)
+            .collect();
+        let detectors = [
+            TruePeakDetector::bs1770(),
+            TruePeakDetector::refined8x(),
+            TruePeakDetector::oversampled(4, 48),
+        ];
+        for d in detectors {
+            let (mut a, mut b) = (d.clone(), d);
+            let (mut s, mut ip) = (vec![0.0; 333], vec![0.0; 333]);
+            let mut k = 0;
+            // Odd block lengths, so the single-sample tail and the pairs interleave.
+            for block in x.chunks(333) {
+                b.process_block_split(block, &mut s, &mut ip);
+                for (j, &v) in block.iter().enumerate() {
+                    let (s1, ip1) = a.process_sample_split(v);
+                    assert_eq!(s1.to_bits(), s[j].to_bits(), "sample {k}");
+                    assert_eq!(ip1.to_bits(), ip[j].to_bits(), "interpolated {k}");
+                    k += 1;
+                }
+            }
+        }
+    }
 
     #[test]
     fn bs1770_filter_is_symmetric() {
@@ -887,6 +1256,9 @@ mod tests {
             || TruePeakDetector::oversampled(16, 32),
         ] {
             let mut d = make();
+            // The BS.1770 detector's lane path must agree with the phase-lane path too.
+            let mut lanes = d.lanes.is_some().then(|| d.clone());
+            d.lanes = None;
             let mut state = [0.0f32; 2];
             for &v in &x {
                 let got = d.process_sample(v);
@@ -894,6 +1266,28 @@ mod tests {
                 let interp = evaluate::<Scalar4, Scalar4>(&d.banks, window, d.refine, &mut state);
                 let want = d.hist[d.pos + d.sample_tap].abs().max(interp);
                 assert_eq!(got.to_bits(), want.to_bits());
+                if let Some(l) = &mut lanes {
+                    assert_eq!(l.process_sample(v).to_bits(), got.to_bits());
+                }
+            }
+        }
+        // And in blocks (SSE and AVX2 lane kernels).
+        let mut d = TruePeakDetector::bs1770();
+        let mut lanes = d.clone();
+        d.lanes = None;
+        let (mut s, mut ip) = (vec![0.0; 300], vec![0.0; 300]);
+        for (b, block) in x.chunks(300).enumerate() {
+            if b % 2 == 1 {
+                lanes.avx2 = false;
+            }
+            lanes.process_block_split(block, &mut s, &mut ip);
+            lanes.avx2 = detect_avx2();
+            for (j, &v) in block.iter().enumerate() {
+                let (s1, ip1) = d.process_sample_split(v);
+                assert_eq!(
+                    (s1.to_bits(), ip1.to_bits()),
+                    (s[j].to_bits(), ip[j].to_bits())
+                );
             }
         }
     }

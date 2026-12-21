@@ -146,6 +146,56 @@ fn symmetric_dot(taps: &[f32], window: &[f32]) -> f32 {
         .fold(0.0, |acc, ((&t, &a), &b)| acc + t * (a + b))
 }
 
+/// Outputs per SIMD block of [`symmetric_fir`].
+const LANES: usize = 8;
+
+/// `out[i] = symmetric_dot(taps, &buf[i..i + 2K])` for every `i < out.len()`.
+///
+/// Vectorized over outputs: each output's sum is accumulated tap by tap in the same order as
+/// [`symmetric_dot`], so the result is bit-identical to it (and on every instruction set:
+/// there is no fused multiply-add).
+#[inline(always)]
+fn symmetric_fir_generic(taps: &[f32], buf: &[f32], out: &mut [f32]) {
+    let k = taps.len();
+    let n = out.len();
+    assert!(buf.len() + 1 >= n + 2 * k);
+    let mut i = 0;
+    while i + LANES <= n {
+        let mut acc = [0.0f32; LANES];
+        for (j, &t) in taps.iter().enumerate() {
+            let a: &[f32; LANES] = buf[i + j..i + j + LANES].try_into().unwrap();
+            let o = i + 2 * k - 1 - j;
+            let b: &[f32; LANES] = buf[o..o + LANES].try_into().unwrap();
+            for l in 0..LANES {
+                acc[l] += t * (a[l] + b[l]);
+            }
+        }
+        out[i..i + LANES].copy_from_slice(&acc);
+        i += LANES;
+    }
+    for (o, y) in out.iter_mut().enumerate().skip(i) {
+        *y = symmetric_dot(taps, &buf[o..o + 2 * k]);
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+fn symmetric_fir_avx2(taps: &[f32], buf: &[f32], out: &mut [f32]) {
+    symmetric_fir_generic(taps, buf, out);
+}
+
+/// [`symmetric_fir_generic`], with AVX2 when the CPU has it (same results).
+#[inline]
+fn symmetric_fir(taps: &[f32], buf: &[f32], out: &mut [f32]) {
+    #[cfg(target_arch = "x86_64")]
+    if crate::simd::avx2() {
+        // SAFETY: AVX2 is available (runtime check).
+        unsafe { symmetric_fir_avx2(taps, buf, out) };
+        return;
+    }
+    symmetric_fir_generic(taps, buf, out);
+}
+
 /// One 2x interpolation stage (gain 2, so the output has the input's amplitude).
 #[derive(Debug, Clone)]
 struct UpStage {
@@ -153,6 +203,8 @@ struct UpStage {
     taps: Vec<f32>,
     /// `2K − 1` samples of history followed by room for one input block.
     buf: Vec<f32>,
+    /// The even output phase of one block.
+    even: Vec<f32>,
 }
 
 impl UpStage {
@@ -161,6 +213,7 @@ impl UpStage {
         Self {
             taps: side_taps.iter().map(|&t| (2.0 * t) as f32).collect(),
             buf: vec![0.0; 2 * k - 1 + max_in],
+            even: vec![0.0; max_in],
         }
     }
 
@@ -174,11 +227,18 @@ impl UpStage {
         let hist = 2 * k - 1;
         let n = input.len();
         self.buf[hist..hist + n].copy_from_slice(input);
-        for (i, out) in output.as_chunks_mut::<2>().0.iter_mut().enumerate().take(n) {
-            // buf[i + 2K − 1 − j] is x[i − j].
-            out[0] = symmetric_dot(&self.taps, &self.buf[i..i + 2 * k]);
+        // buf[i + 2K − 1 − j] is x[i − j].
+        symmetric_fir(&self.taps, &self.buf[..hist + n], &mut self.even[..n]);
+        for ((out, &e), &c) in output
+            .as_chunks_mut::<2>()
+            .0
+            .iter_mut()
+            .zip(&self.even[..n])
+            .zip(&self.buf[k..k + n])
+        {
+            out[0] = e;
             // The odd phase has a single tap (the centre): x[i − (K − 1)].
-            out[1] = self.buf[i + k];
+            out[1] = c;
         }
         self.buf.copy_within(n..n + hist, 0);
     }
@@ -219,9 +279,10 @@ impl DownStage {
             self.even[he + i] = pair[0];
             self.odd[ho + i] = pair[1];
         }
-        for (i, out) in output.iter_mut().enumerate() {
-            // y[i] = Σ h[2j]·v_even[i − j] + ½·v_odd[i − K]
-            *out = symmetric_dot(&self.taps, &self.even[i..i + 2 * k]) + 0.5 * self.odd[i];
+        // y[i] = Σ h[2j]·v_even[i − j] + ½·v_odd[i − K]
+        symmetric_fir(&self.taps, &self.even[..he + n], output);
+        for (out, &o) in output.iter_mut().zip(&self.odd[..n]) {
+            *out += 0.5 * o;
         }
         self.even.copy_within(n..n + he, 0);
         self.odd.copy_within(n..n + ho, 0);

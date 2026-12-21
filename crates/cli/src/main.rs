@@ -90,6 +90,9 @@ enum Command {
         /// Block size.
         #[arg(long, default_value_t = 512, value_parser = clap::value_parser!(u32).range(1..=65536))]
         block_size: u32,
+        /// Only time each stage and the engine at 1x–16x on the drum-and-bass loop.
+        #[arg(long)]
+        stages: bool,
     },
 }
 
@@ -339,8 +342,13 @@ fn main() -> ExitCode {
             sample_rate,
             seconds,
             block_size,
+            stages,
         } => {
-            bench::run(sample_rate, seconds, block_size as usize);
+            if stages {
+                bench::stages(sample_rate, seconds, block_size as usize);
+            } else {
+                bench::run(sample_rate, seconds, block_size as usize);
+            }
             Ok(())
         }
     };

@@ -23,8 +23,11 @@
 //! argument built from one `exp_m1(|v|)` (exact at `v = 0`, no cancellation for small `v`),
 //! and through the asymptotic `|v| + ln((1 ± t)/2) + ln1p(…)` form above that, so it neither
 //! overflows nor loses the small differences ADAA divides. Everything here is `f64`; the
-//! per-sample cost is one `exp_m1` and one `ln_1p`, plus one `tanh` when the midpoint
-//! fallback runs.
+//! per-sample cost is one `exp_m1` and one `ln_1p` (the crate's own, [`super::math`], which
+//! also run four lanes at a time in [`Shape::big_psi_block`]), plus one `tanh` when the
+//! midpoint fallback runs.
+
+use super::math::{exp_m1, ln_1p};
 
 /// Even/Odd scale: `t = EVEN_ODD_SCALE · EO`. At EO = 100% `t ≈ 1/√3`, which cancels the
 /// cubic term of the curve.
@@ -142,8 +145,8 @@ impl Shape {
             // cosh v − 1 + t·sinh v = cosh|v| − 1 + t'·sinh|v| with t' = ±t, from one exp_m1
             // of |v| (no cancellation in 1 + E): E·((1 + t')·E + 2t') / (2·(1 + E)).
             let ts = t.copysign(v);
-            let e = a.exp_m1();
-            (e * ((1.0 + ts) * e + 2.0 * ts) / (2.0 + 2.0 * e)).ln_1p() - t * v
+            let e = exp_m1(a);
+            ln_1p(e * ((1.0 + ts) * e + 2.0 * ts) / (2.0 + 2.0 * e)) - t * v
         } else {
             // cosh v + t sinh v = e^|v|·(1 ± t)/2 · (1 + e^(−2|v|)·(1 ∓ t)/(1 ± t))
             let (ln_main, ratio) = if v > 0.0 {
@@ -165,6 +168,74 @@ impl Shape {
     #[inline]
     pub fn big_psi(&self, v: f64) -> f64 {
         self.lncosh_part(v) * self.k - 0.5 * v * v
+    }
+
+    /// [`Shape::big_psi`] of every `v` into `out` (identical results, four at a time with
+    /// AVX2).
+    pub fn big_psi_block(&self, v: &[f64], out: &mut [f64]) {
+        assert_eq!(v.len(), out.len());
+        #[cfg(target_arch = "x86_64")]
+        if crate::simd::avx2() {
+            // SAFETY: AVX2 is available (runtime check).
+            unsafe { self.big_psi_block_avx2(v, out) };
+            return;
+        }
+        for (o, &v) in out.iter_mut().zip(v) {
+            *o = self.big_psi(v);
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2")]
+    fn big_psi_block_avx2(&self, v: &[f64], out: &mut [f64]) {
+        use super::math::{exp_m1_avx2, ln_1p_avx2};
+        use std::arch::x86_64::*;
+        let n = out.len();
+        assert!(v.len() >= n);
+        let sign = _mm256_set1_pd(-0.0);
+        let t = _mm256_set1_pd(self.t);
+        let k = _mm256_set1_pd(self.k);
+        let one = _mm256_set1_pd(1.0);
+        let two = _mm256_set1_pd(2.0);
+        let half = _mm256_set1_pd(0.5);
+        let limit = _mm256_set1_pd(20.0);
+        let mut j = 0;
+        while j + 4 <= n {
+            // SAFETY: `j + 4 <= n <= v.len()`.
+            let x = unsafe { _mm256_loadu_pd(v.as_ptr().add(j)) };
+            let a = _mm256_andnot_pd(sign, x);
+            // The asymptotic form (and NaN) in any lane: that group in scalar code.
+            if _mm256_movemask_pd(_mm256_cmp_pd::<_CMP_NLE_UQ>(a, limit)) != 0 {
+                for i in j..j + 4 {
+                    out[i] = self.big_psi(v[i]);
+                }
+                j += 4;
+                continue;
+            }
+            let ts = _mm256_or_pd(t, _mm256_and_pd(sign, x));
+            let e = exp_m1_avx2(a);
+            let y = _mm256_div_pd(
+                _mm256_mul_pd(
+                    e,
+                    _mm256_add_pd(
+                        _mm256_mul_pd(_mm256_add_pd(one, ts), e),
+                        _mm256_mul_pd(two, ts),
+                    ),
+                ),
+                _mm256_add_pd(two, _mm256_mul_pd(two, e)),
+            );
+            let l = _mm256_sub_pd(ln_1p_avx2(y), _mm256_mul_pd(t, x));
+            let p = _mm256_sub_pd(
+                _mm256_mul_pd(l, k),
+                _mm256_mul_pd(_mm256_mul_pd(half, x), x),
+            );
+            // SAFETY: as above.
+            unsafe { _mm256_storeu_pd(out.as_mut_ptr().add(j), p) };
+            j += 4;
+        }
+        for i in j..n {
+            out[i] = self.big_psi(v[i]);
+        }
     }
 }
 
@@ -305,7 +376,13 @@ impl Adaa1 {
     /// fallback threshold, so that it is [`ADAA_EPS`] in `u` units).
     #[inline]
     pub fn process(&mut self, shape: &Shape, v: f64, g: f64) -> f64 {
-        let p1 = shape.big_psi(v);
+        self.process_with(shape, v, shape.big_psi(v), g)
+    }
+
+    /// [`Adaa1::process`] with `p1 = shape.big_psi(v)` already computed (see
+    /// [`Shape::big_psi_block`]).
+    #[inline]
+    pub fn process_with(&mut self, shape: &Shape, v: f64, p1: f64, g: f64) -> f64 {
         let d = v - self.v0;
         let y = if d.abs() > ADAA_EPS * g {
             (p1 - self.p0) / d
@@ -372,6 +449,20 @@ mod tests {
             let u = i as f64 * 0.1;
             let plan = ((g * u + a).tanh() - t) / (g * (1.0 - t * t));
             assert!((plan - c.f(u)).abs() < 1e-12);
+        }
+    }
+
+    #[test]
+    fn block_matches_scalar() {
+        let shape = Shape::new(0.3);
+        let v: Vec<f64> = (0..4001)
+            .map(|i| (i as f64 - 2000.0) * 0.013)
+            .chain([25.0, -30.0, 0.0, f64::NAN, 1e-9, -1e-9, 19.99, 20.01])
+            .collect();
+        let mut out = vec![0.0; v.len()];
+        shape.big_psi_block(&v, &mut out);
+        for (&v, &o) in v.iter().zip(&out) {
+            assert_eq!(o.to_bits(), shape.big_psi(v).to_bits(), "{v}");
         }
     }
 

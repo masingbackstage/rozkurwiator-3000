@@ -419,9 +419,17 @@ impl PeakRing {
     }
 }
 
+/// The detector runs ahead of the per-sample loop in pieces of this many samples (it only
+/// depends on the input, and evaluating consecutive samples together is faster).
+const DETECT_PIECE: usize = 64;
+
 #[derive(Debug, Clone)]
 struct Channel {
     det: TruePeakDetector,
+    /// Detector values for the current piece of the block (see [`DETECT_PIECE`]).
+    raw: [f32; DETECT_PIECE],
+    /// Scratch for the detector's split output.
+    interp: [f32; DETECT_PIECE],
     prev_raw: f32,
     peaks: PeakRing,
     audio: DelayLine,
@@ -495,6 +503,8 @@ impl Limiter {
             audio.set_delay(latency);
             Channel {
                 det: detector(),
+                raw: [0.0; DETECT_PIECE],
+                interp: [0.0; DETECT_PIECE],
                 prev_raw: 0.0,
                 // Deepest read: a pre-roll of 2L + 2 steps behind the (Lmax − L) tap.
                 peaks: PeakRing {
@@ -607,6 +617,23 @@ impl Limiter {
         let n = left.len().min(right.len());
         self.block_min_gain = 1.0;
         for i in 0..n {
+            let k = i % DETECT_PIECE;
+            if k == 0 {
+                let m = (n - i).min(DETECT_PIECE);
+                for (ch, x) in self.ch.iter_mut().zip([&left[i..i + m], &right[i..i + m]]) {
+                    if self.true_peak {
+                        ch.det
+                            .process_block_split(x, &mut ch.raw[..m], &mut ch.interp[..m]);
+                        for (r, &ip) in ch.raw[..m].iter_mut().zip(&ch.interp[..m]) {
+                            *r = r.max(ip);
+                        }
+                    } else {
+                        for (r, &x) in ch.raw[..m].iter_mut().zip(x) {
+                            *r = ch.det.process_sample_peak_only(x);
+                        }
+                    }
+                }
+            }
             if !self.xfading && self.ch[0].lanes[self.active].len != self.wanted_len {
                 self.start_crossfade();
             }
@@ -626,12 +653,7 @@ impl Limiter {
             let mut delayed = [0.0f32; 2];
             for (c, ch) in self.ch.iter_mut().enumerate() {
                 let x = if c == 0 { left[i] } else { right[i] };
-                let raw = if self.true_peak {
-                    let (s, ip) = ch.det.process_sample_split(x);
-                    s.max(ip)
-                } else {
-                    ch.det.process_sample_peak_only(x)
-                };
+                let raw = ch.raw[k];
                 let pe = raw.max(ch.prev_raw);
                 ch.prev_raw = raw;
                 ch.peaks.push(pe);

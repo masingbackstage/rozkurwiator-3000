@@ -86,33 +86,94 @@ impl Split {
             *out = self.buf[i + d];
         }
         if let Some(high) = high {
-            let (side, centre) = self.taps.split_at(d);
-            let centre = centre[0];
-            for (i, out) in high[..n].iter_mut().enumerate() {
-                // buf[i + 2D − k] is x[n − k].
-                let w = &self.buf[i..=i + hist];
-                let (lo, hi) = w.split_at(d);
-                // Eight partial sums, so the loop vectorizes (a single f32 accumulator
-                // forces a serial chain of adds).
-                let mut acc = [0.0f32; 8];
-                let mut k = 0;
-                while k + 8 <= d {
-                    for l in 0..8 {
-                        acc[l] += side[k + l] * (lo[k + l] + hi[hist - d - k - l]);
-                    }
-                    k += 8;
-                }
-                let mut tail = centre * hi[0];
-                while k < d {
-                    tail += side[k] * (lo[k] + hi[hist - d - k]);
-                    k += 1;
-                }
-                let acc = acc.iter().sum::<f32>() + tail;
-                *out = hi[0] - acc;
-            }
+            high_band(&self.taps, d, &self.buf[..hist + n], &mut high[..n]);
         }
         self.buf.copy_within(n..n + hist, 0);
     }
+}
+
+/// One output of the high band: `w[D] − L`, with `L` summed in eight partial sums over the
+/// taps (`acc[l]` takes taps `k ≡ l mod 8` below the last multiple of 8), the rest and the
+/// centre in `tail`, then `acc[0] + … + acc[7] + tail`.
+#[inline(always)]
+fn high_one(taps: &[f32], d: usize, w: &[f32]) -> f32 {
+    let (side, centre) = taps.split_at(d);
+    let centre = centre[0];
+    let mut acc = [0.0f32; 8];
+    let mut k = 0;
+    while k + 8 <= d {
+        for l in 0..8 {
+            acc[l] += side[k + l] * (w[k + l] + w[2 * d - k - l]);
+        }
+        k += 8;
+    }
+    let mut tail = centre * w[d];
+    while k < d {
+        tail += side[k] * (w[k] + w[2 * d - k]);
+        k += 1;
+    }
+    w[d] - (acc.iter().sum::<f32>() + tail)
+}
+
+/// `high[i] = high_one(&buf[i..=i + 2D])`, vectorized over eight outputs at a time with the
+/// same operations in the same order per output (bit-identical, no fused multiply-add).
+#[inline(always)]
+fn high_band_generic(taps: &[f32], d: usize, buf: &[f32], high: &mut [f32]) {
+    let n = high.len();
+    assert!(taps.len() == d + 1 && buf.len() >= n + 2 * d);
+    let (side, centre) = taps.split_at(d);
+    let centre = centre[0];
+    let d8 = d / 8 * 8;
+    let lanes = |at: usize| -> [f32; 8] { buf[at..at + 8].try_into().unwrap() };
+    let mut i = 0;
+    while i + 8 <= n {
+        let mut acc = [[0.0f32; 8]; 8];
+        for k in 0..d8 {
+            let (a, b) = (lanes(i + k), lanes(i + 2 * d - k));
+            let t = side[k];
+            let acc = &mut acc[k % 8];
+            for o in 0..8 {
+                acc[o] += t * (a[o] + b[o]);
+            }
+        }
+        let mid = lanes(i + d);
+        let mut tail = mid.map(|v| centre * v);
+        for (k, &t) in side.iter().enumerate().take(d).skip(d8) {
+            let (a, b) = (lanes(i + k), lanes(i + 2 * d - k));
+            for o in 0..8 {
+                tail[o] += t * (a[o] + b[o]);
+            }
+        }
+        for o in 0..8 {
+            // Iterator `sum` of f32 starts from -0.0 and adds in order.
+            let mut sum = -0.0f32;
+            for a in &acc {
+                sum += a[o];
+            }
+            high[i + o] = mid[o] - (sum + tail[o]);
+        }
+        i += 8;
+    }
+    for (o, y) in high.iter_mut().enumerate().skip(i) {
+        *y = high_one(taps, d, &buf[o..=o + 2 * d]);
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+fn high_band_avx2(taps: &[f32], d: usize, buf: &[f32], high: &mut [f32]) {
+    high_band_generic(taps, d, buf, high);
+}
+
+/// The high band of a block (`buf` holds `2D` samples of history, then the block).
+fn high_band(taps: &[f32], d: usize, buf: &[f32], high: &mut [f32]) {
+    #[cfg(target_arch = "x86_64")]
+    if crate::simd::avx2() {
+        // SAFETY: AVX2 is available (runtime check).
+        unsafe { high_band_avx2(taps, d, buf, high) };
+        return;
+    }
+    high_band_generic(taps, d, buf, high);
 }
 
 /// Zeroth-order modified Bessel function of the first kind (power series).

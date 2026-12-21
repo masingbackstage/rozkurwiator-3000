@@ -39,6 +39,7 @@ pub mod oversampling;
 pub mod params;
 pub mod presets;
 pub mod saturation;
+pub(crate) mod simd;
 pub mod telemetry;
 pub mod true_peak;
 pub mod util;
