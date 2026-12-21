@@ -2,8 +2,23 @@
 
 use std::fmt::Write as _;
 
-use rozkurwiator_dsp::loudness::LoudnessMeter;
+use rozkurwiator_dsp::loudness::{LoudnessMeter, SURROUND_5_1_WEIGHTS};
 use rozkurwiator_dsp::true_peak::TruePeakDetector;
+
+/// BS.1770 channel weights for audio with `channels` channels: mono, stereo, or 5.1 in the
+/// WAV / SMPTE order L, R, C, LFE, Ls, Rs (LFE excluded, surrounds weighted 1.41). Other
+/// layouts are refused rather than measured with wrong weights.
+pub fn channel_weights(channels: usize) -> Result<&'static [f64], String> {
+    match channels {
+        1 => Ok(&[1.0]),
+        2 => Ok(&[1.0, 1.0]),
+        6 => Ok(&SURROUND_5_1_WEIGHTS),
+        n => Err(format!(
+            "{n}-channel audio is not supported: loudness needs BS.1770 channel weights, \
+             known here for mono, stereo and 5.1 (L R C LFE Ls Rs)"
+        )),
+    }
+}
 
 /// Everything `analyze` reports about one signal.
 pub struct Analysis {
@@ -20,10 +35,12 @@ pub struct Analysis {
 }
 
 impl Analysis {
-    /// Measures planar audio.
-    pub fn measure(sample_rate: u32, channels: &[&[f32]]) -> Self {
+    /// Measures planar audio: mono, stereo or 5.1 ([`channel_weights`]); other channel
+    /// counts are an error.
+    pub fn measure(sample_rate: u32, channels: &[&[f32]]) -> Result<Self, String> {
+        let weights = channel_weights(channels.len())?;
         let frames = channels.iter().map(|c| c.len()).min().unwrap_or(0);
-        let mut meter = LoudnessMeter::new(sample_rate as f32, channels.len());
+        let mut meter = LoudnessMeter::with_weights(sample_rate as f32, weights);
         const CHUNK: usize = 4096;
         let mut start = 0;
         let mut slices: Vec<&[f32]> = Vec::with_capacity(channels.len());
@@ -50,7 +67,7 @@ impl Analysis {
             .map(|ch| lin_to_db(ch[..frames].iter().fold(0.0, |m, s| m.max(s.abs()))))
             .collect();
 
-        Self {
+        Ok(Self {
             sample_rate,
             frames,
             sample_peak_db,
@@ -59,7 +76,7 @@ impl Analysis {
             max_short_term: meter.max_short_term(),
             max_momentary: meter.max_momentary(),
             loudness_range: meter.loudness_range(),
-        }
+        })
     }
 
     pub fn duration_s(&self) -> f64 {
@@ -231,5 +248,17 @@ mod tests {
         assert_eq!(json_num(f64::NEG_INFINITY), "null");
         assert_eq!(json_num(-23.000_04), "-23");
         assert_eq!(fmt(f64::NEG_INFINITY, 2), "-inf");
+    }
+
+    #[test]
+    fn only_known_layouts_are_measured() {
+        let x = [0.0f32; 64];
+        for n in [1, 2, 6] {
+            assert!(Analysis::measure(48_000, &vec![&x[..]; n]).is_ok(), "{n}");
+        }
+        for n in [3, 4, 5, 7, 8] {
+            let err = Analysis::measure(48_000, &vec![&x[..]; n]).err().unwrap();
+            assert!(err.contains(&format!("{n}-channel")), "{err}");
+        }
     }
 }

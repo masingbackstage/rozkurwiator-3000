@@ -21,3 +21,6 @@ rozkurwiator-dsp.workspace = true
 clap.workspace = true
 hound.workspace = true
 
+
+[dev-dependencies]
+ebur128.workspace = true

@@ -21,9 +21,13 @@
 //! bin alone cost up to 0.009 LU against libebur128, so the bins are 10x finer (120 kB per
 //! histogram, two per meter).
 //!
-//! Channel weights are 1 for every channel (mono and stereo); surround weighting is not
-//! implemented. A mono signal is not doubled, so a mono 1 kHz sine at -23 dBFS reads
-//! -26 LUFS, as in libebur128.
+//! Channel weights `G` are 1 for every channel by default (mono and stereo);
+//! [`LoudnessMeter::with_weights`] takes per-channel weights for surround
+//! ([`SURROUND_5_1_WEIGHTS`]: LFE 0, surrounds 1.41). A mono signal is not doubled, so a mono
+//! 1 kHz sine at -23 dBFS reads -26 LUFS, as in libebur128.
+//!
+//! Non-finite input samples (NaN, ±inf) are measured as 0, so one bad sample cannot poison
+//! the K-weighting filter state and every reading after it.
 //!
 //! The K-weighted energy ratio for matched bypass (PLAN.md §6) arrives with M5.
 
@@ -46,6 +50,10 @@ pub const HISTOGRAM_BINS: usize = 10_000;
 
 /// Width of one histogram bin, LU.
 pub const HISTOGRAM_STEP_LU: f64 = 0.01;
+
+/// BS.1770 channel weights for 5.1 in the WAV / SMPTE order L, R, C, LFE, Ls, Rs: the LFE is
+/// not measured and the surrounds count +1.5 dB (1.41, as in libebur128).
+pub const SURROUND_5_1_WEIGHTS: [f64; 6] = [1.0, 1.0, 1.0, 0.0, 1.41, 1.41];
 
 /// Sub-blocks (100 ms) per momentary window.
 const MOMENTARY_SUB_BLOCKS: usize = 4;
@@ -156,7 +164,8 @@ impl KWeighting {
     }
 }
 
-/// Fixed histogram of block energies: count and summed energy per 0.1 LU bin.
+/// Fixed histogram of block energies: count and summed energy per [`HISTOGRAM_STEP_LU`]
+/// (0.01 LU) bin.
 #[derive(Debug, Clone)]
 struct GateHistogram {
     counts: Vec<u32>,
@@ -201,8 +210,8 @@ impl GateHistogram {
         self.total_energy += block_energy;
     }
 
-    /// The relative threshold's bin, the fraction of that bin above the threshold, and the
-    /// first bin wholly above it. `None` without blocks.
+    /// The relative threshold's bin and the fraction of that bin above the threshold (every
+    /// later bin is wholly above it). `None` without blocks.
     fn relative_gate(&self, gate_lu: f64) -> Option<(usize, f64)> {
         if self.total_count == 0 {
             return None;
@@ -266,8 +275,10 @@ impl GateHistogram {
 pub struct LoudnessMeter {
     sample_rate: f32,
     filters: Vec<KWeighting>,
+    /// BS.1770 channel weight `G` per channel, same length as `filters`.
+    weights: Vec<f64>,
     sub_block_len: usize,
-    /// K-weighted energy (sum over channels of `y²`) of the current sub-block so far.
+    /// K-weighted energy (weighted sum over channels of `y²`) of the current sub-block so far.
     acc: f64,
     acc_len: usize,
     /// Energies of the last 30 completed sub-blocks, a ring.
@@ -284,8 +295,24 @@ pub struct LoudnessMeter {
 }
 
 impl LoudnessMeter {
-    /// Creates a meter for `channels` channels at `sample_rate` Hz. Allocates.
+    /// Creates a meter for `channels` channels at `sample_rate` Hz, every channel weighted
+    /// 1 (mono, stereo). Allocates.
     pub fn new(sample_rate: f32, channels: usize) -> Self {
+        Self::with_weights(sample_rate, &vec![1.0; channels.max(1)])
+    }
+
+    /// Creates a meter with one BS.1770 channel weight `G` per channel (e.g.
+    /// [`SURROUND_5_1_WEIGHTS`]); a weight of 0 leaves that channel out. Non-finite or negative
+    /// weights count as 0. An empty slice gives one channel of weight 1. Allocates.
+    pub fn with_weights(sample_rate: f32, weights: &[f64]) -> Self {
+        let weights: Vec<f64> = if weights.is_empty() {
+            vec![1.0]
+        } else {
+            weights
+                .iter()
+                .map(|&g| if g.is_finite() && g > 0.0 { g } else { 0.0 })
+                .collect()
+        };
         let sample_rate = if sample_rate.is_finite() && sample_rate > 0.0 {
             sample_rate
         } else {
@@ -293,7 +320,8 @@ impl LoudnessMeter {
         };
         Self {
             sample_rate,
-            filters: vec![KWeighting::new(f64::from(sample_rate)); channels.max(1)],
+            filters: vec![KWeighting::new(f64::from(sample_rate)); weights.len()],
+            weights,
             // libebur128 rounds the 100 ms block to the nearest sample.
             sub_block_len: ((sample_rate.round() as usize + 5) / 10).max(1),
             acc: 0.0,
@@ -321,6 +349,11 @@ impl LoudnessMeter {
         self.filters.len()
     }
 
+    /// The BS.1770 weight of each channel.
+    pub fn weights(&self) -> &[f64] {
+        &self.weights
+    }
+
     /// Forgets everything measured so far, including integrated loudness. Real-time safe.
     pub fn reset(&mut self) {
         self.filters.iter_mut().for_each(KWeighting::reset);
@@ -340,18 +373,24 @@ impl LoudnessMeter {
 
     /// Measures planar audio: one slice per channel, all the same length (the shortest one
     /// is used). Slices beyond [`LoudnessMeter::channels`] are ignored; missing channels
-    /// count as silence. Real-time safe.
+    /// count as silence. Non-finite samples are measured as 0. Real-time safe.
     pub fn process(&mut self, channels: &[&[f32]]) {
         let channels = &channels[..channels.len().min(self.filters.len())];
         let len = channels.iter().map(|c| c.len()).min().unwrap_or(0);
         let mut start = 0;
         while start < len {
             let n = (self.sub_block_len - self.acc_len).min(len - start);
-            for (filter, ch) in self.filters.iter_mut().zip(channels) {
-                self.acc += ch[start..start + n].iter().fold(0.0, |sum, &x| {
-                    let y = filter.process(f64::from(x));
+            for ((filter, &g), ch) in self.filters.iter_mut().zip(&self.weights).zip(channels) {
+                if g == 0.0 {
+                    continue;
+                }
+                let energy = ch[start..start + n].iter().fold(0.0, |sum, &x| {
+                    // A NaN or inf would stay in the filter state for good.
+                    let x = if x.is_finite() { f64::from(x) } else { 0.0 };
+                    let y = filter.process(x);
                     sum + y * y
                 });
+                self.acc += g * energy;
             }
             self.acc_len += n;
             start += n;
@@ -454,6 +493,76 @@ mod tests {
         assert_eq!(m.momentary(), f64::NEG_INFINITY);
         assert_eq!(m.integrated(), f64::NEG_INFINITY);
         assert_eq!(m.loudness_range(), 0.0);
+    }
+
+    /// Deterministic noise in [-0.5, 0.5).
+    fn noise(len: usize, seed: u64) -> Vec<f32> {
+        let mut state = seed;
+        (0..len)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                (state >> 40) as f32 / (1u64 << 24) as f32 - 0.5
+            })
+            .collect()
+    }
+
+    /// One NaN or infinity must not break the meter for good: it reads exactly as if the
+    /// sample were 0.
+    #[test]
+    fn non_finite_samples_are_measured_as_zero() {
+        let fs = 48_000.0;
+        let clean = noise(6 * 48_000, 3);
+        let mut bad = clean.clone();
+        let mut zeroed = clean.clone();
+        for (i, v) in [
+            (1_000, f32::NAN),
+            (50_000, f32::INFINITY),
+            (50_001, f32::NEG_INFINITY),
+        ] {
+            bad[i] = v;
+            zeroed[i] = 0.0;
+        }
+        let (mut a, mut b) = (LoudnessMeter::new(fs, 2), LoudnessMeter::new(fs, 2));
+        for (x, z) in bad.chunks(512).zip(zeroed.chunks(512)) {
+            a.process(&[x, z]);
+            b.process(&[z, z]);
+        }
+        for (got, want) in [
+            (a.momentary(), b.momentary()),
+            (a.short_term(), b.short_term()),
+            (a.max_momentary(), b.max_momentary()),
+            (a.integrated(), b.integrated()),
+            (a.loudness_range(), b.loudness_range()),
+        ] {
+            assert!(got.is_finite(), "{got}");
+            assert_eq!(got.to_bits(), want.to_bits(), "{got} vs {want}");
+        }
+    }
+
+    #[test]
+    fn channel_weights_scale_energy() {
+        let fs = 48_000.0;
+        let x = noise(4 * 48_000, 9);
+        let z = vec![0.0f32; x.len()];
+        let read = |weights: &[f64], chans: &[&[f32]]| {
+            let mut m = LoudnessMeter::with_weights(fs, weights);
+            m.process(chans);
+            m.integrated()
+        };
+        let plain = read(&[1.0], &[&x]);
+        // LFE (weight 0) is ignored however loud it is.
+        let lfe = read(&SURROUND_5_1_WEIGHTS, &[&z, &z, &z, &x, &z, &z]);
+        assert_eq!(lfe, f64::NEG_INFINITY);
+        // A surround channel counts 1.41 times.
+        let ls = read(&SURROUND_5_1_WEIGHTS, &[&z, &z, &z, &z, &x, &z]);
+        assert!(
+            (ls - plain - 10.0 * 1.41f64.log10()).abs() < 1e-9,
+            "{ls} {plain}"
+        );
+        // Default weights are 1.
+        assert_eq!(LoudnessMeter::new(fs, 3).weights(), &[1.0, 1.0, 1.0]);
     }
 
     #[test]

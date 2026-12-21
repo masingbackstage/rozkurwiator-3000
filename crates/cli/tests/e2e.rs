@@ -95,7 +95,9 @@ fn ceiling_holds_on_the_corpus() {
                         .iter()
                         .chain(&out.right)
                         .fold(0.0f32, |m, v| m.max(v.abs()));
-                    let tp = Analysis::measure(sr, &[&out.left, &out.right]).true_peak();
+                    let tp = Analysis::measure(sr, &[&out.left, &out.right])
+                        .unwrap()
+                        .true_peak();
                     assert!(
                         peak <= ceiling,
                         "{} {sr} {os:?} push {push}: sample peak {peak} > {ceiling}",
@@ -144,7 +146,7 @@ fn learn_reaches_the_target() {
     );
     for sig in corpus::corpus(sr, 10.0) {
         let p = default_params();
-        let before = Analysis::measure(sr, &[&sig.left, &sig.right]);
+        let before = Analysis::measure(sr, &[&sig.left, &sig.right]).unwrap();
         let learned = render::learn(&sig.left, &sig.right, sr as f32, &p, target, 1024, false);
         let Ok(learned) = learned else {
             println!("{:<24} no signal", sig.file_name);
@@ -155,7 +157,7 @@ fn learn_reaches_the_target() {
             ..p
         };
         let out = render::render(&sig.left, &sig.right, sr as f32, &p, 1024, false);
-        let after = Analysis::measure(sr, &[&out.left, &out.right]);
+        let after = Analysis::measure(sr, &[&out.left, &out.right]).unwrap();
         println!(
             "{:<24} {:>8.2} {:>6} {:>9.2} {:>9.2} {:>8.2} {:>8.2} {:>8.2}{}",
             sig.file_name,

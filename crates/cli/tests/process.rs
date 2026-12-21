@@ -230,3 +230,98 @@ fn presets_learn_and_render_corpus() {
         .unwrap();
     assert!(!bad.status.success());
 }
+
+/// `analyze` on a 5.1 WAV (L R C LFE Ls Rs) uses the BS.1770 channel weights: the LFE is left
+/// out and the surrounds count 1.41. Checked against the `ebur128` crate with the same map.
+#[test]
+fn analyze_surround_uses_bs1770_weights() {
+    use ebur128::{Channel, EbuR128, Mode};
+
+    let sr = 48_000u32;
+    let frames = 12 * sr as usize;
+    // Different content and level per channel, a loud LFE, and level steps for LRA.
+    let mut state = 0x2545_F491_4F6C_DD1Du64;
+    let mut noise = move || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        (state >> 40) as f32 / (1u64 << 24) as f32 - 0.5
+    };
+    let gains = [0.2f32, 0.15, 0.25, 0.9, 0.1, 0.12];
+    let freqs = [440.0f32, 660.0, 1000.0, 50.0, 2500.0, 3300.0];
+    let mut planar: Vec<Vec<f32>> = (0..6).map(|_| Vec::with_capacity(frames)).collect();
+    for n in 0..frames {
+        let t = n as f32 / sr as f32;
+        let step = [1.0f32, 0.3, 0.6, 0.15][(n / (3 * sr as usize)) % 4];
+        for (ch, buf) in planar.iter_mut().enumerate() {
+            let tone = (std::f32::consts::TAU * freqs[ch] * t).sin();
+            buf.push(gains[ch] * step * (0.7 * tone + 0.3 * noise()));
+        }
+    }
+    let path = tmp("surround_5_1.wav");
+    let spec = WavSpec {
+        channels: 6,
+        sample_rate: sr,
+        bits_per_sample: 32,
+        sample_format: SampleFormat::Float,
+    };
+    let mut w = WavWriter::create(&path, spec).unwrap();
+    for n in 0..frames {
+        for ch in &planar {
+            w.write_sample(ch[n]).unwrap();
+        }
+    }
+    w.finalize().unwrap();
+
+    let mut reference = EbuR128::new(6, sr, Mode::I | Mode::LRA).unwrap();
+    reference
+        .set_channel_map(&[
+            Channel::Left,
+            Channel::Right,
+            Channel::Center,
+            Channel::Unused,
+            Channel::LeftSurround,
+            Channel::RightSurround,
+        ])
+        .unwrap();
+    let slices: Vec<&[f32]> = planar.iter().map(Vec::as_slice).collect();
+    reference.add_frames_planar_f32(&slices).unwrap();
+    let want_i = reference.loudness_global().unwrap();
+    let want_lra = reference.loudness_range().unwrap();
+
+    let out = rk3k(&["analyze", "--json", path.to_str().unwrap()]);
+    let json = String::from_utf8_lossy(&out.stdout);
+    let field = |name: &str| -> f64 {
+        let start = json.find(&format!("\"{name}\": ")).unwrap() + name.len() + 4;
+        let rest = &json[start..];
+        rest[..rest.find([',', '}']).unwrap()].parse().unwrap()
+    };
+    let (got_i, got_lra) = (field("integrated_lufs"), field("loudness_range_lu"));
+    eprintln!("5.1: I {got_i} vs {want_i}, LRA {got_lra} vs {want_lra}");
+    assert!(
+        (got_i - want_i).abs() <= 0.01,
+        "integrated {got_i} vs {want_i}"
+    );
+    assert!(
+        (got_lra - want_lra).abs() <= 0.1,
+        "LRA {got_lra} vs {want_lra}"
+    );
+    assert_eq!(field("channels"), 6.0);
+}
+
+/// Layouts without known BS.1770 weights are refused instead of measured wrongly.
+#[test]
+fn analyze_refuses_unknown_layouts() {
+    let input = tmp("quad.wav");
+    write_sine(&input, 4, 48_000, 4800, 0.5);
+    let out = Command::new(env!("CARGO_BIN_EXE_rk3k"))
+        .args(["analyze", input.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("4-channel audio is not supported"),
+        "{stderr}"
+    );
+}
