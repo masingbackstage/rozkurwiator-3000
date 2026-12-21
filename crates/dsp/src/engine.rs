@@ -2,10 +2,11 @@
 //! "Signal chain", §6).
 //!
 //! ```text
-//! x ─► ×(Push/C) ─► SATURATION ─► DETAIL CLIPPER + TRIM ─► LIMITER ─► TP SAFETY ─► ×C_aligned
-//!   ─► clamp ─► out trim ─► dither ─► wet
+//! x ─► ×(Push/C) ─► SATURATION ─► DETAIL CLIPPER + TRIM ─► LIMITER ─┬─► TP SAFETY ─► ×C_aligned
+//!   ─► clamp ─► out trim ─► dither ─► wet                            │
+//!                                                                    └─► delay(TP safety) = y_pre
 //! x ─► delay(latency) ─► dry_aligned
-//! out = route mix of { wet · match, dry_aligned, delta = (wet before out trim) − Push_aligned · dry_aligned }
+//! out = route mix of { wet · match, dry_aligned, delta = C_aligned · y_pre − Push_aligned · dry_aligned }
 //! ```
 //!
 //! # Ceiling as a gain pair
@@ -41,8 +42,11 @@
 //!
 //! - **Wet** (normal): the processed signal after out trim and dither.
 //! - **Host bypass**: the dry input delayed by the latency, at unity.
-//! - **Delta**: `C_aligned·y − Push_aligned·dry_aligned` before out trim and dither, so it is
-//!   silent (−∞, or rounding noise near −130 dB) when the chain changes nothing.
+//! - **Delta**: `C_aligned·y_pre − Push_aligned·dry_aligned`, where `y_pre` is the limiter's
+//!   output delayed by the TP safety's latency: what the modules (saturation, clipper,
+//!   limiter) do, without the backstops (TP safety and the clamp), out trim or dither (#8). It
+//!   is silent (−∞, or rounding noise near −130 dB) when the modules change nothing, however
+//!   hard TP safety works.
 //! - **Matched bypass** (decision 2, never boost the dry signal): pressing it plays the dry
 //!   input at unity and starts a *comparison*. While the comparison lasts, releasing it plays
 //!   the wet signal turned down to the dry loudness ([`LoudnessMatch`]: K-weighted energy over
@@ -125,8 +129,13 @@ pub struct Engine {
     /// Fresh after `prepare`/`reset`: the first parameters apply without smoothing.
     fresh: bool,
 
+    /// The limiter's output delayed by the TP safety's latency, for delta.
+    pre_safety_delay: [DelayLine; 2],
+
     /// Scratch, `max_block` each.
     dry: [Vec<f32>; 2],
+    /// Limiter output aligned with the TP safety's output.
+    pre_safety: [Vec<f32>; 2],
     delta: [Vec<f32>; 2],
     ceiling_aligned: Vec<f32>,
     /// The last output-side ceiling gain (for the dither margin).
@@ -307,16 +316,18 @@ impl Engine {
         let clipper = DetailClipper::new(sample_rate, max_block);
         let limiter = Limiter::new(sample_rate, max_block);
         let safety = Limiter::tp_safety(sample_rate, max_block);
+        let safety_latency = safety.latency_samples();
         let latency = saturation.latency_samples()
             + clipper.latency_samples()
             + limiter.latency_samples()
-            + safety.latency_samples();
-        let delay = || {
+            + safety_latency;
+        let delay_of = |samples: usize| {
             let mut d = DelayLine::new();
-            d.allocate(latency);
-            d.set_delay(latency);
+            d.allocate(samples);
+            d.set_delay(samples);
             d
         };
+        let delay = || delay_of(latency);
         let buf = || vec![0.0f32; max_block];
         let mut e = Self {
             sample_rate,
@@ -329,6 +340,7 @@ impl Engine {
             safety,
             dither: Dither::new(sample_rate),
             dry_delay: [delay(), delay()],
+            pre_safety_delay: [delay_of(safety_latency), delay_of(safety_latency)],
             ceiling_delay: delay(),
             push_delay: delay(),
             push: Smoother::new(GAIN_SMOOTH_MS, sample_rate),
@@ -336,6 +348,7 @@ impl Engine {
             out_trim: Smoother::new(GAIN_SMOOTH_MS, sample_rate),
             fresh: true,
             dry: [buf(), buf()],
+            pre_safety: [buf(), buf()],
             delta: [buf(), buf()],
             ceiling_aligned: buf(),
             last_aligned_ceiling: 1.0,
@@ -396,7 +409,7 @@ impl Engine {
         self.limiter.reset();
         self.safety.reset();
         self.dither.reset();
-        for d in &mut self.dry_delay {
+        for d in self.dry_delay.iter_mut().chain(&mut self.pre_safety_delay) {
             d.reset();
         }
         self.ceiling_delay.reset();
@@ -617,26 +630,37 @@ impl Engine {
         meter.clip_gr_db = meter.clip_gr_db.max(self.clipper.gain_reduction_db());
         self.limiter.process(left, right);
         meter.lim_gr_db = meter.lim_gr_db.max(self.limiter.gain_reduction_db());
+        // Delta is tapped here, before the backstops, aligned with the TP safety's output.
+        for ((x, pre), delay) in [&*left, &*right]
+            .into_iter()
+            .zip(&mut self.pre_safety)
+            .zip(&mut self.pre_safety_delay)
+        {
+            for (p, &v) in pre[..n].iter_mut().zip(x) {
+                *p = delay.process(v);
+            }
+        }
         self.safety.process(left, right);
         meter.safety_gr_db = meter.safety_gr_db.max(self.safety.gain_reduction_db());
 
         // Back to the ceiling, safety clamp, delta, out trim.
         let clamp = self.safety.clamp_level();
         let [delta_l, delta_r] = &mut self.delta;
+        let [pre_l, pre_r] = &self.pre_safety;
         for i in 0..n {
             let c = self.ceiling_aligned[i];
             let level = c * clamp;
             let push = self.push_aligned[i];
-            for (y, d, dl) in [
-                (&mut left[i], dry_l[i], &mut delta_l[i]),
-                (&mut right[i], dry_r[i], &mut delta_r[i]),
+            for (y, d, pre, dl) in [
+                (&mut left[i], dry_l[i], pre_l[i], &mut delta_l[i]),
+                (&mut right[i], dry_r[i], pre_r[i], &mut delta_r[i]),
             ] {
                 let mut z = *y * c;
                 if z.abs() > level {
                     z = level.copysign(z);
                     meter.clamp_count = meter.clamp_count.saturating_add(1);
                 }
-                *dl = z - push * d;
+                *dl = c * pre - push * d;
                 *y = z * self.trim[i];
             }
         }
@@ -785,6 +809,51 @@ mod tests {
             "{:?}",
             y.iter().fold(0.0f32, |m, v| m.max(v.abs()))
         );
+    }
+
+    /// Delta shows what the modules do, not the backstops (#8): with every module switched off
+    /// (diagnostic switches) and the signal pushed 12 dB over the ceiling, TP safety does all
+    /// the limiting, and delta stays silent.
+    #[test]
+    fn delta_excludes_tp_safety_on_loud_signals() {
+        let fs = 48_000.0;
+        let x: Vec<f32> = (0..24_000)
+            .map(|i| 0.9 * (std::f32::consts::TAU * 220.0 * i as f32 / fs).sin())
+            .collect();
+        let off = EngineParams {
+            push_db: 12.0,
+            sat_on: false,
+            clip_on: false,
+            lim_on: false,
+            ..quiet_params()
+        };
+        let mut e = Engine::new();
+        e.prepare(fs, 256, false);
+        let mut safety_gr = 0.0f32;
+        let (mut l, mut r) = (x.clone(), x.clone());
+        for (a, b) in l.chunks_mut(256).zip(r.chunks_mut(256)) {
+            e.process(a, b, &off);
+            safety_gr = safety_gr.max(e.meter().safety_gr_db);
+        }
+        let wet_peak = l.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+        assert!(safety_gr > 10.0, "TP safety should limit: {safety_gr} dB");
+        assert!(wet_peak <= 1.0, "{wet_peak}");
+
+        e.reset();
+        let y = run(&mut e, &x, &EngineParams { delta: true, ..off });
+        let peak = y.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+        assert!(peak < 1e-6, "TP safety leaks into delta: {peak}");
+
+        // With the limiter on, delta carries its work (more than 10 dB of reduction).
+        e.reset();
+        let lim = EngineParams {
+            delta: true,
+            lim_on: true,
+            ..off
+        };
+        let y = run(&mut e, &x, &lim);
+        let peak = y.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+        assert!(peak > 2.0, "limiter work missing from delta: {peak}");
     }
 
     #[test]

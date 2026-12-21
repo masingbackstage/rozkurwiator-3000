@@ -269,8 +269,9 @@ fn idle_chain_is_a_pure_delay() {
     }
 }
 
-/// Delta is the wet signal minus Push times the aligned dry signal, to rounding; bypass is
-/// the delayed input, exactly.
+/// Delta is the wet signal minus Push times the aligned dry signal, to rounding, where TP
+/// safety does nothing (delta is tapped before it, #8; here it never engages); bypass is the
+/// delayed input, exactly.
 #[test]
 fn delta_nulls_and_bypass_is_the_delayed_input() {
     let sr = 48_000u32;
