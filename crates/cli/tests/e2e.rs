@@ -141,8 +141,17 @@ fn learn_reaches_the_target() {
     let sr = 48_000u32;
     let target = -4.0f32;
     println!(
-        "{:<24} {:>8} {:>6} {:>9} {:>9} {:>8} {:>8} {:>8}",
-        "file", "push dB", "steps", "in LUFS", "out LUFS", "TP dBTP", "clip GR", "lim GR"
+        "{:<24} {:>8} {:>6} {:>9} {:>9} {:>8} {:>8} {:>8} {:>8} {:>8}",
+        "file",
+        "push dB",
+        "steps",
+        "in LUFS",
+        "out LUFS",
+        "TP dBTP",
+        "clip GR",
+        "lim GR",
+        "clip avg",
+        "lim avg"
     );
     for sig in corpus::corpus(sr, 10.0) {
         let p = default_params();
@@ -159,7 +168,7 @@ fn learn_reaches_the_target() {
         let out = render::render(&sig.left, &sig.right, sr as f32, &p, 1024, false);
         let after = Analysis::measure(sr, &[&out.left, &out.right]).unwrap();
         println!(
-            "{:<24} {:>8.2} {:>6} {:>9.2} {:>9.2} {:>8.2} {:>8.2} {:>8.2}{}",
+            "{:<24} {:>8.2} {:>6} {:>9.2} {:>9.2} {:>8.2} {:>8.2} {:>8.2} {:>8.2} {:>8.2}{}",
             sig.file_name,
             learned.push_db,
             learned.steps,
@@ -168,6 +177,8 @@ fn learn_reaches_the_target() {
             after.true_peak(),
             out.clip_gr_max_db,
             out.lim_gr_max_db,
+            out.clip_gr_mean_db,
+            out.lim_gr_mean_db,
             if learned.reached {
                 ""
             } else {
@@ -182,6 +193,50 @@ fn learn_reaches_the_target() {
                 after.integrated
             );
         }
+    }
+}
+
+/// BALANCE (#15): with the Default preset, the limiter's share of the work grows with Push.
+/// On the drum-and-bass loop the limiter's mean gain reduction rises at every step from
+/// Push 6 to 18 dB (and the clipper's too), and the ceiling holds.
+#[test]
+fn limiter_gain_reduction_grows_with_push() {
+    let sr = 48_000u32;
+    let signals = corpus::corpus(sr, 2.0);
+    let dnb = signals
+        .iter()
+        .find(|s| s.file_name.contains("dnb"))
+        .unwrap();
+    let mut last: Option<(f32, f32)> = None;
+    for push_db in [6.0, 9.0, 12.0, 15.0, 18.0] {
+        let p = EngineParams {
+            push_db,
+            ..default_params()
+        };
+        let out = render::render(&dnb.left, &dnb.right, sr as f32, &p, 1024, false);
+        let tp = Analysis::measure(sr, &[&out.left, &out.right])
+            .unwrap()
+            .true_peak();
+        println!(
+            "push {push_db:>4.1} dB: clip GR mean {:.2} max {:.2}, lim GR mean {:.2} max {:.2}, TP {tp:.2} dBTP",
+            out.clip_gr_mean_db, out.clip_gr_max_db, out.lim_gr_mean_db, out.lim_gr_max_db
+        );
+        assert!(
+            tp <= f64::from(p.ceiling_db) + 0.05,
+            "ceiling: {tp:.2} dBTP"
+        );
+        if let Some((clip, lim)) = last {
+            assert!(
+                out.lim_gr_mean_db > lim + 0.05,
+                "limiter GR did not grow at push {push_db}: {lim:.2} -> {:.2}",
+                out.lim_gr_mean_db
+            );
+            assert!(
+                out.clip_gr_mean_db > clip,
+                "clipper GR did not grow at push {push_db}"
+            );
+        }
+        last = Some((out.clip_gr_mean_db, out.lim_gr_mean_db));
     }
 }
 

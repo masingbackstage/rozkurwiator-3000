@@ -20,6 +20,16 @@
 //! threshold change, and the safety clamp level moves with the output gain. The dither margin,
 //! an absolute level, is divided by `C` before it reaches the limiters.
 //!
+//! # Clipper and limiter share Push (BALANCE, #15)
+//!
+//! The clipper's threshold sits [`clip_offset_db`] above the internal ceiling:
+//! `o = min((1 − BALANCE) · Push, 6 dB)`, and the limiter brings down what the clipper leaves
+//! above it, so the harder Push goes, the more both work. Only the threshold moves; the
+//! clipper stays scale-invariant (its ride budget and trim follow `T·10^(o/20)`). The offset
+//! is smoothed like Push (20 ms one-pole on the linear factor) and, while it moves, the
+//! clipper runs in [`CLIP_STEP`]-sample pieces with the current value, so turning Push or
+//! BALANCE (or a Learn result) moves the threshold without a step.
+//!
 //! # Latency
 //!
 //! Every stage has a constant latency for a sample rate, whatever its settings, oversampling
@@ -74,7 +84,7 @@ use crate::dither::Dither;
 use crate::limiter::{Limiter, LimiterParams};
 use crate::loudness::LoudnessMeter;
 use crate::matching::LoudnessMatch;
-use crate::params::{DitherMode, EngineParams};
+use crate::params::{DitherMode, EngineParams, clip_offset_db};
 use crate::saturation::{Saturation, SaturationParams};
 use crate::telemetry::{Loudness, MeterFrame};
 use crate::true_peak::TruePeakDetector;
@@ -88,6 +98,9 @@ pub const DEFAULT_SAMPLE_RATE: f32 = 48_000.0;
 
 /// Time constant of the Push, ceiling and out-trim smoothers, ms.
 pub const GAIN_SMOOTH_MS: f32 = 20.0;
+
+/// While the clipper offset glides, the clipper runs in pieces of this many samples.
+pub const CLIP_STEP: usize = 32;
 
 /// Crossfade between routes (wet, dry, delta), ms.
 pub const ROUTE_FADE_MS: f32 = 10.0;
@@ -126,6 +139,10 @@ pub struct Engine {
     push: Smoother,
     ceiling: Smoother,
     out_trim: Smoother,
+    /// Clipper threshold above the internal ceiling, linear (≥ 1).
+    clip_offset: Smoother,
+    /// Clipper settings with the threshold at the internal ceiling.
+    clip_params: ClipperParams,
     /// Fresh after `prepare`/`reset`: the first parameters apply without smoothing.
     fresh: bool,
 
@@ -346,6 +363,11 @@ impl Engine {
             push: Smoother::new(GAIN_SMOOTH_MS, sample_rate),
             ceiling: Smoother::new(GAIN_SMOOTH_MS, sample_rate),
             out_trim: Smoother::new(GAIN_SMOOTH_MS, sample_rate),
+            clip_offset: Smoother::new(GAIN_SMOOTH_MS, sample_rate),
+            clip_params: ClipperParams {
+                ceiling_db: 0.0,
+                ..ClipperParams::default()
+            },
             fresh: true,
             dry: [buf(), buf()],
             pre_safety: [buf(), buf()],
@@ -527,6 +549,7 @@ impl Engine {
         meter.in_loudness = self.in_meters.readings();
         meter.out_loudness = self.out_meters.readings();
         meter.match_gain_db = lin_to_db(self.match_gain.value.min(1.0)).min(0.0);
+        meter.clip_offset_db = lin_to_db(self.clip_offset.value).max(0.0);
         meter.comparing = self.comparing;
         self.meter = meter;
     }
@@ -536,13 +559,16 @@ impl Engine {
         let finite = |v: f32, fallback: f32| if v.is_finite() { v } else { fallback };
         let ceiling_db = finite(p.ceiling_db, 0.0).clamp(-24.0, 0.0);
         let ceiling = db_to_lin(ceiling_db);
-        self.push.target = db_to_lin(finite(p.push_db, 0.0).clamp(-24.0, 48.0));
+        let push_db = finite(p.push_db, 0.0).clamp(-24.0, 48.0);
+        self.push.target = db_to_lin(push_db);
         self.ceiling.target = ceiling;
         self.out_trim.target = db_to_lin(finite(p.out_trim_db, 0.0).clamp(-48.0, 0.0));
+        self.clip_offset.target = db_to_lin(clip_offset_db(push_db, finite(p.balance, 100.0)));
         if self.fresh {
             self.push.snap();
             self.ceiling.snap();
             self.out_trim.snap();
+            self.clip_offset.snap();
         }
 
         let factor = self.effective_oversampling(p);
@@ -552,11 +578,11 @@ impl Engine {
         };
         self.saturation.set_params(&sat);
         self.saturation.set_oversampling(factor);
-        let clip = ClipperParams {
-            ceiling_db: 0.0,
+        self.clip_params = ClipperParams {
+            ceiling_db: lin_to_db(self.clip_offset.value),
             ..ClipperParams::from_engine(p)
         };
-        self.clipper.set_params(&clip);
+        self.clipper.set_params(&self.clip_params);
         self.clipper.set_oversampling(factor);
 
         // The dither margin is absolute; inside the chain it is relative to the ceiling. Use
@@ -588,6 +614,32 @@ impl Engine {
         }
     }
 
+    /// Runs the clipper with its threshold at the (smoothed) offset above the ceiling: in one
+    /// go when the offset is steady, in [`CLIP_STEP`] pieces while it glides.
+    fn process_clipper(&mut self, left: &mut [f32], right: &mut [f32], meter: &mut MeterFrame) {
+        let mut start = 0;
+        let n = left.len();
+        while start < n {
+            let end = if self.clip_offset.value == self.clip_offset.target {
+                n
+            } else {
+                (start + CLIP_STEP).min(n)
+            };
+            for _ in start..end {
+                self.clip_offset.next();
+            }
+            let ceiling_db = lin_to_db(self.clip_offset.value);
+            if ceiling_db != self.clip_params.ceiling_db {
+                self.clip_params.ceiling_db = ceiling_db;
+                self.clipper.set_params(&self.clip_params);
+            }
+            self.clipper
+                .process(&mut left[start..end], &mut right[start..end]);
+            meter.clip_gr_db = meter.clip_gr_db.max(self.clipper.gain_reduction_db());
+            start = end;
+        }
+    }
+
     /// Processes at most `max_block` frames.
     fn process_block(
         &mut self,
@@ -611,23 +663,24 @@ impl Engine {
         }
 
         // Input gain Push / C, the aligned dry signal and the gains that go with it.
-        let [dry_l, dry_r] = &mut self.dry;
-        for i in 0..n {
-            let push = self.push.next();
-            let ceiling = self.ceiling.next();
-            self.ceiling_aligned[i] = self.ceiling_delay.process(ceiling);
-            self.push_aligned[i] = self.push_delay.process(push);
-            self.trim[i] = self.out_trim.next();
-            dry_l[i] = self.dry_delay[0].process(left[i]);
-            dry_r[i] = self.dry_delay[1].process(right[i]);
-            let g = push / ceiling;
-            left[i] *= g;
-            right[i] *= g;
+        {
+            let [dry_l, dry_r] = &mut self.dry;
+            for i in 0..n {
+                let push = self.push.next();
+                let ceiling = self.ceiling.next();
+                self.ceiling_aligned[i] = self.ceiling_delay.process(ceiling);
+                self.push_aligned[i] = self.push_delay.process(push);
+                self.trim[i] = self.out_trim.next();
+                dry_l[i] = self.dry_delay[0].process(left[i]);
+                dry_r[i] = self.dry_delay[1].process(right[i]);
+                let g = push / ceiling;
+                left[i] *= g;
+                right[i] *= g;
+            }
         }
 
         self.saturation.process(left, right);
-        self.clipper.process(left, right);
-        meter.clip_gr_db = meter.clip_gr_db.max(self.clipper.gain_reduction_db());
+        self.process_clipper(left, right, meter);
         self.limiter.process(left, right);
         meter.lim_gr_db = meter.lim_gr_db.max(self.limiter.gain_reduction_db());
         // Delta is tapped here, before the backstops, aligned with the TP safety's output.
@@ -645,6 +698,7 @@ impl Engine {
 
         // Back to the ceiling, safety clamp, delta, out trim.
         let clamp = self.safety.clamp_level();
+        let [dry_l, dry_r] = &self.dry;
         let [delta_l, delta_r] = &mut self.delta;
         let [pre_l, pre_r] = &self.pre_safety;
         for i in 0..n {

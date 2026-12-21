@@ -80,6 +80,8 @@ pub struct MeterReadout {
     pub match_gain_db: f32,
     /// A matched-bypass comparison is running: the wet signal is heard at the dry loudness.
     pub comparing: bool,
+    /// Clipper threshold above the ceiling, dB (`≥ 0`), set by BALANCE and Push.
+    pub clip_offset_db: f32,
 }
 
 impl Default for MeterReadout {
@@ -97,6 +99,7 @@ impl Default for MeterReadout {
             safety_gr_db: 0.0,
             match_gain_db: 0.0,
             comparing: false,
+            clip_offset_db: 0.0,
         }
     }
 }

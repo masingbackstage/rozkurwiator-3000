@@ -55,6 +55,10 @@ macro_rules! with_param {
                 let $p = &params.out_trim;
                 $body
             }
+            ParamId::Balance => {
+                let $p = &params.balance;
+                $body
+            }
             ParamId::SatAmt => {
                 let $p = &params.sat_amt;
                 $body

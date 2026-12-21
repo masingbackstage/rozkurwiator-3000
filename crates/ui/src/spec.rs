@@ -17,6 +17,7 @@ pub enum ParamId {
     Push,
     Ceiling,
     OutTrim,
+    Balance,
     SatAmt,
     SatTilt,
     SatChar,
@@ -40,7 +41,7 @@ pub enum ParamId {
 }
 
 /// Number of parameters.
-pub const PARAM_COUNT: usize = 23;
+pub const PARAM_COUNT: usize = 24;
 
 /// How a normalized value maps to the plain value of a float parameter.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -133,7 +134,7 @@ static SPECS: [ParamSpec; PARAM_COUNT] = [
         kind: float(-3.0, 0.0, "dB", 1, false, false),
         default: -0.1,
         color: theme::LIM,
-        hint: "Maximum output level in dBTP. Also the clipper threshold. The limiter catches what Detail lets through.",
+        hint: "Maximum output level in dBTP. The clipper threshold sits up to 6 dB above it (BALANCE); the limiter brings the rest down.",
     },
     ParamSpec {
         key: "out_trim",
@@ -142,6 +143,14 @@ static SPECS: [ParamSpec; PARAM_COUNT] = [
         default: 0.0,
         color: theme::NEUTRAL,
         hint: "Output level after the limiter.",
+    },
+    ParamSpec {
+        key: "balance",
+        label: "BALANCE",
+        kind: float(0.0, 100.0, "%", 0, false, false),
+        default: rozkurwiator_dsp::params::DEFAULT_BALANCE,
+        color: theme::CLIP,
+        hint: "How Push is shared: towards CLIP the clipper takes more (denser, edgier), towards LIM the limiter does (cleaner, may pump). Both work harder as Push rises.",
     },
     ParamSpec {
         key: "sat_amt",
@@ -320,6 +329,7 @@ impl ParamId {
         ParamId::Push,
         ParamId::Ceiling,
         ParamId::OutTrim,
+        ParamId::Balance,
         ParamId::SatAmt,
         ParamId::SatTilt,
         ParamId::SatChar,

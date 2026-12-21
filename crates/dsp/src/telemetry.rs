@@ -68,6 +68,9 @@ pub struct MeterFrame {
     pub match_gain_db: f32,
     /// A matched-bypass comparison is running.
     pub comparing: bool,
+    /// The clipper threshold's offset above the ceiling at the end of the block, dB, `≥ 0`
+    /// (BALANCE, see [`clip_offset_db`](crate::params::clip_offset_db)).
+    pub clip_offset_db: f32,
     /// Number of sample frames this telemetry covers.
     pub frames: u32,
 }
@@ -93,6 +96,7 @@ impl MeterFrame {
         if other.frames > 0 {
             self.match_gain_db = other.match_gain_db;
             self.comparing = other.comparing;
+            self.clip_offset_db = other.clip_offset_db;
         }
         self.clamp_count = self.clamp_count.saturating_add(other.clamp_count);
         self.frames = self.frames.saturating_add(other.frames);

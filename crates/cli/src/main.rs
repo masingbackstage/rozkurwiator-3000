@@ -165,6 +165,9 @@ struct ParamArgs {
     /// Clipper symmetry, %, -100 to 100.
     #[arg(long, allow_negative_numbers = true)]
     clip_sym: Option<f32>,
+    /// BALANCE, %, 0 (limiter takes Push) to 100 (clipper takes Push).
+    #[arg(long)]
+    balance: Option<f32>,
     /// Diagnostic: limiter stage on or off (not a plugin parameter; TP safety still holds the
     /// ceiling).
     #[arg(long)]
@@ -270,6 +273,7 @@ impl ParamArgs {
         float(self.clip_shape, 0.0, 100.0, &mut p.clip_shape);
         float(self.clip_detail, 0.0, 100.0, &mut p.clip_detail);
         float(self.clip_sym, -100.0, 100.0, &mut p.clip_symmetry);
+        float(self.balance, 0.0, 100.0, &mut p.balance);
         float(self.lim_look, 0.5, 5.0, &mut p.lim_lookahead_ms);
         float(self.lim_rel, 10.0, 500.0, &mut p.lim_release_ms);
         float(self.lim_link, 0.0, 100.0, &mut p.lim_link);
@@ -424,6 +428,10 @@ fn process(
         "  gain reduction max: clipper {:.2} dB, limiter {:.2} dB, TP safety {:.3} dB; clamp {} samples",
         out.clip_gr_max_db, out.lim_gr_max_db, out.safety_gr_max_db, out.clamp_count
     );
+    eprintln!(
+        "  gain reduction mean: clipper {:.2} dB, limiter {:.2} dB",
+        out.clip_gr_mean_db, out.lim_gr_mean_db
+    );
     Ok(())
 }
 
@@ -453,7 +461,7 @@ fn render_corpus(
         if offline { "offline" } else { "real-time" }
     );
     println!(
-        "{:<28} {:>8} {:>8} {:>8} {:>8} {:>8} {:>8} {:>8} {:>8} {:>6}",
+        "{:<28} {:>8} {:>8} {:>8} {:>8} {:>8} {:>8} {:>8} {:>8} {:>8} {:>8} {:>6}",
         "file",
         "push dB",
         "in LUFS",
@@ -463,6 +471,8 @@ fn render_corpus(
         "out pk",
         "clip GR",
         "lim GR",
+        "clip avg",
+        "lim avg",
         "clamp"
     );
     for input in &inputs {
@@ -486,7 +496,7 @@ fn render_corpus(
         )?;
         let after = Analysis::measure(audio.sample_rate, &[&out.left, &out.right])?;
         println!(
-            "{:<28} {:>8.2} {:>8} {:>8} {:>8} {:>8} {:>8} {:>8.2} {:>8.2} {:>6}",
+            "{:<28} {:>8.2} {:>8} {:>8} {:>8} {:>8} {:>8} {:>8.2} {:>8.2} {:>8.2} {:>8.2} {:>6}",
             name,
             p.push_db,
             analyze::fmt(before.integrated, 2),
@@ -496,6 +506,8 @@ fn render_corpus(
             analyze::fmt(after.sample_peak(), 2),
             out.clip_gr_max_db,
             out.lim_gr_max_db,
+            out.clip_gr_mean_db,
+            out.lim_gr_mean_db,
             out.clamp_count,
         );
     }

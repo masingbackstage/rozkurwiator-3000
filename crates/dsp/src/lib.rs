@@ -45,5 +45,5 @@ pub mod true_peak;
 pub mod util;
 
 pub use engine::Engine;
-pub use params::{DitherMode, EngineParams, Oversampling};
+pub use params::{DEFAULT_BALANCE, DitherMode, EngineParams, Oversampling};
 pub use telemetry::MeterFrame;

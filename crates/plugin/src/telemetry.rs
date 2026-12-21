@@ -70,6 +70,8 @@ struct Shared {
     /// Matched-bypass attenuation, dB, and whether a comparison runs.
     match_gain_db: AtomicF32,
     comparing: AtomicBool,
+    /// Clipper threshold above the ceiling (BALANCE), dB, latest value.
+    clip_offset_db: AtomicF32,
     /// Sample rate, Hz; 0 before activation.
     sample_rate: AtomicF32,
     /// Reported latency, samples; [`NO_LATENCY`] before activation.
@@ -109,6 +111,7 @@ pub fn channel(params: Arc<RkParams>) -> (AudioTelemetry, GuiTelemetry) {
         safety_gr: AtomicF32::new(0.0),
         match_gain_db: AtomicF32::new(0.0),
         comparing: AtomicBool::new(false),
+        clip_offset_db: AtomicF32::new(0.0),
         sample_rate: AtomicF32::new(0.0),
         latency: AtomicU32::new(NO_LATENCY),
         reset_integrated: AtomicBool::new(false),
@@ -432,6 +435,8 @@ impl AudioTelemetry {
         s.match_gain_db
             .store(meter.match_gain_db, Ordering::Relaxed);
         s.comparing.store(meter.comparing, Ordering::Relaxed);
+        s.clip_offset_db
+            .store(meter.clip_offset_db, Ordering::Relaxed);
 
         if !editor_open || self.delay.is_empty() {
             self.was_open = false;
@@ -524,6 +529,7 @@ impl TelemetrySource for GuiTelemetry {
             safety_gr_db: s.safety_gr.load(Ordering::Relaxed),
             match_gain_db: s.match_gain_db.load(Ordering::Relaxed),
             comparing: s.comparing.load(Ordering::Relaxed),
+            clip_offset_db: s.clip_offset_db.load(Ordering::Relaxed),
         }
     }
 

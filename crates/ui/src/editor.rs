@@ -14,6 +14,8 @@ use egui::{
     Sense, Ui, ViewportCommand, pos2, vec2,
 };
 
+use rozkurwiator_dsp::params::{MAX_CLIP_OFFSET_DB, clip_offset_db};
+
 use crate::curve::{CurveParams, Transfer};
 use crate::display::{self, History, ScopeMarks, ScopeView, ScopeZoom, Tab};
 use crate::host::{
@@ -1025,6 +1027,44 @@ impl EditorUi {
             false,
             now,
         );
+
+        // BALANCE: how Push is shared between clipper and limiter, with the resulting
+        // clipper threshold above the ceiling.
+        let y = 284.0;
+        self.knob(
+            ui,
+            draw,
+            host,
+            ParamId::Balance,
+            KnobSize::Small,
+            70.0,
+            y,
+            false,
+            now,
+        );
+        let mid = y + 12.0 + 20.0 * U / 2.0 - 4.0;
+        draw.text(20.0, mid, "LIM", 8.0, theme::LIM);
+        draw.text_right(120.0, mid, "CLIP", 8.0, theme::CLIP);
+        let plain = |id: ParamId| id.unnormalize(host.normalized(id));
+        let offset = clip_offset_db(plain(ParamId::Push), plain(ParamId::Balance));
+        let text = format!("CLIP AT +{offset:.1} dB");
+        let ty = y + 12.0 + 20.0 * U + 18.0;
+        draw.text_centered(70.0, ty, &text, 8.0, theme::DIM);
+        let r = self.interact(
+            ui,
+            draw,
+            "clip-thr",
+            (14.0, ty - 2.0, 112.0, 12.0),
+            Sense::hover(),
+        );
+        if r.hovered() {
+            self.hint = Some((
+                "CLIP THRESHOLD".to_owned(),
+                format!(
+                    "The clipper starts {offset:.1} dB above the ceiling: (100% - BALANCE) of Push, at most {MAX_CLIP_OFFSET_DB:.0} dB. The limiter brings the rest down."
+                ),
+            ));
+        }
     }
 
     fn display_panel(&mut self, ui: &Ui, draw: &Draw, host: &mut dyn ParamHost) {

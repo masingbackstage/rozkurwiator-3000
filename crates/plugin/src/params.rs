@@ -9,7 +9,7 @@
 use std::sync::{Arc, RwLock};
 
 use nice_plug::prelude::*;
-use rozkurwiator_dsp::{DitherMode, EngineParams, Oversampling};
+use rozkurwiator_dsp::{DEFAULT_BALANCE, DitherMode, EngineParams, Oversampling};
 use serde::{Deserialize, Serialize};
 
 use crate::format::{s2v, v2s};
@@ -118,6 +118,9 @@ pub struct RkParams {
     /// Output trim after the limiter.
     #[id = "out_trim"]
     pub out_trim: FloatParam,
+    /// BALANCE: the share of Push the clipper takes (100%) versus the limiter (0%).
+    #[id = "balance"]
+    pub balance: FloatParam,
 
     // Saturation
     /// Saturation drive.
@@ -242,6 +245,14 @@ impl Default for RkParams {
             push: float("Push", 14.0, linear(0.0, 24.0), DB, 1, true),
             ceiling: float("Ceiling", -0.1, linear(-3.0, 0.0), DB, 1, false),
             out_trim: float("Out Trim", 0.0, linear(-12.0, 0.0), DB, 1, false),
+            balance: float(
+                "Balance",
+                DEFAULT_BALANCE,
+                linear(0.0, 100.0),
+                PCT,
+                0,
+                false,
+            ),
 
             sat_amt: float("Sat Drive", 30.0, linear(0.0, 100.0), PCT, 0, false),
             sat_tilt: float("Sat Tilt", 2.0, linear(0.0, 6.0), DB, 1, false),
@@ -284,6 +295,7 @@ impl RkParams {
             push_db: self.push.value(),
             ceiling_db: self.ceiling.value(),
             out_trim_db: self.out_trim.value(),
+            balance: self.balance.value(),
             sat_amount: self.sat_amt.value(),
             sat_tilt_db: self.sat_tilt.value(),
             sat_character: self.sat_char.value(),
@@ -320,6 +332,7 @@ mod tests {
         "push",
         "ceiling",
         "out_trim",
+        "balance",
         "sat_amt",
         "sat_tilt",
         "sat_char",

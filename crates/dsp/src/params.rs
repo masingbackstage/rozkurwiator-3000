@@ -75,6 +75,29 @@ pub enum DitherMode {
     Shaped16,
 }
 
+/// Largest clipper threshold offset above the ceiling that BALANCE can set, dB.
+pub const MAX_CLIP_OFFSET_DB: f32 = 6.0;
+
+/// The clipper threshold's offset above the ceiling, dB, for a Push and BALANCE (#15).
+///
+/// `o = min((1 − balance) · Push, MAX_CLIP_OFFSET_DB)`: BALANCE is the share of Push the
+/// clipper takes. At 100% the clipper sits at the ceiling and does all the work; lower, it
+/// sits higher and the limiter brings the rest down, and both work harder as Push rises.
+pub fn clip_offset_db(push_db: f32, balance: f32) -> f32 {
+    let share = 1.0 - (balance / 100.0).clamp(0.0, 1.0);
+    let push = if push_db.is_finite() {
+        push_db.max(0.0)
+    } else {
+        0.0
+    };
+    (share * push).min(MAX_CLIP_OFFSET_DB)
+}
+
+/// Default BALANCE, percent. Tuned so that, with the Default preset learned to −4 LUFS, the
+/// limiter averages about 1–2 dB of gain reduction on dense material (pink noise 1.3 dB,
+/// drum and bass 2.0 dB, kick and bass 1.0 dB) while the clipper does the rest.
+pub const DEFAULT_BALANCE: f32 = 93.0;
+
 /// Every audio-relevant parameter, in plain units.
 ///
 /// `Default` matches the defaults in `design/ui-mockup.html`.
@@ -82,7 +105,8 @@ pub enum DitherMode {
 pub struct EngineParams {
     /// Input gain into the chain, dB, `0..=24`.
     pub push_db: f32,
-    /// Output ceiling, dBFS (dBTP with `true_peak`), `-3..=0`. Also the clipper threshold.
+    /// Output ceiling, dBFS (dBTP with `true_peak`), `-3..=0`. The clipper threshold sits
+    /// [`clip_offset_db`] above it.
     pub ceiling_db: f32,
     /// Output trim after the limiter, dB, `-12..=0`.
     pub out_trim_db: f32,
@@ -111,6 +135,9 @@ pub struct EngineParams {
     pub clip_detail: f32,
     /// Clip symmetry, percent, `-100..=100`, `0` is symmetric.
     pub clip_symmetry: f32,
+    /// BALANCE (CLIP ↔ LIM), percent, `0..=100`: the share of Push the clipper takes. See
+    /// [`clip_offset_db`].
+    pub balance: f32,
 
     /// Limiter stage on. Diagnostic only, like [`EngineParams::sat_on`]; the TP safety stage
     /// holds the ceiling either way.
@@ -158,6 +185,7 @@ impl Default for EngineParams {
             clip_shape: 75.0,
             clip_detail: 100.0,
             clip_symmetry: 0.0,
+            balance: DEFAULT_BALANCE,
             lim_on: true,
             lim_lookahead_ms: 1.5,
             lim_release_ms: 80.0,
@@ -192,5 +220,15 @@ mod tests {
         assert_eq!(X1.effective_factor(48_000.0, true), 16);
         assert_eq!(X4.effective_factor(96_000.0, true), 8);
         assert_eq!(X8.effective_factor(384_000.0, false), 1);
+    }
+
+    #[test]
+    fn clip_offset_follows_push_and_balance() {
+        assert_eq!(clip_offset_db(14.0, 100.0), 0.0);
+        assert!((clip_offset_db(14.0, 70.0) - 4.2).abs() < 1e-5);
+        assert_eq!(clip_offset_db(30.0, 0.0), MAX_CLIP_OFFSET_DB);
+        assert_eq!(clip_offset_db(-3.0, 50.0), 0.0);
+        assert_eq!(clip_offset_db(f32::NAN, 50.0), 0.0);
+        assert_eq!(clip_offset_db(10.0, 150.0), 0.0);
     }
 }

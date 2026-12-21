@@ -41,6 +41,7 @@ pub const FACTORY: &[FactoryPreset] = &[
         target_lufs: -3.0,
         values: &[
             ("push", 17.0),
+            ("balance", 100.0),
             ("sat_amt", 45.0),
             ("clip_shape", 90.0),
             ("clip_detail", 85.0),
@@ -52,6 +53,7 @@ pub const FACTORY: &[FactoryPreset] = &[
         target_lufs: -6.0,
         values: &[
             ("push", 10.0),
+            ("balance", 80.0),
             ("sat_amt", 15.0),
             ("sat_tilt", 3.0),
             ("clip_shape", 55.0),
@@ -87,6 +89,7 @@ pub const FACTORY: &[FactoryPreset] = &[
         target_lufs: -9.0,
         values: &[
             ("push", 6.0),
+            ("balance", 85.0),
             ("sat_amt", 10.0),
             ("clip_shape", 40.0),
             ("clip_detail", 100.0),
@@ -136,6 +139,7 @@ impl EngineParams {
             "clip_shape" => self.clip_shape = value,
             "clip_detail" => self.clip_detail = value,
             "clip_sym" => self.clip_symmetry = value,
+            "balance" => self.balance = value,
             "lim_look" => self.lim_lookahead_ms = value,
             "lim_rel" => self.lim_release_ms = value,
             "auto_rel" => self.auto_release = on,

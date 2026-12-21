@@ -207,6 +207,16 @@ impl Sim {
     fn chunk(&mut self, host: &DemoHost, len: u32) {
         use std::f32::consts::TAU;
         let curve = curve_params(host);
+        // BALANCE lifts the clipper threshold above the ceiling; the limiter does the rest.
+        let offset = rozkurwiator_dsp::params::clip_offset_db(
+            host.plain(ParamId::Push),
+            host.plain(ParamId::Balance),
+        );
+        let clip_curve = rozkurwiator_ui::curve::CurveParams {
+            ceiling_db: curve.ceiling_db + offset,
+            ..curve
+        };
+        self.meters.clip_offset_db = offset;
         let transfer = rozkurwiator_ui::curve::Transfer::default();
         let ceil = lin(host.plain(ParamId::Ceiling));
         let push = lin(host.plain(ParamId::Push));
@@ -252,7 +262,7 @@ impl Sim {
                 self.det += a_det * (x - self.det);
                 let low = self.det;
                 let high = x - low;
-                x = (transfer.clipper)(low + (1.0 - detail) * high, &curve) + detail * high;
+                x = (transfer.clipper)(low + (1.0 - detail) * high, &clip_curve) + detail * high;
             }
             let post = x.abs();
             if lim_on {
