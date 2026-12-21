@@ -1090,11 +1090,11 @@ impl EditorUi {
             Tab::Curve => {
                 let params = CurveParams {
                     ceiling_db,
-                    sat_on: plain(ParamId::SatOn) >= 0.5,
+                    sat_on: true,
                     sat_amount: plain(ParamId::SatAmt),
                     sat_character: plain(ParamId::SatChar),
                     sat_mix: plain(ParamId::SatMix),
-                    clip_on: plain(ParamId::ClipOn) >= 0.5,
+                    clip_on: true,
                     clip_shape: plain(ParamId::ClipShape),
                     clip_symmetry: plain(ParamId::ClipSym),
                     // The clipper threshold sits at the ceiling until a threshold offset
@@ -1300,6 +1300,19 @@ impl EditorUi {
         for (i, (label, value)) in rows.iter().enumerate() {
             let y = 110.0 + i as f32 * 14.0;
             draw.text(x, y + 3.0, label, 8.0, theme::DIM);
+            if *label == "TRUE PEAK" {
+                let resp =
+                    self.interact(ui, draw, "tp-row", (x, y, right - x, 14.0), Sense::hover());
+                if resp.hovered() {
+                    self.hint = Some((
+                        "TRUE PEAK".to_owned(),
+                        format!(
+                            "Highest output true peak since RESET. TP safety backstop: {:.2} dB max reduction (normally 0).",
+                            r.safety_gr_db
+                        ),
+                    ));
+                }
+            }
             if i == 0 {
                 let text = format!("{target}");
                 let w = draw.text_width(&text, 8.0) + 22.0;
@@ -1396,52 +1409,18 @@ impl EditorUi {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn module_header(
-        &mut self,
-        ui: &Ui,
-        draw: &Draw,
-        host: &mut dyn ParamHost,
-        x: f32,
-        w: f32,
-        power: ParamId,
-        now: f64,
-    ) -> bool {
-        let spec = power.spec();
-        let on = ParamId::is_on(host.normalized(power));
+    /// A module panel with its title strip. Modules have no on/off switch (#9): the chain
+    /// always runs, and each module's knobs set how much it does.
+    fn module_header(draw: &Draw, x: f32, w: f32, title: &str) {
         Self::panel(draw, x, 472.0, w, 178.0);
         draw.fill(x + 2.0, 474.0, w - 4.0, 22.0, theme::EDGE);
         draw.fill(x + 2.0, 474.0, w - 4.0, 20.0, theme::STRIP);
-        let r = self.interact(
-            ui,
-            draw,
-            spec.key,
-            (x + 8.0, 478.0, 12.0, 12.0),
-            Sense::click(),
-        );
-        draw.boxed(
-            x + 8.0,
-            478.0,
-            12.0,
-            12.0,
-            2.0,
-            theme::EDGE,
-            if on { spec.color } else { theme::BTN },
-        );
-        draw.text(x + 26.0, 480.0, spec.label, 8.0, theme::MODULE_NAME);
-        if r.hovered() {
-            self.hint = Some((format!("{} ON/OFF", spec.label), spec.hint.to_owned()));
-            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-        }
-        if r.clicked() {
-            self.toggle_param(host, power, now);
-        }
-        on
+        draw.text(x + 10.0, 480.0, title, 8.0, theme::MODULE_NAME);
     }
 
     fn modules(&mut self, ui: &Ui, draw: &Draw, host: &mut dyn ParamHost, now: f64) {
         // Saturation: 3 × 2 grid, 123.67-px cells, 4-px column gap, 8-px row gap.
-        let sat_on = self.module_header(ui, draw, host, 10.0, 399.0, ParamId::SatOn, now);
+        Self::module_header(draw, 10.0, 399.0, "SATURATION");
         let cell = 371.0 / 3.0;
         let col = |x0: f32, i: usize| x0 + i as f32 * (cell + 4.0) + cell / 2.0;
         let ms = ParamId::is_on(host.normalized(ParamId::Ms));
@@ -1455,7 +1434,7 @@ impl EditorUi {
         .into_iter()
         .enumerate()
         {
-            let dim = !sat_on || (id == ParamId::SatSide && !ms);
+            let dim = id == ParamId::SatSide && !ms;
             let y = 504.0 + (i / 3) as f32 * 72.0;
             self.knob(
                 ui,
@@ -1469,18 +1448,17 @@ impl EditorUi {
                 now,
             );
         }
-        self.dimmed_toggle(
+        self.toggle(
             ui,
             draw,
             host,
             ParamId::Ms,
             (277.0, 598.0, 120.0, 20.0),
-            !sat_on,
             now,
         );
 
         // Detail clipper: three medium knobs, centred vertically.
-        let clip_on = self.module_header(ui, draw, host, 417.0, 399.0, ParamId::ClipOn, now);
+        Self::module_header(draw, 417.0, 399.0, "DETAIL CLIPPER");
         for (i, id) in [ParamId::ClipShape, ParamId::ClipDetail, ParamId::ClipSym]
             .into_iter()
             .enumerate()
@@ -1493,13 +1471,13 @@ impl EditorUi {
                 KnobSize::Medium,
                 col(427.0, i),
                 534.0,
-                !clip_on,
+                false,
                 now,
             );
         }
 
         // Limiter: 2 × 2 grid of 121-px cells.
-        let lim_on = self.module_header(ui, draw, host, 824.0, 266.0, ParamId::LimOn, now);
+        Self::module_header(draw, 824.0, 266.0, "LIMITER");
         let lcol = |i: usize| 834.0 + i as f32 * 125.0 + 60.5;
         self.knob(
             ui,
@@ -1509,7 +1487,7 @@ impl EditorUi {
             KnobSize::Small,
             lcol(0),
             504.0,
-            !lim_on,
+            false,
             now,
         );
         self.knob(
@@ -1520,7 +1498,7 @@ impl EditorUi {
             KnobSize::Small,
             lcol(1),
             504.0,
-            !lim_on,
+            false,
             now,
         );
         self.knob(
@@ -1531,52 +1509,25 @@ impl EditorUi {
             KnobSize::Small,
             lcol(0),
             576.0,
-            !lim_on,
+            false,
             now,
         );
-        self.dimmed_toggle(
+        self.toggle(
             ui,
             draw,
             host,
             ParamId::AutoRel,
             (961.0, 586.0, 117.0, 20.0),
-            !lim_on,
             now,
         );
-        self.dimmed_toggle(
+        self.toggle(
             ui,
             draw,
             host,
             ParamId::TruePeak,
             (961.0, 610.0, 117.0, 20.0),
-            !lim_on,
             now,
         );
-    }
-
-    /// A toggle inside a module that may be switched off (drawn at 40% opacity).
-    #[allow(clippy::too_many_arguments)]
-    fn dimmed_toggle(
-        &mut self,
-        ui: &Ui,
-        draw: &Draw,
-        host: &mut dyn ParamHost,
-        id: ParamId,
-        rect: (f32, f32, f32, f32),
-        dim: bool,
-        now: f64,
-    ) {
-        if dim {
-            let mut p = draw.painter.clone();
-            p.multiply_opacity(0.4);
-            let d = Draw {
-                painter: &p,
-                px: draw.px,
-            };
-            self.toggle(ui, &d, host, id, rect, now);
-        } else {
-            self.toggle(ui, draw, host, id, rect, now);
-        }
     }
 
     fn footer(

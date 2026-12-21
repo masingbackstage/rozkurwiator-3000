@@ -214,7 +214,7 @@ impl Sim {
         let a_det = 1.0 - (-TAU * 1500.0 / FS).exp();
         let a_rel = 1.0 - (-1.0 / (host.plain(ParamId::LimRel) / 1000.0 * FS)).exp();
         let trim = lin(host.plain(ParamId::OutTrim));
-        let (clip_on, lim_on) = (host.on(ParamId::ClipOn), host.on(ParamId::LimOn));
+        let (clip_on, lim_on) = (true, true);
 
         let (mut in_pk, mut out_pk, mut pre_pk, mut post_pk, mut push_pk, mut min_g) =
             (0f32, 0f32, 0f32, 0f32, 0f32, 1f32);
@@ -388,11 +388,11 @@ impl Sim {
 fn curve_params(host: &DemoHost) -> rozkurwiator_ui::curve::CurveParams {
     rozkurwiator_ui::curve::CurveParams {
         ceiling_db: host.plain(ParamId::Ceiling),
-        sat_on: host.on(ParamId::SatOn),
+        sat_on: true,
         sat_amount: host.plain(ParamId::SatAmt),
         sat_character: host.plain(ParamId::SatChar),
         sat_mix: host.plain(ParamId::SatMix),
-        clip_on: host.on(ParamId::ClipOn),
+        clip_on: true,
         clip_shape: host.plain(ParamId::ClipShape),
         clip_symmetry: host.plain(ParamId::ClipSym),
         clip_offset_db: 0.0,

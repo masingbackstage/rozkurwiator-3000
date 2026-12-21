@@ -1,7 +1,8 @@
 //! Host parameters and persisted editor state.
 //!
 //! Parameter IDs are stable forever: renaming one breaks every saved project and automation
-//! lane. Add new parameters with new IDs; never reuse or change existing ones.
+//! lane. Add new parameters with new IDs; never reuse or change existing ones. Retired IDs are
+//! listed in [`RETIRED_IDS`] and dropped from saved state before it loads.
 //!
 //! Ranges, defaults and units follow `design/ui-mockup.html`.
 
@@ -93,6 +94,14 @@ pub struct EditorSize {
     pub height: u32,
 }
 
+/// Parameter IDs of earlier versions that no longer exist. Never reuse them.
+///
+/// - `sat_on`, `clip_on`, `lim_on`: module switches, removed in #9 (the chain always runs).
+///
+/// nice-plug skips unknown IDs in saved state anyway (with a warning in debug builds);
+/// `Plugin::filter_state` removes these first so old alpha projects load silently.
+pub const RETIRED_IDS: &[&str] = &["sat_on", "clip_on", "lim_on"];
+
 /// All host parameters plus persisted non-parameter state.
 ///
 /// The persisted fields are only touched by the GUI and by state save/load; the audio thread
@@ -111,9 +120,6 @@ pub struct RkParams {
     pub out_trim: FloatParam,
 
     // Saturation
-    /// Saturation on/off.
-    #[id = "sat_on"]
-    pub sat_on: BoolParam,
     /// Saturation drive.
     #[id = "sat_amt"]
     pub sat_amt: FloatParam,
@@ -134,9 +140,6 @@ pub struct RkParams {
     pub ms: BoolParam,
 
     // Detail clipper
-    /// Clipper on/off.
-    #[id = "clip_on"]
-    pub clip_on: BoolParam,
     /// Clip shape.
     #[id = "clip_shape"]
     pub clip_shape: FloatParam,
@@ -148,9 +151,6 @@ pub struct RkParams {
     pub clip_sym: FloatParam,
 
     // Limiter
-    /// Limiter on/off.
-    #[id = "lim_on"]
-    pub lim_on: BoolParam,
     /// Limiter lookahead.
     #[id = "lim_look"]
     pub lim_look: FloatParam,
@@ -243,7 +243,6 @@ impl Default for RkParams {
             ceiling: float("Ceiling", -0.1, linear(-3.0, 0.0), DB, 1, false),
             out_trim: float("Out Trim", 0.0, linear(-12.0, 0.0), DB, 1, false),
 
-            sat_on: BoolParam::new("Saturation", true),
             sat_amt: float("Sat Drive", 30.0, linear(0.0, 100.0), PCT, 0, false),
             sat_tilt: float("Sat Tilt", 2.0, linear(0.0, 6.0), DB, 1, false),
             sat_char: float("Sat Even/Odd", 20.0, linear(0.0, 100.0), PCT, 0, false),
@@ -251,12 +250,10 @@ impl Default for RkParams {
             sat_side: float("Sat Side Drive", 0.0, linear(-12.0, 12.0), DB, 1, true),
             ms: BoolParam::new("Sat M/S", false),
 
-            clip_on: BoolParam::new("Clipper", true),
             clip_shape: float("Clip Shape", 75.0, linear(0.0, 100.0), PCT, 0, false),
             clip_detail: float("Clip Detail", 100.0, linear(0.0, 100.0), PCT, 0, false),
             clip_sym: float("Clip Symmetry", 0.0, linear(-100.0, 100.0), PCT, 0, true),
 
-            lim_on: BoolParam::new("Limiter", true),
             lim_look: float("Lim Lookahead", 1.5, linear(0.5, 5.0), MS, 1, false),
             lim_rel: float("Lim Release", 80.0, release_range(), MS, 0, false),
             auto_rel: BoolParam::new("Lim Auto Release", true),
@@ -287,23 +284,23 @@ impl RkParams {
             push_db: self.push.value(),
             ceiling_db: self.ceiling.value(),
             out_trim_db: self.out_trim.value(),
-            sat_on: self.sat_on.value(),
             sat_amount: self.sat_amt.value(),
             sat_tilt_db: self.sat_tilt.value(),
             sat_character: self.sat_char.value(),
             sat_mix: self.sat_mix.value(),
             sat_side_db: self.sat_side.value(),
             mid_side: self.ms.value(),
-            clip_on: self.clip_on.value(),
+            sat_on: true,
             clip_shape: self.clip_shape.value(),
             clip_detail: self.clip_detail.value(),
             clip_symmetry: self.clip_sym.value(),
-            lim_on: self.lim_on.value(),
+            clip_on: true,
             lim_lookahead_ms: self.lim_look.value(),
             lim_release_ms: self.lim_rel.value(),
             auto_release: self.auto_rel.value(),
             lim_link: self.lim_link.value(),
             true_peak: self.true_peak.value(),
+            lim_on: true,
             oversampling: self.oversampling.value().into(),
             offline16: self.offline16.value(),
             dither: self.dither.value().into(),
@@ -323,18 +320,15 @@ mod tests {
         "push",
         "ceiling",
         "out_trim",
-        "sat_on",
         "sat_amt",
         "sat_tilt",
         "sat_char",
         "sat_mix",
         "sat_side",
         "ms",
-        "clip_on",
         "clip_shape",
         "clip_detail",
         "clip_sym",
-        "lim_on",
         "lim_look",
         "lim_rel",
         "auto_rel",

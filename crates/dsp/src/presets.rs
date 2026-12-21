@@ -117,8 +117,9 @@ pub fn find(name: &str) -> Option<&'static FactoryPreset> {
 }
 
 impl EngineParams {
-    /// Sets one parameter from its plain value. Returns `false` for an unknown key. Toggles
-    /// are on at `≥ 0.5`; choices take the index.
+    /// Sets one parameter from its plain value. Returns `false` for an unknown key (including
+    /// the retired module switches `sat_on`, `clip_on` and `lim_on`). Toggles are on at
+    /// `≥ 0.5`; choices take the index.
     pub fn set_plain(&mut self, key: &str, value: f32) -> bool {
         let on = value >= 0.5;
         let index = value.round().max(0.0) as usize;
@@ -126,18 +127,15 @@ impl EngineParams {
             "push" => self.push_db = value,
             "ceiling" => self.ceiling_db = value,
             "out_trim" => self.out_trim_db = value,
-            "sat_on" => self.sat_on = on,
             "sat_amt" => self.sat_amount = value,
             "sat_tilt" => self.sat_tilt_db = value,
             "sat_char" => self.sat_character = value,
             "sat_mix" => self.sat_mix = value,
             "sat_side" => self.sat_side_db = value,
             "ms" => self.mid_side = on,
-            "clip_on" => self.clip_on = on,
             "clip_shape" => self.clip_shape = value,
             "clip_detail" => self.clip_detail = value,
             "clip_sym" => self.clip_symmetry = value,
-            "lim_on" => self.lim_on = on,
             "lim_look" => self.lim_lookahead_ms = value,
             "lim_rel" => self.lim_release_ms = value,
             "auto_rel" => self.auto_release = on,
@@ -188,5 +186,8 @@ mod tests {
         assert!(q.set_plain("dither", 3.0));
         assert_eq!(q.dither, DitherMode::Shaped16);
         assert!(!q.set_plain("nope", 1.0));
+        // Retired module switches (#9) are unknown keys: the chain always runs.
+        assert!(!q.set_plain("lim_on", 0.0));
+        assert!(q.lim_on);
     }
 }

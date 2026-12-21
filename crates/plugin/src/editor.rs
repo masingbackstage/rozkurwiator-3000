@@ -55,10 +55,6 @@ macro_rules! with_param {
                 let $p = &params.out_trim;
                 $body
             }
-            ParamId::SatOn => {
-                let $p = &params.sat_on;
-                $body
-            }
             ParamId::SatAmt => {
                 let $p = &params.sat_amt;
                 $body
@@ -83,10 +79,6 @@ macro_rules! with_param {
                 let $p = &params.ms;
                 $body
             }
-            ParamId::ClipOn => {
-                let $p = &params.clip_on;
-                $body
-            }
             ParamId::ClipShape => {
                 let $p = &params.clip_shape;
                 $body
@@ -97,10 +89,6 @@ macro_rules! with_param {
             }
             ParamId::ClipSym => {
                 let $p = &params.clip_sym;
-                $body
-            }
-            ParamId::LimOn => {
-                let $p = &params.lim_on;
                 $body
             }
             ParamId::LimLook => {

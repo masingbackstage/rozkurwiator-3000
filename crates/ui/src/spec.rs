@@ -17,18 +17,15 @@ pub enum ParamId {
     Push,
     Ceiling,
     OutTrim,
-    SatOn,
     SatAmt,
     SatTilt,
     SatChar,
     SatMix,
     SatSide,
     Ms,
-    ClipOn,
     ClipShape,
     ClipDetail,
     ClipSym,
-    LimOn,
     LimLook,
     LimRel,
     AutoRel,
@@ -43,7 +40,7 @@ pub enum ParamId {
 }
 
 /// Number of parameters.
-pub const PARAM_COUNT: usize = 26;
+pub const PARAM_COUNT: usize = 23;
 
 /// How a normalized value maps to the plain value of a float parameter.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -147,20 +144,12 @@ static SPECS: [ParamSpec; PARAM_COUNT] = [
         hint: "Output level after the limiter.",
     },
     ParamSpec {
-        key: "sat_on",
-        label: "SATURATION",
-        kind: Kind::Toggle,
-        default: 1.0,
-        color: theme::SAT,
-        hint: "Turns saturation on or off.",
-    },
-    ParamSpec {
         key: "sat_amt",
         label: "DRIVE",
         kind: float(0.0, 100.0, "%", 0, false, false),
         default: 30.0,
         color: theme::SAT,
-        hint: "Saturation amount. Rounds off the first 1-2 dB of peaks before the clipper.",
+        hint: "Saturation amount. Rounds off the first 1-2 dB of peaks before the clipper. 0% leaves the signal untouched.",
     },
     ParamSpec {
         key: "sat_tilt",
@@ -203,14 +192,6 @@ static SPECS: [ParamSpec; PARAM_COUNT] = [
         hint: "Saturates mid and side separately.",
     },
     ParamSpec {
-        key: "clip_on",
-        label: "DETAIL CLIPPER",
-        kind: Kind::Toggle,
-        default: 1.0,
-        color: theme::CLIP,
-        hint: "Turns the clipper on or off.",
-    },
-    ParamSpec {
         key: "clip_shape",
         label: "SHAPE",
         kind: float(0.0, 100.0, "%", 0, false, false),
@@ -233,14 +214,6 @@ static SPECS: [ParamSpec; PARAM_COUNT] = [
         default: 0.0,
         color: theme::CLIP,
         hint: "Asymmetric clipping adds even harmonics. 0% is symmetric.",
-    },
-    ParamSpec {
-        key: "lim_on",
-        label: "LIMITER",
-        kind: Kind::Toggle,
-        default: 1.0,
-        color: theme::LIM,
-        hint: "Turns the limiter on or off. The ceiling still holds.",
     },
     ParamSpec {
         key: "lim_look",
@@ -347,18 +320,15 @@ impl ParamId {
         ParamId::Push,
         ParamId::Ceiling,
         ParamId::OutTrim,
-        ParamId::SatOn,
         ParamId::SatAmt,
         ParamId::SatTilt,
         ParamId::SatChar,
         ParamId::SatMix,
         ParamId::SatSide,
         ParamId::Ms,
-        ParamId::ClipOn,
         ParamId::ClipShape,
         ParamId::ClipDetail,
         ParamId::ClipSym,
-        ParamId::LimOn,
         ParamId::LimLook,
         ParamId::LimRel,
         ParamId::AutoRel,
@@ -550,7 +520,7 @@ mod tests {
         assert_eq!(os.unnormalize(0.34), 1.0);
         assert_eq!(os.format(2.0 / 3.0), "4x");
         assert_eq!(ParamId::Ms.default_normalized(), 0.0);
-        assert_eq!(ParamId::SatOn.default_normalized(), 1.0);
+        assert_eq!(ParamId::TruePeak.default_normalized(), 1.0);
     }
 
     #[test]

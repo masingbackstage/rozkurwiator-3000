@@ -131,7 +131,8 @@ struct ParamArgs {
     /// Output trim, dB, -12 to 0.
     #[arg(long, allow_negative_numbers = true)]
     out_trim: Option<f32>,
-    /// Saturation on or off.
+    /// Diagnostic: saturation stage on or off. The plugin has no module switches; this is for
+    /// measurements (the stage keeps its latency).
     #[arg(long)]
     sat: Option<Switch>,
     /// Saturation drive, %, 0 to 100.
@@ -152,7 +153,7 @@ struct ParamArgs {
     /// Saturate mid and side separately.
     #[arg(long)]
     ms: Option<Switch>,
-    /// Clipper on or off.
+    /// Diagnostic: clipper stage on or off (not a plugin parameter).
     #[arg(long)]
     clip: Option<Switch>,
     /// Clipper shape (0 soft to 100 hard), %.
@@ -164,7 +165,8 @@ struct ParamArgs {
     /// Clipper symmetry, %, -100 to 100.
     #[arg(long, allow_negative_numbers = true)]
     clip_sym: Option<f32>,
-    /// Limiter on or off (the ceiling holds either way).
+    /// Diagnostic: limiter stage on or off (not a plugin parameter; TP safety still holds the
+    /// ceiling).
     #[arg(long)]
     lim: Option<Switch>,
     /// Limiter lookahead, ms, 0.5 to 5.
@@ -194,13 +196,13 @@ struct ParamArgs {
     /// Output only the difference the processing makes.
     #[arg(long)]
     delta: bool,
-    /// Disable saturation (same as --sat off).
+    /// Diagnostic: disable saturation (same as --sat off).
     #[arg(long)]
     no_sat: bool,
-    /// Disable the clipper (same as --clip off).
+    /// Diagnostic: disable the clipper (same as --clip off).
     #[arg(long)]
     no_clip: bool,
-    /// Disable the limiter (same as --lim off).
+    /// Diagnostic: disable the limiter (same as --lim off).
     #[arg(long)]
     no_lim: bool,
 }

@@ -87,7 +87,8 @@ pub struct EngineParams {
     /// Output trim after the limiter, dB, `-12..=0`.
     pub out_trim_db: f32,
 
-    /// Saturation module on.
+    /// Saturation stage on. Diagnostic only (CLI `--no-sat`, tests): the plugin has no module
+    /// switches and always runs the whole chain. Off, the stage still delays by its latency.
     pub sat_on: bool,
     /// Saturation drive, percent, `0..=100`.
     pub sat_amount: f32,
@@ -102,7 +103,7 @@ pub struct EngineParams {
     /// Saturate mid and side separately.
     pub mid_side: bool,
 
-    /// Detail clipper module on.
+    /// Detail clipper stage on. Diagnostic only, like [`EngineParams::sat_on`].
     pub clip_on: bool,
     /// Clip curve, percent, `0` smoothest to `100` hard clip.
     pub clip_shape: f32,
@@ -111,7 +112,8 @@ pub struct EngineParams {
     /// Clip symmetry, percent, `-100..=100`, `0` is symmetric.
     pub clip_symmetry: f32,
 
-    /// Limiter module on. The ceiling holds either way.
+    /// Limiter stage on. Diagnostic only, like [`EngineParams::sat_on`]; the TP safety stage
+    /// holds the ceiling either way.
     pub lim_on: bool,
     /// Limiter lookahead, ms, `0.5..=5`.
     pub lim_lookahead_ms: f32,

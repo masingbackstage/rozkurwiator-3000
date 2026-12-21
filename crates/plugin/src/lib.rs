@@ -99,6 +99,14 @@ impl Plugin for Rozkurwiator {
         self.params.clone()
     }
 
+    fn filter_state(state: &mut PluginState) {
+        // Old alpha state: drop parameters that no longer exist (nice-plug would skip them
+        // too, with a debug warning).
+        state
+            .params
+            .retain(|id, _| !params::RETIRED_IDS.contains(&id.as_str()));
+    }
+
     fn task_executor(&mut self) -> TaskExecutor<Self> {
         let worker = self.shape_worker.clone();
         Box::new(move |task| match task {
@@ -246,6 +254,45 @@ impl Vst3Plugin for Rozkurwiator {
         Vst3SubCategory::Dynamics,
         Vst3SubCategory::Mastering,
     ];
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use nice_plug::plugin::ParamValue;
+
+    use super::*;
+
+    /// State saved by an alpha build (module switches, all off) loads: the retired IDs are
+    /// dropped before nice-plug sees them and every remaining ID is a parameter.
+    #[test]
+    fn old_alpha_state_loads() {
+        let mut state = PluginState {
+            version: "0.1.0".into(),
+            params: BTreeMap::from([
+                ("push".to_owned(), ParamValue::F32(12.0)),
+                ("sat_on".to_owned(), ParamValue::Bool(false)),
+                ("clip_on".to_owned(), ParamValue::Bool(false)),
+                ("lim_on".to_owned(), ParamValue::Bool(false)),
+                ("true_peak".to_owned(), ParamValue::Bool(true)),
+            ]),
+            fields: BTreeMap::new(),
+        };
+        Rozkurwiator::filter_state(&mut state);
+        let params = RkParams::default();
+        let ids: Vec<String> = params
+            .param_map()
+            .into_iter()
+            .map(|(id, _, _)| id)
+            .collect();
+        let kept: Vec<&str> = state.params.keys().map(String::as_str).collect();
+        assert_eq!(kept, ["push", "true_peak"]);
+        assert!(kept.iter().all(|k| ids.iter().any(|id| id == k)));
+        for retired in params::RETIRED_IDS {
+            assert!(!ids.iter().any(|id| id == retired), "{retired} is retired");
+        }
+    }
 }
 
 nice_export_clap!(Rozkurwiator);

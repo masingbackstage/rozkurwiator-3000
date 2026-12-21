@@ -9,7 +9,7 @@
 //!   last 100 ms provides the part before the trigger.
 //!
 //! - Loudness (output, momentary / short-term / integrated), true peak and safety-clamp count
-//!   since the last RESET, matched-bypass state: latest values in atomics. Loudness and true
+//!   since the last RESET, TP safety gain reduction since the last RESET, matched-bypass state: latest values in atomics. Loudness and true
 //!   peak measure the processed signal whatever is monitored (delta, bypass, matched
 //!   comparison), so PLR and integrated survive auditioning; the OUT peak bar, history and
 //!   scope show what is heard.
@@ -65,6 +65,8 @@ struct Shared {
     true_peak: AtomicF32,
     /// Safety clamp hits since the last reset.
     clamp_count: AtomicU32,
+    /// TP safety gain reduction since the last reset, dB.
+    safety_gr: AtomicF32,
     /// Matched-bypass attenuation, dB, and whether a comparison runs.
     match_gain_db: AtomicF32,
     comparing: AtomicBool,
@@ -104,6 +106,7 @@ pub fn channel(params: Arc<RkParams>) -> (AudioTelemetry, GuiTelemetry) {
         integrated: AtomicF32::new(NO_VALUE),
         true_peak: AtomicF32::new(NO_VALUE),
         clamp_count: AtomicU32::new(0),
+        safety_gr: AtomicF32::new(0.0),
         match_gain_db: AtomicF32::new(0.0),
         comparing: AtomicBool::new(false),
         sample_rate: AtomicF32::new(0.0),
@@ -127,6 +130,7 @@ pub fn channel(params: Arc<RkParams>) -> (AudioTelemetry, GuiTelemetry) {
             was_open: false,
             true_peak: 0.0,
             clamps: 0,
+            safety_gr: 0.0,
             capture,
         },
         GuiTelemetry {
@@ -329,6 +333,8 @@ pub struct AudioTelemetry {
     true_peak: f32,
     /// Safety clamp hits since the last reset.
     clamps: u32,
+    /// TP safety gain reduction since the last reset, dB.
+    safety_gr: f32,
     capture: LearnCapture,
 }
 
@@ -368,9 +374,11 @@ impl AudioTelemetry {
     pub fn reset_meters(&mut self) {
         self.true_peak = 0.0;
         self.clamps = 0;
+        self.safety_gr = 0.0;
         let s = &self.shared;
         s.true_peak.store(NO_VALUE, Ordering::Relaxed);
         s.clamp_count.store(0, Ordering::Relaxed);
+        s.safety_gr.store(0.0, Ordering::Relaxed);
         s.integrated.store(NO_VALUE, Ordering::Relaxed);
     }
 
@@ -419,6 +427,8 @@ impl AudioTelemetry {
         }
         self.clamps = self.clamps.saturating_add(meter.clamp_count);
         s.clamp_count.store(self.clamps, Ordering::Relaxed);
+        self.safety_gr = self.safety_gr.max(meter.safety_gr_db);
+        s.safety_gr.store(self.safety_gr, Ordering::Relaxed);
         s.match_gain_db
             .store(meter.match_gain_db, Ordering::Relaxed);
         s.comparing.store(meter.comparing, Ordering::Relaxed);
@@ -511,6 +521,7 @@ impl TelemetrySource for GuiTelemetry {
             integrated_lufs: s.integrated.load(Ordering::Relaxed),
             true_peak_db: s.true_peak.load(Ordering::Relaxed),
             clamp_count: s.clamp_count.load(Ordering::Relaxed),
+            safety_gr_db: s.safety_gr.load(Ordering::Relaxed),
             match_gain_db: s.match_gain_db.load(Ordering::Relaxed),
             comparing: s.comparing.load(Ordering::Relaxed),
         }
@@ -857,9 +868,11 @@ mod tests {
         m.out_true_peak = [0.5, 0.25];
         m.out_loudness.integrated = -9.0;
         m.clamp_count = 2;
+        m.safety_gr_db = 0.5;
         let x = [0.0; 4];
         audio.publish(&x, &x, &x, &x, &m, false);
         m.out_true_peak = [0.1, 0.1];
+        m.safety_gr_db = 0.1;
         audio.publish(&x, &x, &x, &x, &m, false);
         let r = gui.read_meters();
         assert!(
@@ -868,9 +881,11 @@ mod tests {
         );
         assert_eq!(r.integrated_lufs, -9.0);
         assert_eq!(r.clamp_count, 4);
+        assert_eq!(r.safety_gr_db, 0.5, "max since reset");
         audio.reset_meters();
         let r = gui.read_meters();
         assert!(r.true_peak_db.is_nan());
         assert_eq!(r.clamp_count, 0);
+        assert_eq!(r.safety_gr_db, 0.0);
     }
 }
