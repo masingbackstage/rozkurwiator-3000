@@ -1843,7 +1843,6 @@ fn apply_edit(host: &mut dyn ParamHost, edit: &Edit, redo: bool) {
     }
 }
 
-/// Wheel notches this frame: positive is up. Pixel deltas count 50 px per notch.
 /// Knob value after a vertical drag of `dy` mockup pixels (down is positive). A full turn
 /// takes 260 px on the large knob, 180 px on the others and 1000 px with Shift.
 fn knob_drag(value: f32, dy: f32, size: KnobSize, fine: bool) -> f32 {
@@ -1863,20 +1862,38 @@ fn knob_wheel(value: f32, steps: f32, fine: bool) -> f32 {
     (value + steps * step).clamp(0.0, 1.0)
 }
 
+/// Wheel notches in one egui event: positive turns a knob up. Pixel deltas count 50 px per
+/// notch; line and page deltas count one notch per event whatever their size (high-resolution
+/// wheels and Windows precision touchpads send fractions of a line).
+///
+/// egui's `MouseWheel::delta` says how the *content* moves: `y > 0` moves it down, which is
+/// what scrolling up does. So wheel up is `y > 0` and maps to a positive step, no sign flip.
+/// The whole path to egui keeps that convention (checked in baseview 0.4.2 and
+/// egui-baseview 0.9.0, the versions nice-plug-egui 0.6.0 uses):
+/// - X11: button 4 (wheel up) becomes `ScrollDelta::Lines { y: 1.0 }`, button 5 `y: -1.0`.
+///   Touchpads arrive the same way (baseview reads core button events, not XI2 smooth
+///   scrolling).
+/// - Windows: `WM_MOUSEWHEEL`'s delta is positive when the wheel turns away from the user and
+///   becomes `Lines { y: delta / WHEEL_DELTA }` unchanged.
+/// - egui-baseview passes `y` through as `MouseWheelUnit::Line` (pixel deltas, macOS only, as
+///   `Point`); it flips only `x`, and only on macOS. egui keeps raw events unchanged in
+///   `InputState::events`.
+fn wheel_event_steps(event: &Event) -> f32 {
+    match event {
+        Event::MouseWheel { unit, delta, .. } => match unit {
+            egui::MouseWheelUnit::Point => delta.y / 50.0,
+            _ if delta.y > 0.0 => 1.0,
+            _ if delta.y < 0.0 => -1.0,
+            _ => 0.0,
+        },
+        _ => 0.0,
+    }
+}
+
+/// Wheel notches this frame over all events: positive is up.
 fn wheel_steps(ui: &Ui) -> f32 {
-    ui.input(|i| {
-        i.events
-            .iter()
-            .map(|e| match e {
-                Event::MouseWheel { unit, delta, .. } => match unit {
-                    egui::MouseWheelUnit::Point => -delta.y / 50.0,
-                    _ => -delta.y.signum(),
-                },
-                _ => 0.0,
-            })
-            .sum::<f32>()
-    })
-    .round()
+    ui.input(|i| i.events.iter().map(wheel_event_steps).sum::<f32>())
+        .round()
 }
 
 /// Draws one meter column inside a track: `fill_rows` lit rows from the bottom (peak meters,
@@ -1942,6 +1959,31 @@ mod tests {
         assert!((knob_wheel(0.5, 1.0, true) - 0.505).abs() < 1e-6);
         assert_eq!(knob_wheel(0.99, 3.0, false), 1.0);
         assert_eq!(knob_wheel(0.01, -3.0, false), 0.0);
+    }
+
+    /// Wheel up (content moves down, `delta.y > 0`) turns the knob up (#10).
+    #[test]
+    fn wheel_up_turns_knobs_up() {
+        let wheel = |unit, y: f32| Event::MouseWheel {
+            unit,
+            delta: vec2(0.0, y),
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Unknown,
+            modifiers: Modifiers::NONE,
+        };
+        use egui::MouseWheelUnit::{Line, Page, Point};
+        assert_eq!(wheel_event_steps(&wheel(Line, 1.0)), 1.0);
+        assert_eq!(wheel_event_steps(&wheel(Line, -1.0)), -1.0);
+        // Fractional lines (high-resolution wheels) still count one notch.
+        assert_eq!(wheel_event_steps(&wheel(Line, 0.25)), 1.0);
+        assert_eq!(wheel_event_steps(&wheel(Page, -1.0)), -1.0);
+        assert_eq!(wheel_event_steps(&wheel(Line, 0.0)), 0.0);
+        assert_eq!(wheel_event_steps(&wheel(Point, 50.0)), 1.0);
+        assert_eq!(wheel_event_steps(&wheel(Point, -100.0)), -2.0);
+        assert_eq!(wheel_event_steps(&Event::PointerGone), 0.0);
+        // End to end: one notch up raises the value.
+        let steps = wheel_event_steps(&wheel(Line, 1.0));
+        assert!(knob_wheel(0.5, steps, false) > 0.5);
     }
 
     #[test]
