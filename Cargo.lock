@@ -2027,6 +2027,7 @@ dependencies = [
  "nice-assert-no-alloc",
  "nice-plug",
  "nice-plug-egui",
+ "raw-window-handle",
  "rozkurwiator-dsp",
  "rozkurwiator-ui",
  "rtrb",

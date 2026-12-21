@@ -3,13 +3,31 @@
 //! [`PluginHost`] maps the editor's [`ParamHost`] calls to `ParamSetter` gestures and to the
 //! persisted fields of [`RkParams`]. The window size follows the persisted zoom: the editor
 //! sends a resize on its first frame, because `Plugin::editor` runs before the host restores
-//! the state.
+//! the state. If the host keeps the window smaller, the editor scales down to fit
+//! ([`rozkurwiator_ui::theme::window_zoom`]).
+//!
+//! Display scaling (#19): hosts ask for the window size before the window exists, and
+//! nice-plug-egui 0.6.0 answers with the logical size × 1.0 until baseview reports the real
+//! scale (the scale a host passes through VST3 `setContentScaleFactor` / CLAP `set_scale`
+//! reaches baseview, but not `EguiEditor::size`). On Windows at 150 % the host then made a
+//! 1100 × 710 *physical* window while baseview drew 1650 × 1065, cropped to two thirds. So on
+//! Windows the initial size is given in physical pixels at the system DPI, read before the
+//! window is created; once the window has opened, nice-plug-egui keeps the size baseview
+//! reports.
+//!
+//! That guess can still be wrong (a host on a monitor with another scale, or one that ignores
+//! resizes), and then egui still sees the whole child window although the host's window
+//! clips it. So on Windows every frame reads the host window's client area that the editor
+//! window can be seen in ([`parent_visible_size`]) and the editor fits that. This only reads
+//! window sizes: resizing baseview's window to the parent (`SetWindowPos`) would also work, but
+//! baseview and nice-plug-egui would take it as a size the user chose and persist it, and a
+//! host that later grows its window would find the editor stuck at the smaller size.
 
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use nice_plug::context::gui::GuiContext;
-use nice_plug::editor::dpi::LogicalSize;
+use nice_plug::editor::dpi::{LogicalSize, PhysicalSize, Size};
 use nice_plug::prelude::*;
 use nice_plug_egui::{
     EguiEditor, EguiEditorState, EguiNiceSettings, Frame, NiceEguiApp, RepaintNotifier,
@@ -135,8 +153,120 @@ macro_rules! with_param {
 
 /// Editor window state at the default zoom. The persisted zoom is applied on the first frame.
 pub fn default_state() -> Arc<EguiEditorState> {
+    EguiEditorState::from_size(initial_size(system_scale_factor()), 1.0)
+}
+
+/// The editor's base size: logical without a known display scale, else physical pixels at
+/// `scale` (see the module docs).
+fn initial_size(scale: Option<f64>) -> Size {
     let (w, h) = EditorUi::BASE_SIZE;
-    EguiEditorState::from_size(LogicalSize::new(f64::from(w), f64::from(h)), 1.0)
+    let (w, h) = (f64::from(w), f64::from(h));
+    match scale {
+        Some(s) if s.is_finite() && s > 0.0 && (s - 1.0).abs() > 1e-3 => {
+            PhysicalSize::new((w * s).round() as u32, (h * s).round() as u32).into()
+        }
+        _ => LogicalSize::new(w, h).into(),
+    }
+}
+
+/// The system display scale (DPI / 96) as seen by the calling thread. In a host that is not
+/// DPI aware this is 1.0, which matches baseview drawing at 96 DPI there.
+#[cfg(windows)]
+fn system_scale_factor() -> Option<f64> {
+    use std::ffi::c_void;
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn GetDC(hwnd: *mut c_void) -> *mut c_void;
+        fn ReleaseDC(hwnd: *mut c_void, hdc: *mut c_void) -> i32;
+    }
+    #[link(name = "gdi32")]
+    unsafe extern "system" {
+        fn GetDeviceCaps(hdc: *mut c_void, index: i32) -> i32;
+    }
+    const LOGPIXELSX: i32 = 88;
+    // SAFETY: the screen DC (null window) is valid until released; it is released once.
+    let dpi = unsafe {
+        let dc = GetDC(std::ptr::null_mut());
+        if dc.is_null() {
+            return None;
+        }
+        let dpi = GetDeviceCaps(dc, LOGPIXELSX);
+        ReleaseDC(std::ptr::null_mut(), dc);
+        dpi
+    };
+    (dpi > 0).then(|| f64::from(dpi) / 96.0)
+}
+
+/// Other systems: baseview's scale before the window opens is fine (X11) or the size is
+/// logical anyway (macOS).
+#[cfg(not(windows))]
+fn system_scale_factor() -> Option<f64> {
+    None
+}
+
+/// The part of the host's window the editor window can be seen in: the parent's client area
+/// right and below the editor window's origin, in physical pixels. Polled every frame, which is
+/// three cheap user32 calls.
+///
+/// Both sizes are in the pixels of this thread's DPI context, which is also what baseview sizes
+/// the editor window in, so the editor converts them with its own scale; the parent's DPI
+/// (`GetDpiForWindow`) is not needed, and would be wrong where it differs from the scale
+/// baseview draws at.
+#[cfg(windows)]
+fn parent_visible_size(frame: &Frame) -> Option<(f32, f32)> {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use std::ffi::c_void;
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct Rect {
+        left: i32,
+        top: i32,
+        right: i32,
+        bottom: i32,
+    }
+    #[repr(C)]
+    #[derive(Default)]
+    struct Point {
+        x: i32,
+        y: i32,
+    }
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn GetParent(hwnd: *mut c_void) -> *mut c_void;
+        fn GetClientRect(hwnd: *mut c_void, rect: *mut Rect) -> i32;
+        fn MapWindowPoints(from: *mut c_void, to: *mut c_void, points: *mut Point, n: u32) -> i32;
+    }
+
+    let handle = frame.baseview_window().window_handle().ok()?;
+    let RawWindowHandle::Win32(win32) = handle.as_raw() else {
+        return None;
+    };
+    let child = win32.hwnd.get() as *mut c_void;
+    let mut client = Rect::default();
+    let mut origin = Point::default();
+    // SAFETY: `child` is baseview's live window, and the parent of a live child window is
+    // alive too. The out pointers are valid for the calls.
+    unsafe {
+        // No parent: a standalone window, nothing clips it.
+        let parent = GetParent(child);
+        if parent.is_null() || GetClientRect(parent, &raw mut client) == 0 {
+            return None;
+        }
+        // The editor window's origin in the parent's client coordinates. It is usually 0, 0,
+        // which is also what is left in `origin` if the call fails.
+        MapWindowPoints(child, parent, &raw mut origin, 1);
+    }
+    let width = client.right - client.left.max(origin.x);
+    let height = client.bottom - client.top.max(origin.y);
+    (width > 0 && height > 0).then_some((width as f32, height as f32))
+}
+
+/// Other systems: the editor window is not known to be clipped (X11 hosts size the parent from
+/// the editor; on macOS sizes are logical).
+#[cfg(not(windows))]
+fn parent_visible_size(_frame: &Frame) -> Option<(f32, f32)> {
+    None
 }
 
 /// Creates the editor. `telemetry` is the GUI end of the bridge.
@@ -175,8 +305,9 @@ impl NiceEguiApp for EditorApp {
         Ok(())
     }
 
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut Frame) {
+    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut Frame) {
         let Some(gui) = &self.gui else { return };
+        self.ui.set_parent_size(parent_visible_size(frame));
         let mut host = PluginHost {
             params: &self.params,
             setter: gui.param_setter(),
@@ -267,6 +398,30 @@ impl ParamHost for PluginHost<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #19: with a known display scale the size before the window exists is in physical
+    /// pixels, so the host makes the window big enough for baseview's drawing.
+    #[test]
+    fn initial_size_follows_the_display_scale() {
+        let logical = initial_size(None);
+        assert_eq!(
+            logical.to_physical::<u32>(1.0),
+            PhysicalSize::new(1100, 710)
+        );
+        assert_eq!(initial_size(Some(1.0)), logical);
+        assert_eq!(initial_size(Some(f64::NAN)), logical);
+        let scaled = initial_size(Some(1.5));
+        assert_eq!(scaled, Size::Physical(PhysicalSize::new(1650, 1065)));
+        // nice-plug-egui's size() before the first resize: scale 1.0 on the stored size.
+        assert_eq!(
+            scaled.to_logical::<f32>(1.0).to_physical::<u32>(1.0),
+            PhysicalSize::new(1650, 1065)
+        );
+        assert_eq!(
+            initial_size(Some(1.25)).to_physical::<u32>(1.0),
+            PhysicalSize::new(1375, 888)
+        );
+    }
 
     /// The editor's parameter table must match the host parameters exactly.
     #[test]

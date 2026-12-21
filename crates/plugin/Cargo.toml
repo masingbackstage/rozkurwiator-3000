@@ -20,6 +20,11 @@ serde.workspace = true
 rtrb.workspace = true
 triple_buffer.workspace = true
 
+[target.'cfg(windows)'.dependencies]
+# The editor window's HWND, to measure the host's parent window (#19). Already in the tree
+# through baseview.
+raw-window-handle = "0.6"
+
 [dev-dependencies]
 # The allocator nice-plug installs in debug builds (`assert_process_allocs`); its
 # `assert_no_alloc` aborts on any allocation.
