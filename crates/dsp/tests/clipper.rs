@@ -550,8 +550,10 @@ fn plateau_spread_db(y: &[f32], t: f32, edge: usize) -> f32 {
 
 /// Symmetric clipping keeps flat tops on low tones: 30/60/100 Hz pushed 12 dB into a hard
 /// clip (SHAPE 100%, DETAIL 0%, SYMMETRY 0) at 8x, with the trim. Each plateau stays flat
-/// within 0.1 dB, apart from the decimation filter's ringing at its edges (0.5 ms). With
-/// the former 5 Hz high-pass on the error the tops rose by about 1.3 dB (0.85 → 0.98).
+/// within 0.006 dB (measured 0.0027 / 0.0026 / 0.0041 dB), apart from the decimation
+/// filter's ringing at its edges (0.5 ms). With the former 5 Hz high-pass on the error the
+/// tops rose by about 1.3 dB (0.85 → 0.98); with the 0.5 Hz DC removal forced on, the 30 Hz
+/// spread is 0.0067 dB. [`symmetric_clipping_keeps_its_dc`] checks the DC directly.
 #[test]
 fn clipped_bass_has_flat_tops() {
     let fs = 48_000.0;
@@ -562,7 +564,36 @@ fn clipped_bass_has_flat_tops() {
         let y = run(&x, fs as f32, 8, &p, true);
         let spread = plateau_spread_db(&y[12_000..], t, 24);
         println!("{f} Hz: plateau spread {spread:.4} dB");
-        assert!(spread < 0.1, "{f} Hz: plateau spread {spread:.3} dB");
+        assert!(spread < 0.006, "{f} Hz: plateau spread {spread:.4} dB");
+    }
+}
+
+/// At SYMMETRY 0 nothing removes DC (#21): a waveform with uneven peaks (60 Hz plus its
+/// second harmonic) clipped symmetrically keeps the DC a plain hard clip gives it, so the
+/// plateaus are not tilted. (Forcing the DC removal on takes it from 0.228 to 0.079 by the
+/// third second.)
+#[test]
+fn symmetric_clipping_keeps_its_dc() {
+    let fs = 48_000.0;
+    let t = f64::from(db_to_lin(CEILING_DB));
+    let x: Vec<f32> = (0..3 * 48_000)
+        .map(|i| {
+            let ph = TAU * 60.0 * f64::from(i) / fs;
+            (2.0 * t * (ph.sin() + 0.5 * (2.0 * ph).cos())) as f32
+        })
+        .collect();
+    let mean = |v: &[f32]| v.iter().map(|&s| f64::from(s)).sum::<f64>() / v.len() as f64;
+    let reference: Vec<f32> = x.iter().map(|&v| v.clamp(-t as f32, t as f32)).collect();
+    let want = mean(&reference[2 * 48_000..]);
+    for factor in [1, 8] {
+        let y = run(&x, fs as f32, factor, &params(100.0, 0.0, 0.0), true);
+        let got = mean(&y[2 * 48_000..]);
+        println!("{factor}x: DC {got:.5}, hard clip {want:.5}");
+        assert!(want.abs() > 0.05, "{want}");
+        assert!(
+            (got - want).abs() < 0.02 * want.abs(),
+            "{factor}x: DC {got:.5}, hard clip {want:.5}"
+        );
     }
 }
 
