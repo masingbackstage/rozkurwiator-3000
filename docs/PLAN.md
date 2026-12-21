@@ -1,6 +1,6 @@
 # Implementation plan
 
-Status: M0 (scaffolding), 2026-12-21. Source of truth for features: [`design/ui-mockup.html`](../design/ui-mockup.html).
+Status: M1 (DSP foundations), 2026-12-21. Source of truth for features: [`design/ui-mockup.html`](../design/ui-mockup.html).
 
 ## Goals
 
@@ -24,7 +24,7 @@ in ─► Push ─► SATURATION ─► DETAIL CLIPPER ─► TRIM ─► LIMITE
 | Limiter | Min-hold over the lookahead, then a 3-box smoothing stack, which guarantees zero sample overshoot. Release runs between hold and smoothing. Auto release uses a dual envelope (fast transient, slow program level). An LF-aware hold bridges bass periods so the gain does not ripple. Gain is applied at base rate, and the detector is 4x true peak per BS.1770 Annex 2. | §4 |
 | TP safety | Same limiter with a 0.25 ms lookahead and an 8x detector, then a sample clamp that tests assert never fires. | §4 |
 | Dither | TPDF at 24 or 16 bit. 16-bit shaped uses error-feedback FIR (Wannamaker 9-tap F-weighted at 44.1/48k, TPDF only at ≥ 88.2k). The ceiling is lowered by a dither margin of about 0.01 dB. | §5 |
-| Metering | BS.1770 K-weighting for any sample rate (libebur128 formulas, f64). Momentary and short-term windows; integrated uses a fixed 1000-bin histogram that stores both counts and energy, so the audio thread never allocates. True-peak max and PLR. | §6 |
+| Metering | BS.1770 K-weighting for any sample rate (libebur128 formulas, f64). Momentary and short-term windows; integrated and LRA use a fixed histogram (10 000 bins of 0.01 LU) that stores both counts and energy, so the audio thread never allocates. True-peak max and PLR. | §6 |
 
 ### Latency policy
 
@@ -32,10 +32,11 @@ Latency is constant: the plugin always reports the worst case (16x, 5 ms lookahe
 
 ## 1. Oversampling
 
-- Stage 1 passband is 20 kHz with ±0.0001 dB ripple and 100 dB stopband. Later stages are short (19 → 11 taps).
-- Round-trip latency, padded to 16x: 73 samples at 44.1k, 44 samples at 48k. 88.2k and up reuse the same normalized coefficients.
+- Every stage passes 0–20 kHz with ±0.0001 dB ripple and rejects what would alias into it by ≥ 100 dB (`tools/filters/design_halfbands.py`, single-band Parks-McClellan halfband trick). Taps per stage, 2x → 16x: 131/23/15/11 at 44.1k, 75/19/11/11 at 48k. The cascade's measured ripple is at most ±0.00015 dB.
+- Round-trip latency, padded to 16x: 73 samples at 44.1k, 44 samples at 48k (measured by impulse, identical for 1x–16x). The padding is an integer delay at the innermost rate, so every factor's round trip is linear phase about the same sample. 88.2k and up reuse the same normalized coefficients.
+- `DryEquivalent` is the idle round trip as a base-rate FIR (2·latency + 1 taps per factor, derived from the coefficients). The idle chain nulls against it at -124 to -128 dB (peak error).
 - The factor is relative to 48 kHz: at 88.2/96 kHz the effective factor is halved, at 176.4/192 kHz quartered, never below 1x (`Oversampling::effective_factor`).
-- Cost at 8x / 48k is about 120 MAC per sample per channel for the filters. The nonlinearities cost more than the filters.
+- Cost at 8x is 82 MAC per sample per channel for the filters up and down at 48k, 122 at 44.1k. Scalar code measures about 220x real time (stereo, 8x, 48k); SIMD later. The nonlinearities cost more than the filters.
 - All chains (1–16x) are allocated in `initialize()`. Switching crossfades over 20 ms from a pre-rolled state.
 - 16x RENDER: chosen in `initialize()` when `process_mode == Offline`. Best effort, since some hosts don't report offline mode.
 - Halfband IIR (allpass) is a possible future low-latency mode. It is not linear phase, so it breaks the delta null and the residual mix.
@@ -73,7 +74,8 @@ y1 = x_aligned + e  ─► trim ─► limiter
 ## 4. Limiter and true peak
 
 - Target `T = ceiling − dither margin`, minus a further 0.03 dB in TP mode.
-- Detector per channel: max of the sample and the three BS.1770 Annex 2 interpolated phases, extended by one sample to cover both sides of each inter-sample interval.
+- Detector per channel: max of the sample and the four BS.1770 Annex 2 interpolated phases (the 48-tap filter puts them at 1/8, 3/8, 5/8 and 7/8 of the interval), extended by one sample to cover both sides of each inter-sample interval. Its filter reads steady tones high: 0.05 dB at fs/4, 0.2 dB somewhere on a 20 Hz–20 kHz sweep. The ceiling target has to allow for that.
+- TP safety's 8x detector (`TruePeakDetector::oversampled(8, 48)`, Kaiser sinc) costs 336 MAC per sample per channel and runs about 75x real time in scalar code, so it needs SIMD in M4.
 - Link: `G_c = λ·min_k(G_k) + (1 − λ)·G_c` in dB. Safe for any λ.
 - Lookahead is fixed internally at 5 ms. The user's lookahead moves a pre-delay tap, crossfaded over 5 ms.
 - Auto release: `G = min(h, max(F, S))`. F has instant attack and a fast release (`clamp(τ/4, 5, 60) ms`). S has an 80 ms attack and a `min(4τ, 2 s)` release.
@@ -109,7 +111,7 @@ y1 = x_aligned + e  ─► trim ─► limiter
 crates/dsp      rozkurwiator-dsp   pure DSP, no framework deps; allocates only in prepare()
 crates/ui       rozkurwiator-ui    egui widgets, pixel buffers, hint line, undo history, presets
 crates/plugin   rozkurwiator       nice-plug glue, params, persisted state, telemetry, CLAP/VST3 export
-crates/cli      rozkurwiator-cli   `rk3k process|analyze|bench` on WAV files (hound, clap, ebur128 for reference)
+crates/cli      rozkurwiator-cli   `rk3k process|analyze|gen|bench` on WAV files (hound, clap); `ebur128` is a test reference in `dsp`
 xtask                              nice_plug_xtask bundling
 tools/filters                      offline filter design scripts and generated coefficients
 ```
