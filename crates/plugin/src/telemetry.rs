@@ -7,7 +7,10 @@
 //!   whole through a `triple_buffer`.
 //!
 //! - Loudness (output, momentary / short-term / integrated), true peak and safety-clamp count
-//!   since the last RESET, matched-bypass state: latest values in atomics.
+//!   since the last RESET, matched-bypass state: latest values in atomics. Loudness and true
+//!   peak measure the processed signal whatever is monitored (delta, bypass, matched
+//!   comparison), so PLR and integrated survive auditioning; the OUT peak bar, history and
+//!   scope show what is heard.
 //! - Learn: [`crate::learn`], wired through the same pair of ends.
 //!
 //! The audio side ([`AudioTelemetry`]) never locks or allocates in [`AudioTelemetry::publish`]
@@ -253,8 +256,10 @@ impl AudioTelemetry {
 
     /// Publishes one engine call of at most [`FRAME_SAMPLES`] samples.
     ///
-    /// `pushed` is the mono input after Push (before processing), `out_l` / `out_r` the
-    /// processed output, `meter` the engine's meter for this call. With `editor_open == false`
+    /// `pushed` is the mono input after Push (before processing; non-finite samples count as
+    /// 0), `out_l` / `out_r` the output as heard, `meter` the engine's meter for this call.
+    /// Peaks, history and scope show what is heard; loudness and true peak come from `meter`
+    /// and measure the processed signal whatever the monitoring route (see the engine docs). With `editor_open == false`
     /// only the atomics are updated.
     pub fn publish(
         &mut self,
@@ -296,8 +301,11 @@ impl AudioTelemetry {
         }
         let len = pushed.len().min(out_l.len()).min(out_r.len());
         for i in 0..len {
-            // Input delayed by the engine latency, so it lines up with the output.
-            self.delay[self.delay_pos] = pushed[i];
+            // Input delayed by the engine latency, so it lines up with the output. `pushed`
+            // comes straight from the host: a NaN would stick in the trigger's slow average
+            // (and the engine reads non-finite input as 0 too).
+            let x = pushed[i];
+            self.delay[self.delay_pos] = if x.is_finite() { x } else { 0.0 };
             self.delay_pos = (self.delay_pos + 1) % self.delay.len();
             let delayed = self.delay[self.delay_pos];
             let out = 0.5 * (out_l[i] + out_r[i]);
@@ -492,6 +500,29 @@ mod tests {
         assert_eq!(scope.len, 1200);
         assert_eq!(scope.input()[0], 0.5);
         assert!(gui.new_scope().is_none(), "each snapshot is delivered once");
+    }
+
+    /// A NaN from the host must not disable the scope's transient trigger.
+    #[test]
+    fn non_finite_input_does_not_stop_the_scope_trigger() {
+        let (mut audio, mut gui) = channel(Arc::new(RkParams::default()));
+        audio.prepare(48000.0, 0);
+        let m = meter(0.5, 0.5, 0.0, 0.0);
+        let input = [0.5; FRAME_SAMPLES];
+        let silence = [0.0; FRAME_SAMPLES];
+        let mut bad = silence;
+        bad[10] = f32::NAN;
+        audio.publish(&bad, &silence, &silence, &m, true);
+        for _ in 0..40 {
+            audio.publish(&silence, &silence, &silence, &m, true);
+        }
+        assert!(gui.new_scope().is_none());
+        for _ in 0..10 {
+            audio.publish(&input, &input, &input, &m, true);
+        }
+        let scope = gui.new_scope().expect("transient still triggers");
+        assert_eq!(scope.input()[0], 0.5);
+        assert!(scope.input().iter().all(|v| v.is_finite()));
     }
 
     #[test]

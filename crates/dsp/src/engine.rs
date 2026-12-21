@@ -50,6 +50,20 @@
 //!   A/B. Changing any parameter that shapes the sound (anything except Delta, Matched
 //!   Bypass and host Bypass) ends the comparison, and the wet signal returns to full level
 //!   with a 0.5 s glide. Dither is never heard in the dry or delta routes.
+//!
+//! Input is sanitised before anything else sees it: non-finite samples become 0 and the rest
+//! is limited to ±`INPUT_LIMIT` (+80 dBFS). The meters, the wet chain and the dry delay all
+//! get the sanitised signal, so every route's output is finite; host bypass is the input
+//! delayed by the latency, bit-exact for any finite sample up to +80 dBFS (non-finite input
+//! comes out as 0).
+//!
+//! # Meters
+//!
+//! The input meters measure the sanitised input before Push. The output loudness (momentary,
+//! short-term, integrated) and output true peak measure the processed signal after out trim
+//! and dither, before route mixing and matched-bypass attenuation, so auditioning delta,
+//! bypass or a matched comparison never changes them. The output sample peak
+//! ([`MeterFrame::out_peak`], the OUT bar) is what leaves the plugin.
 
 use crate::clipper::{ClipperParams, DetailClipper, ShapeTables};
 use crate::dither::Dither;
@@ -129,7 +143,7 @@ pub struct Engine {
     safety_clamps: u64,
 
     meter: MeterFrame,
-    /// Meters before Push and after the whole chain.
+    /// Meters on the input before Push and on the processed signal before routing.
     in_meters: Meters,
     out_meters: Meters,
 }
@@ -631,6 +645,13 @@ impl Engine {
             self.dither.process(left, right);
         }
 
+        // Output loudness and true peak measure the processed signal (after out trim and
+        // dither), whatever route is heard: auditioning delta or a bypass must not corrupt
+        // integrated loudness, true peak or PLR, and matched bypass would otherwise read the
+        // attenuated wet signal.
+        self.out_meters
+            .process(left, right, &mut meter.out_true_peak);
+
         // Matched bypass and routing.
         let target = RouteMix::target(Route::from_params(params));
         let match_target = if self.comparing {
@@ -654,8 +675,7 @@ impl Engine {
             right[i] = ww * g * wet[1] + wd * dry[1] + wx * delta_r[i];
         }
 
-        self.out_meters
-            .process(left, right, &mut meter.out_true_peak);
+        // The sample peak (the OUT bar) is what is heard, like the history and scope.
         for ch in 0..2 {
             let y = if ch == 0 { &*left } else { &*right };
             meter.out_peak[ch] = y.iter().fold(meter.out_peak[ch], |m, v| m.max(v.abs()));
@@ -845,6 +865,109 @@ mod tests {
         let mut r = vec![0.0; 16];
         e.process(&mut l, &mut r, &p);
         assert_eq!(e.meter().out_loudness.integrated, f32::NEG_INFINITY);
+    }
+
+    /// Auditioning delta, host bypass or matched bypass must not change the output loudness
+    /// and true-peak readings: they measure the processed signal, not the monitored route.
+    #[test]
+    fn output_meters_ignore_monitoring_route() {
+        let fs = 48_000.0;
+        let normal = EngineParams {
+            oversampling: crate::params::Oversampling::X2,
+            ..EngineParams::default()
+        };
+        let route = |second: usize| match second {
+            2 => EngineParams {
+                delta: true,
+                ..normal
+            },
+            3 => EngineParams {
+                bypass: true,
+                ..normal
+            },
+            4 => EngineParams {
+                matched_bypass: true,
+                ..normal
+            },
+            _ => normal,
+        };
+        let (mut a, mut b) = (Engine::new(), Engine::new());
+        a.prepare(fs, 480, false);
+        b.prepare(fs, 480, false);
+        let (mut tp_a, mut tp_b) = (0.0f32, 0.0f32);
+        let mut n = 0usize;
+        for block in 0..7 * 100 {
+            let x: Vec<f32> = (n..n + 480)
+                .map(|i| {
+                    let t = i as f32 / fs;
+                    0.3 * (std::f32::consts::TAU * 220.0 * t).sin()
+                        + 0.1 * (std::f32::consts::TAU * 3_100.0 * t).sin()
+                })
+                .collect();
+            n += 480;
+            let (mut al, mut ar) = (x.clone(), x.clone());
+            let (mut bl, mut br) = (x.clone(), x);
+            a.process(&mut al, &mut ar, &normal);
+            b.process(&mut bl, &mut br, &route(block / 100));
+            tp_a = tp_a.max(a.meter().out_true_peak_db());
+            tp_b = tp_b.max(b.meter().out_true_peak_db());
+        }
+        let (ma, mb) = (a.meter().out_loudness, b.meter().out_loudness);
+        assert!(ma.integrated.is_finite());
+        assert!(
+            (ma.integrated - mb.integrated).abs() < 0.01,
+            "integrated {} vs {} with route changes",
+            ma.integrated,
+            mb.integrated
+        );
+        assert!((ma.short_term - mb.short_term).abs() < 0.01);
+        assert!((tp_a - tp_b).abs() < 0.01, "true peak {tp_a} vs {tp_b}");
+        // The input meters never depended on the route.
+        assert_eq!(a.meter().in_loudness, b.meter().in_loudness);
+    }
+
+    /// Non-finite or huge input never reaches the output in any route; host bypass passes
+    /// finite input bit-exact and non-finite input as 0.
+    #[test]
+    fn every_route_is_finite_with_garbage_input() {
+        for p in [
+            EngineParams {
+                bypass: true,
+                ..EngineParams::default()
+            },
+            EngineParams {
+                delta: true,
+                ..EngineParams::default()
+            },
+            EngineParams {
+                matched_bypass: true,
+                ..EngineParams::default()
+            },
+        ] {
+            let mut e = Engine::new();
+            e.prepare(48_000.0, 256, false);
+            let mut input: Vec<f32> = (0..3000).map(|i| (i as f32 * 0.3).sin() * 0.9).collect();
+            input[100] = f32::NAN;
+            input[200] = f32::INFINITY;
+            input[300] = f32::NEG_INFINITY;
+            let (mut l, mut r) = (input.clone(), input.clone());
+            e.process(&mut l, &mut r, &p);
+            assert!(l.iter().chain(&r).all(|v| v.is_finite()), "{p:?}");
+            let m = e.meter();
+            assert!(
+                m.out_peak
+                    .iter()
+                    .chain(&m.out_true_peak)
+                    .all(|v| v.is_finite())
+            );
+            if p.bypass {
+                let lat = e.latency_samples() as usize;
+                for (i, (&y, &x)) in l[lat..].iter().zip(&input).enumerate() {
+                    let want = if x.is_finite() { x } else { 0.0 };
+                    assert_eq!(y.to_bits(), want.to_bits(), "{i}");
+                }
+            }
+        }
     }
 
     #[test]

@@ -8,7 +8,10 @@
 //!
 //! Loudness comes from [`loudness::LoudnessMeter`](crate::loudness::LoudnessMeter) and true
 //! peak from the BS.1770 4x [`TruePeakDetector`](crate::true_peak::TruePeakDetector), both on
-//! the input (before Push) and on the output (what leaves the plugin).
+//! the input (before Push) and on the output. The output loudness and true peak measure the
+//! processed signal (after out trim and dither) whatever route is monitored, so delta,
+//! bypass and matched comparisons do not disturb them; the output sample peak is what leaves
+//! the plugin.
 
 use crate::util::lin_to_db;
 
@@ -38,15 +41,17 @@ impl Default for Loudness {
 pub struct MeterFrame {
     /// Input sample peak before Push, linear, `[left, right]`.
     pub in_peak: [f32; 2],
-    /// Output sample peak after out trim, linear, `[left, right]`.
+    /// Output sample peak of what leaves the plugin (the monitored route), linear,
+    /// `[left, right]`.
     pub out_peak: [f32; 2],
     /// Input true peak (BS.1770 4x) before Push, linear, `[left, right]`, max over the block.
     pub in_true_peak: [f32; 2],
-    /// Output true peak (BS.1770 4x), linear, `[left, right]`, max over the block.
+    /// Output true peak (BS.1770 4x) of the processed signal before routing, linear,
+    /// `[left, right]`, max over the block.
     pub out_true_peak: [f32; 2],
     /// Input loudness before Push.
     pub in_loudness: Loudness,
-    /// Output loudness.
+    /// Output loudness of the processed signal before routing.
     pub out_loudness: Loudness,
     /// Maximum clipper gain reduction in the block, dB, positive.
     pub clip_gr_db: f32,
