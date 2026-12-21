@@ -1,0 +1,51 @@
+//! The detail clipper and trim must not allocate on the audio thread: `process`,
+//! `set_params` (including SHAPE changes, which rebuild the idle table in place),
+//! `set_oversampling`, `reset` and installing pre-built shape tables.
+
+use assert_no_alloc::{AllocDisabler, assert_no_alloc, reset_violation_count, violation_count};
+use rozkurwiator_dsp::clipper::{ClipperParams, DetailClipper, ShapeTables, Trim};
+
+#[global_allocator]
+static ALLOC: AllocDisabler = AllocDisabler;
+
+#[test]
+fn clipper_does_not_allocate() {
+    let mut c = DetailClipper::new(44_100.0, 256);
+    let mut left: Vec<f32> = (0..2048).map(|i| (i as f32 * 0.05).sin() * 2.0).collect();
+    let mut right: Vec<f32> = left.iter().map(|v| -0.7 * v).collect();
+    let prebuilt = ShapeTables::for_shape(33.0);
+    let mut trim = Trim::new(44_100.0);
+
+    reset_violation_count();
+    let old = assert_no_alloc(|| {
+        for (i, factor) in [1, 2, 4, 8, 16, 8].into_iter().enumerate() {
+            c.set_oversampling(factor);
+            for shape in [0.0, 37.5, 75.0, 100.0] {
+                let p = ClipperParams {
+                    on: i != 2,
+                    ceiling_db: -0.1 - i as f32,
+                    shape,
+                    detail: 25.0 * i as f32,
+                    symmetry: 40.0 * i as f32 - 100.0,
+                };
+                c.set_params(&p);
+                // Longer than max_block, so the internal split runs too.
+                c.process(&mut left, &mut right);
+                c.process(&mut left[..7], &mut right[..7]);
+                let _ = c.gain_reduction_db();
+            }
+        }
+        c.set_trim_enabled(false);
+        c.process(&mut left, &mut right);
+        c.set_trim_enabled(true);
+        c.reset();
+        c.process(&mut left, &mut right);
+        for &v in &left {
+            let _ = trim.process_sample(v, 0.5, true);
+        }
+        trim.reset();
+        c.install_shape_tables(prebuilt)
+    });
+    assert_eq!(violation_count(), 0, "allocation on the audio thread");
+    drop(old);
+}
