@@ -181,6 +181,9 @@ pub struct ScopeSnapshot {
     /// The capture was triggered by the input crossing the ceiling
     /// ([`ScopeTriggerMode::OverCeiling`]).
     pub over_ceiling: bool,
+    /// DELTA monitoring was on when the capture finished: `output` holds the delta signal.
+    /// Kept with the samples so a frozen capture is drawn as what it holds.
+    pub delta: bool,
     /// Sample rate of the capture, Hz.
     pub sample_rate: f32,
     /// Input after Push, aligned with the output (latency removed).
@@ -203,6 +206,7 @@ impl Default for ScopeSnapshot {
             len: 0,
             trigger: 0,
             over_ceiling: false,
+            delta: false,
             sample_rate: 48000.0,
             input: scope_buffer(),
             output: scope_buffer(),

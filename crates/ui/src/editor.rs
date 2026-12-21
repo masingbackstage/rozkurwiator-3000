@@ -1083,7 +1083,7 @@ impl EditorUi {
                     // The clipper threshold sits at the ceiling until a threshold offset
                     // parameter exists.
                     clip_offset_db: 0.0,
-                    delta: ParamId::is_on(host.normalized(ParamId::Delta)),
+                    delta: self.scope.delta,
                 };
                 display::draw_scope(&mut self.display_buf, &self.scope, &self.scope_view, &marks);
             }

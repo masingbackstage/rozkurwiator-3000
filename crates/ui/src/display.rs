@@ -276,7 +276,16 @@ fn column_span(samples: &[f32], x: usize, width: usize, map: impl Fn(f32) -> f32
             map(samples[i] + (samples[j] - samples[i]) * f)
         };
         let (a, b) = (at(x), at(x + 1));
-        return (a.min(b).round(), a.max(b).round());
+        let (mut lo, mut hi) = (a.min(b), a.max(b));
+        // Sample points inside the column (a narrow peak lies between the two edges).
+        let first = (x * (n - 1)).div_ceil(width);
+        let end = ((x + 1) * (n - 1)).div_ceil(width).min(n);
+        for &s in &samples[first.min(end)..end] {
+            let v = map(s);
+            lo = lo.min(v);
+            hi = hi.max(v);
+        }
+        return (lo.round(), hi.round());
     }
     let a = x * n / width;
     let b = ((x + 1) * n / width).max(a + 1);
@@ -650,6 +659,20 @@ mod tests {
             clip_gr_db: 1.0,
             lim_gr_db: 0.5,
             short_term_lufs: f32::NAN,
+        }
+    }
+
+    #[test]
+    fn interpolated_columns_keep_narrow_peaks() {
+        // 5 ms at 48 kHz across 394 columns: an isolated sample must reach its full height.
+        let (n, width) = (240, 394);
+        for k in [0, 1, 48, 117, 238, 239] {
+            let mut samples = vec![0.0_f32; n];
+            samples[k] = 1.05;
+            let top = (0..width)
+                .map(|x| column_span(&samples, x, width, |v| v * 100.0).1)
+                .fold(f32::NEG_INFINITY, f32::max);
+            assert_eq!(top, 105.0, "peak at sample {k}");
         }
     }
 

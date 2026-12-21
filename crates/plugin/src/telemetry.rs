@@ -269,12 +269,19 @@ impl ScopeTrigger {
 
     /// Copies the finished capture (the whole ring, oldest first) into `snap` and ends the
     /// capture. No allocation.
-    /// Shows the channel whose input went highest in the capture, with that channel's output,
-    /// so a peak that only one channel takes over the ceiling is shown as the clipper sees it.
+    /// Shows one channel's input and output, so a peak that only one channel takes over the
+    /// ceiling is shown as the clipper sees it: for an over-ceiling capture the channel that
+    /// is louder at the trigger sample, otherwise the one whose input went highest.
     fn copy_to(&mut self, snap: &mut ScopeSnapshot, sample_rate: f32) {
         let n = self.ring_in.len();
-        let peak = |c: usize| self.ring_in.iter().fold(0.0_f32, |m, s| m.max(s[c].abs()));
-        let ch = usize::from(peak(1) > peak(0));
+        let over = self.capture.is_some_and(|(_, over)| over);
+        let ch = if over {
+            let s = self.ring_in[(self.pos + self.pre) % n];
+            usize::from(s[1].abs() > s[0].abs())
+        } else {
+            let peak = |c: usize| self.ring_in.iter().fold(0.0_f32, |m, s| m.max(s[c].abs()));
+            usize::from(peak(1) > peak(0))
+        };
         let ordered = (self.pos..n).chain(0..self.pos);
         for (k, i) in ordered.enumerate() {
             snap.input[k] = self.ring_in[i][ch];
@@ -282,7 +289,7 @@ impl ScopeTrigger {
         }
         snap.len = n;
         snap.trigger = self.pre;
-        snap.over_ceiling = self.capture.is_some_and(|(_, over)| over);
+        snap.over_ceiling = over;
         snap.sample_rate = sample_rate;
         self.capture = None;
     }
@@ -435,8 +442,9 @@ impl AudioTelemetry {
 
             let trigger = self.trigger.detect(peak, ceiling);
             if self.trigger.record(delayed, [out_l[i], out_r[i]], trigger) {
-                self.trigger
-                    .copy_to(self.scope.input_buffer_mut(), sample_rate);
+                let snap = self.scope.input_buffer_mut();
+                self.trigger.copy_to(snap, sample_rate);
+                snap.delta = self.params.delta.value();
                 self.scope.publish();
             }
 
@@ -679,6 +687,11 @@ mod tests {
             audio.publish(&silence, &silence, &silence, &silence, &m, true);
         }
         audio.publish(&left, &right, &left, &right, &m, true);
+        // A bigger peak on the other channel later in the window must not hide the trigger.
+        let mut later = [0.0; FRAME_SAMPLES];
+        later[0] = 2.0 * ceiling;
+        audio.publish(&silence, &silence, &silence, &silence, &m, true);
+        audio.publish(&silence, &later, &silence, &later, &m, true);
         for _ in 0..20 {
             audio.publish(&silence, &silence, &silence, &silence, &m, true);
         }
