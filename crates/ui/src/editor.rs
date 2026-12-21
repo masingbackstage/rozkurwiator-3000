@@ -21,7 +21,7 @@ use crate::pixel::{CachedTexture, KnobSize, PixelBuf, draw_knob};
 use crate::presets::PresetStore;
 use crate::spec::{Kind, ParamId};
 use crate::state::{AbSlot, Snapshot, TARGET_CHOICES};
-use crate::theme::{self, BASE_HEIGHT, BASE_WIDTH, U, snap_zoom};
+use crate::theme::{self, BASE_HEIGHT, BASE_WIDTH, U, fit_zoom, snap_zoom};
 use crate::undo::{Edit, UndoHistory};
 
 /// Hint for a control that is not a parameter: name and help text.
@@ -81,16 +81,24 @@ const HINT_M_LIM: Hint = ("LIM", "Limiter gain reduction.");
 #[derive(Debug, Clone, Copy)]
 struct Px {
     origin: Pos2,
+    /// Points per mockup pixel.
     z: f32,
+    /// Physical pixels per point.
+    ppp: f32,
 }
 
 impl Px {
+    /// Rounds a coordinate in points to the nearest physical pixel.
+    fn snap(&self, v: f32) -> f32 {
+        (v * self.ppp).round() / self.ppp
+    }
+
     fn x(&self, x: f32) -> f32 {
-        (self.origin.x + x * self.z).round()
+        self.snap(self.origin.x + x * self.z)
     }
 
     fn y(&self, y: f32) -> f32 {
-        (self.origin.y + y * self.z).round()
+        self.snap(self.origin.y + y * self.z)
     }
 
     fn rect(&self, x: f32, y: f32, w: f32, h: f32) -> Rect {
@@ -158,7 +166,7 @@ impl Draw<'_> {
         let baseline = self.px.y(y + size * (CAP_TOP + 0.625));
         let top = baseline - ascent;
         self.painter
-            .galley(pos2(self.px.x(x), top.round()), galley, color);
+            .galley(pos2(self.px.x(x), self.px.snap(top)), galley, color);
         width
     }
 
@@ -357,7 +365,7 @@ impl EditorUi {
         self.last_time = Some(now);
 
         // Zoom: on the first frame after opening, apply the persisted zoom to the window.
-        let z = match self.zoom {
+        let requested = match self.zoom {
             Some(z) => z,
             None => {
                 let z = snap_zoom(host.zoom());
@@ -365,9 +373,15 @@ impl EditorUi {
                 z
             }
         };
+        // Draw at the requested zoom, or smaller if the window the host gave us is too small
+        // for it (#19): scaled down beats cropped.
+        let ppp = ui.ctx().pixels_per_point();
+        let area = ui.max_rect();
+        let z = fit_zoom(requested, (area.width(), area.height()), ppp);
         let px = Px {
-            origin: ui.max_rect().min,
+            origin: area.min,
             z,
+            ppp,
         };
 
         // Telemetry.
@@ -1652,7 +1666,7 @@ impl EditorUi {
                     ui.allocate_exact_size(vec2(width * px.z, height * px.z), Sense::hover());
                 let local = Px {
                     origin: rect.min,
-                    z: px.z,
+                    ..px
                 };
                 let painter = ui.painter().clone();
                 let d = Draw {

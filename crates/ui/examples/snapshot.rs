@@ -577,7 +577,22 @@ struct Shot<'a> {
     click: Option<(f32, f32)>,
 }
 
-fn render(out: &Path, shot: &Shot, sim_seconds: f32) {
+/// The window the host made: physical size (`None`: the requested zoom's size) and display
+/// scale. The example never resizes the window, like a host that ignores resize requests.
+#[derive(Clone, Copy)]
+struct Display {
+    window: Option<(f32, f32)>,
+    pixels_per_point: f32,
+}
+
+impl Display {
+    const NATIVE: Display = Display {
+        window: None,
+        pixels_per_point: 1.0,
+    };
+}
+
+fn render(out: &Path, shot: &Shot, sim_seconds: f32, display: Display) {
     let mut host = DemoHost::new(shot.zoom);
     let mut telemetry = DemoTelemetry { sim: Sim::new() };
     // Warm up like the mockup (about 13 s), in 256-sample frames.
@@ -592,10 +607,13 @@ fn render(out: &Path, shot: &Shot, sim_seconds: f32) {
     let ctx = Context::default();
     editor.setup(&ctx);
 
-    let (w, h) = (
-        (EditorUi::BASE_SIZE.0 * shot.zoom).round(),
-        (EditorUi::BASE_SIZE.1 * shot.zoom).round(),
-    );
+    let ppp = display.pixels_per_point;
+    // Physical canvas size, and the window in points.
+    let (w, h) = display.window.unwrap_or((
+        (EditorUi::BASE_SIZE.0 * shot.zoom * ppp).round(),
+        (EditorUi::BASE_SIZE.1 * shot.zoom * ppp).round(),
+    ));
+    let points = vec2(w / ppp, h / ppp);
     let mut renderer = Renderer {
         textures: HashMap::new(),
     };
@@ -620,13 +638,18 @@ fn render(out: &Path, shot: &Shot, sim_seconds: f32) {
                 });
             }
         }
-        let input = RawInput {
-            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(w, h))),
+        let mut input = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, points)),
             time: Some(frame as f64 / 60.0),
             max_texture_side: Some(8192),
             events,
             ..Default::default()
         };
+        input
+            .viewports
+            .entry(egui::ViewportId::ROOT)
+            .or_default()
+            .native_pixels_per_point = Some(ppp);
         // Keep the simulation running between frames (800 samples at 60 fps).
         telemetry.sim.chunk(&host, 256);
         let output = ctx.run_ui(input, |ui| {
@@ -643,9 +666,22 @@ fn render(out: &Path, shot: &Shot, sim_seconds: f32) {
             continue;
         };
         let tex = renderer.textures.get(&mesh.texture_id).expect("texture");
+        // Points to physical pixels.
+        let clip = Rect::from_min_max(
+            (cp.clip_rect.min.to_vec2() * ppp).to_pos2(),
+            (cp.clip_rect.max.to_vec2() * ppp).to_pos2(),
+        );
+        let vertices: Vec<egui::epaint::Vertex> = mesh
+            .vertices
+            .iter()
+            .map(|v| egui::epaint::Vertex {
+                pos: (v.pos.to_vec2() * ppp).to_pos2(),
+                ..*v
+            })
+            .collect();
         for tri in mesh.indices.as_chunks::<3>().0 {
-            let v = tri.map(|i| &mesh.vertices[i as usize]);
-            canvas.triangle(v, cp.clip_rect, tex);
+            let v = tri.map(|i| &vertices[i as usize]);
+            canvas.triangle(v, clip, tex);
         }
     }
     let path = out.join(format!("{}.png", shot.name));
@@ -696,6 +732,38 @@ fn main() {
         },
     ];
     for shot in &shots {
-        render(&out, shot, 15.0);
+        render(&out, shot, 15.0, Display::NATIVE);
     }
+    // #19: Windows at 150 % (and 125 %), the host made a 1100 × 710 physical window and
+    // ignores the resize request: the editor scales down to fit instead of being cropped.
+    let fitted = Shot {
+        name: "fit-150pct",
+        tab: Tab::History,
+        zoom: 1.0,
+        hover: None,
+        click: None,
+    };
+    for (name, ppp) in [("fit-150pct", 1.5), ("fit-125pct", 1.25)] {
+        let shot = Shot { name, ..fitted };
+        let display = Display {
+            window: Some((1100.0, 710.0)),
+            pixels_per_point: ppp,
+        };
+        render(&out, &shot, 15.0, display);
+    }
+    // 150 % with the window at the right physical size: drawn at 1.5 physical px per mockup
+    // pixel, no fitting.
+    let full = Shot {
+        name: "scaled-150pct",
+        ..fitted
+    };
+    render(
+        &out,
+        &full,
+        15.0,
+        Display {
+            window: None,
+            pixels_per_point: 1.5,
+        },
+    );
 }

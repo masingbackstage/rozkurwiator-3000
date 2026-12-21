@@ -113,9 +113,97 @@ pub fn snap_zoom(zoom: f32) -> f32 {
     best
 }
 
+/// Slack, in points, before a window counts as too small for the requested zoom: hosts round
+/// sizes between logical and physical pixels.
+const FIT_TOLERANCE: f32 = 2.0;
+
+/// The zoom the layout is drawn at, in points per mockup pixel, for a window of
+/// `available` points (width, height) at `pixels_per_point`.
+///
+/// The `requested` zoom (the persisted step the window was sized for) is used whenever it fits.
+/// If the window is smaller, because the host ignored a resize request or sized the window
+/// before it knew the display scale (#19), the editor scales down to fit instead of being
+/// cropped: the zoom becomes the largest one at which the whole editor is visible, snapped
+/// down to a multiple of 0.5 *physical* pixels per mockup pixel. One art pixel (2 mockup
+/// pixels) then covers a whole number of physical pixels, so knobs and the display stay
+/// crisp; text is crisp at whole-number physical zooms only. Below 0.5 there is no grid left
+/// to keep, and the zoom is the exact fit. The editor never draws larger than requested.
+pub fn fit_zoom(requested: f32, available: (f32, f32), pixels_per_point: f32) -> f32 {
+    let ppp = if pixels_per_point.is_finite() && pixels_per_point > 0.0 {
+        pixels_per_point
+    } else {
+        1.0
+    };
+    let (w, h) = available;
+    if !(w.is_finite() && h.is_finite()) || w <= 0.0 || h <= 0.0 {
+        return requested;
+    }
+    if w + FIT_TOLERANCE >= BASE_WIDTH * requested && h + FIT_TOLERANCE >= BASE_HEIGHT * requested {
+        return requested;
+    }
+    let fit_physical = (w / BASE_WIDTH).min(h / BASE_HEIGHT) * ppp;
+    // The epsilon keeps an exact fit (1100 physical pixels at 150 % is 733.33 points) from
+    // rounding down a whole step; it overshoots by well under a pixel at most.
+    let snapped = (fit_physical * 2.0 + 1e-4).floor() / 2.0;
+    let physical = if snapped >= 0.5 {
+        snapped
+    } else {
+        fit_physical
+    };
+    (physical / ppp).min(requested)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn requested_zoom_when_it_fits() {
+        assert_eq!(fit_zoom(1.0, (1100.0, 710.0), 1.0), 1.0);
+        assert_eq!(fit_zoom(1.5, (1650.0, 1065.0), 1.25), 1.5);
+        // Larger windows do not enlarge the editor; rounding by a pixel is not a misfit.
+        assert_eq!(fit_zoom(1.0, (2000.0, 1500.0), 1.0), 1.0);
+        assert_eq!(fit_zoom(1.0, (1099.0, 709.0), 1.5), 1.0);
+    }
+
+    /// #19: at 150 % display scaling the host made a 1100 × 710 physical window, which is
+    /// 733 × 473 points. The editor draws at 1 physical pixel per mockup pixel, whole.
+    #[test]
+    fn too_small_window_fits_on_the_physical_pixel_grid() {
+        let ppp = 1.5;
+        let z = fit_zoom(1.0, (1100.0 / ppp, 710.0 / ppp), ppp);
+        assert!((z * ppp - 1.0).abs() < 1e-6, "{z}");
+        assert!(BASE_WIDTH * z * ppp <= 1100.0 + 0.5);
+        // 125 %: a 1100 × 710 physical window fits 1.0 exactly as well.
+        let z = fit_zoom(1.0, (880.0, 568.0), 1.25);
+        assert!((z * 1.25 - 1.0).abs() < 1e-6, "{z}");
+        // A 2x zoom request in that window falls back to the same fit.
+        assert_eq!(fit_zoom(2.0, (880.0, 568.0), 1.25), z);
+        // Height-limited: 1600 × 710 physical at 200 %.
+        let z = fit_zoom(1.0, (800.0, 355.0), 2.0);
+        assert!((z * 2.0 - 1.0).abs() < 1e-6, "{z}");
+    }
+
+    #[test]
+    fn fit_snaps_down_to_half_physical_pixels() {
+        // 1.3 physical pixels per mockup pixel available: 1.0 is used.
+        let z = fit_zoom(2.0, (1430.0, 923.0), 1.0);
+        assert_eq!(z, 1.0);
+        // 0.8 available at 100 %: 0.5, still on the art-pixel grid.
+        assert_eq!(fit_zoom(1.0, (880.0, 568.0), 1.0), 0.5);
+        // Below 0.5 the exact fit is used, so everything stays visible.
+        let z = fit_zoom(1.0, (440.0, 284.0), 1.0);
+        assert!((z - 0.4).abs() < 1e-6);
+        assert!(BASE_WIDTH * z <= 440.0 + 1e-3 && BASE_HEIGHT * z <= 284.0 + 1e-3);
+    }
+
+    #[test]
+    fn fit_ignores_bad_input() {
+        assert_eq!(fit_zoom(1.5, (0.0, 0.0), 1.0), 1.5);
+        assert_eq!(fit_zoom(1.0, (f32::NAN, 500.0), 1.0), 1.0);
+        let z = fit_zoom(1.0, (733.0, 473.0), f32::NAN);
+        assert_eq!(z, 0.5);
+    }
 
     #[test]
     fn zoom_snaps_to_steps() {
