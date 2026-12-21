@@ -1,0 +1,578 @@
+//! The parameter table the editor works with.
+//!
+//! [`ParamId`] mirrors the plugin's parameter IDs one to one. Ranges, defaults and mappings must
+//! match `crates/plugin/src/params.rs`; the plugin crate has a test that compares every entry, so
+//! the two cannot drift apart silently. The editor talks to the host only in normalized values
+//! (see [`ParamHost`](crate::ParamHost)) and uses this table to format values, reset to defaults
+//! and convert preset values.
+
+use egui::Color32;
+
+use crate::theme;
+
+/// Every host parameter, in the plugin's declaration order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[allow(missing_docs)]
+pub enum ParamId {
+    Push,
+    Ceiling,
+    OutTrim,
+    SatOn,
+    SatAmt,
+    SatTilt,
+    SatChar,
+    SatMix,
+    SatSide,
+    Ms,
+    ClipOn,
+    ClipShape,
+    ClipDetail,
+    ClipSym,
+    LimOn,
+    LimLook,
+    LimRel,
+    AutoRel,
+    LimLink,
+    TruePeak,
+    Oversampling,
+    Offline16,
+    Dither,
+    Delta,
+    MatchedBypass,
+    Bypass,
+}
+
+/// Number of parameters.
+pub const PARAM_COUNT: usize = 26;
+
+/// How a normalized value maps to the plain value of a float parameter.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Mapping {
+    /// Linear between min and max.
+    Linear,
+    /// nice-plug's `FloatRange::Skewed`, with the factor chosen so that `center` sits at 0.5.
+    SkewedCenter(f32),
+}
+
+/// The kind of control a parameter gets.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Kind {
+    /// A knob.
+    Float {
+        /// Minimum plain value.
+        min: f32,
+        /// Maximum plain value.
+        max: f32,
+        /// Normalized-to-plain mapping.
+        mapping: Mapping,
+        /// Unit shown after the value, e.g. `dB`.
+        unit: &'static str,
+        /// Digits after the decimal point.
+        decimals: usize,
+        /// Show a `+` for positive values.
+        signed: bool,
+        /// Arc grows from the centre of the knob instead of the left end.
+        bipolar: bool,
+    },
+    /// An on/off button.
+    Toggle,
+    /// A choice from a list; plain value is the index.
+    Choice(&'static [&'static str]),
+}
+
+/// Static description of one parameter.
+#[derive(Debug, Clone, Copy)]
+pub struct ParamSpec {
+    /// Stable parameter ID, identical to the plugin's `#[id = "..."]`.
+    pub key: &'static str,
+    /// Label on the knob or button, upper case as in the mockup.
+    pub label: &'static str,
+    /// Control kind and range.
+    pub kind: Kind,
+    /// Default as a plain value (bools 0/1, choices the index).
+    pub default: f32,
+    /// Accent colour of the knob arc or lit button.
+    pub color: Color32,
+    /// Help text for the hint line.
+    pub hint: &'static str,
+}
+
+const fn float(
+    min: f32,
+    max: f32,
+    unit: &'static str,
+    decimals: usize,
+    signed: bool,
+    bipolar: bool,
+) -> Kind {
+    Kind::Float {
+        min,
+        max,
+        mapping: Mapping::Linear,
+        unit,
+        decimals,
+        signed,
+        bipolar,
+    }
+}
+
+/// Oversampling choices.
+pub const OVERSAMPLING_CHOICES: &[&str] = &["1x", "2x", "4x", "8x"];
+/// Dither choices.
+pub const DITHER_CHOICES: &[&str] = &["Off", "24-bit", "16-bit TPDF", "16-bit shaped"];
+
+static SPECS: [ParamSpec; PARAM_COUNT] = [
+    ParamSpec {
+        key: "push",
+        label: "PUSH",
+        kind: float(0.0, 24.0, "dB", 1, true, false),
+        default: 14.0,
+        color: theme::CLIP,
+        hint: "Input gain into the whole chain. Saturation, clipper and limiter share the work.",
+    },
+    ParamSpec {
+        key: "ceiling",
+        label: "CEILING",
+        kind: float(-3.0, 0.0, "dB", 1, false, false),
+        default: -0.1,
+        color: theme::LIM,
+        hint: "Maximum output level in dBTP. Also the clipper threshold. The limiter catches what Detail lets through.",
+    },
+    ParamSpec {
+        key: "out_trim",
+        label: "TRIM",
+        kind: float(-12.0, 0.0, "dB", 1, false, false),
+        default: 0.0,
+        color: theme::NEUTRAL,
+        hint: "Output level after the limiter.",
+    },
+    ParamSpec {
+        key: "sat_on",
+        label: "SATURATION",
+        kind: Kind::Toggle,
+        default: 1.0,
+        color: theme::SAT,
+        hint: "Turns saturation on or off.",
+    },
+    ParamSpec {
+        key: "sat_amt",
+        label: "DRIVE",
+        kind: float(0.0, 100.0, "%", 0, false, false),
+        default: 30.0,
+        color: theme::SAT,
+        hint: "Saturation amount. Rounds off the first 1-2 dB of peaks before the clipper.",
+    },
+    ParamSpec {
+        key: "sat_tilt",
+        label: "TILT",
+        kind: float(0.0, 6.0, "dB", 1, false, false),
+        default: 2.0,
+        color: theme::SAT,
+        hint: "Highs saturate less by this amount.",
+    },
+    ParamSpec {
+        key: "sat_char",
+        label: "EVEN/ODD",
+        kind: float(0.0, 100.0, "%", 0, false, false),
+        default: 20.0,
+        color: theme::SAT,
+        hint: "Balance of even (warmer) and odd (harder) harmonics.",
+    },
+    ParamSpec {
+        key: "sat_mix",
+        label: "MIX",
+        kind: float(0.0, 100.0, "%", 0, false, false),
+        default: 100.0,
+        color: theme::SAT,
+        hint: "Dry/wet mix of the saturation.",
+    },
+    ParamSpec {
+        key: "sat_side",
+        label: "SIDE DRIVE",
+        kind: float(-12.0, 12.0, "dB", 1, true, true),
+        default: 0.0,
+        color: theme::SAT,
+        hint: "Extra drive for the side channel. Active in M/S mode.",
+    },
+    ParamSpec {
+        key: "ms",
+        label: "M/S",
+        kind: Kind::Toggle,
+        default: 0.0,
+        color: theme::SAT,
+        hint: "Saturates mid and side separately.",
+    },
+    ParamSpec {
+        key: "clip_on",
+        label: "DETAIL CLIPPER",
+        kind: Kind::Toggle,
+        default: 1.0,
+        color: theme::CLIP,
+        hint: "Turns the clipper on or off.",
+    },
+    ParamSpec {
+        key: "clip_shape",
+        label: "SHAPE",
+        kind: float(0.0, 100.0, "%", 0, false, false),
+        default: 75.0,
+        color: theme::CLIP,
+        hint: "Clipper curve, from the smoothest curve (0%) to a hard clip (100%).",
+    },
+    ParamSpec {
+        key: "clip_detail",
+        label: "DETAIL",
+        kind: float(0.0, 100.0, "%", 0, false, false),
+        default: 100.0,
+        color: theme::CLIP,
+        hint: "How much quiet detail passes through clipped peaks. 0% is a standard clipper.",
+    },
+    ParamSpec {
+        key: "clip_sym",
+        label: "SYMMETRY",
+        kind: float(-100.0, 100.0, "%", 0, true, true),
+        default: 0.0,
+        color: theme::CLIP,
+        hint: "Asymmetric clipping adds even harmonics. 0% is symmetric.",
+    },
+    ParamSpec {
+        key: "lim_on",
+        label: "LIMITER",
+        kind: Kind::Toggle,
+        default: 1.0,
+        color: theme::LIM,
+        hint: "Turns the limiter on or off. The ceiling still holds.",
+    },
+    ParamSpec {
+        key: "lim_look",
+        label: "LOOKAHEAD",
+        kind: float(0.5, 5.0, "ms", 1, false, false),
+        default: 1.5,
+        color: theme::LIM,
+        hint: "Longer is smoother. Shorter keeps more transient attack.",
+    },
+    ParamSpec {
+        key: "lim_rel",
+        label: "RELEASE",
+        kind: Kind::Float {
+            min: 10.0,
+            max: 500.0,
+            // Geometric mean of the range at the centre, like the plugin's release_range().
+            mapping: Mapping::SkewedCenter(70.710_68),
+            unit: "ms",
+            decimals: 0,
+            signed: false,
+            bipolar: false,
+        },
+        default: 80.0,
+        color: theme::LIM,
+        hint: "Limiter release time.",
+    },
+    ParamSpec {
+        key: "auto_rel",
+        label: "AUTO REL",
+        kind: Kind::Toggle,
+        default: 1.0,
+        color: theme::LIM,
+        hint: "Release adapts to the material. Fast after transients, slow during sustained reduction.",
+    },
+    ParamSpec {
+        key: "lim_link",
+        label: "LINK",
+        kind: float(0.0, 100.0, "%", 0, false, false),
+        default: 100.0,
+        color: theme::LIM,
+        hint: "Stereo link. 100% keeps the stereo image stable.",
+    },
+    ParamSpec {
+        key: "true_peak",
+        label: "TRUE PEAK",
+        kind: Kind::Toggle,
+        default: 1.0,
+        color: theme::LIM,
+        hint: "Detects inter-sample peaks, so the output stays under the ceiling after MP3/AAC encoding.",
+    },
+    ParamSpec {
+        key: "oversampling",
+        label: "OS",
+        kind: Kind::Choice(OVERSAMPLING_CHOICES),
+        default: 3.0,
+        color: theme::NEUTRAL,
+        hint: "Oversampling for saturation and clipper. Higher means less aliasing, more CPU and more latency.",
+    },
+    ParamSpec {
+        key: "offline16",
+        label: "16x RENDER",
+        kind: Kind::Toggle,
+        default: 1.0,
+        color: theme::NEUTRAL,
+        hint: "Uses 16x oversampling when the host renders offline.",
+    },
+    ParamSpec {
+        key: "dither",
+        label: "DITHER",
+        kind: Kind::Choice(DITHER_CHOICES),
+        default: 0.0,
+        color: theme::NEUTRAL,
+        hint: "Dither for the final export. Shaped moves the noise to less audible frequencies.",
+    },
+    ParamSpec {
+        key: "delta",
+        label: "DELTA",
+        kind: Kind::Toggle,
+        default: 0.0,
+        color: theme::DELTA,
+        hint: "Plays only the difference between input and output.",
+    },
+    ParamSpec {
+        key: "matched_bypass",
+        label: "MATCHED BYPASS",
+        kind: Kind::Toggle,
+        default: 0.0,
+        color: theme::NEUTRAL,
+        hint: "Bypass at matched loudness, for a fair comparison.",
+    },
+    ParamSpec {
+        key: "bypass",
+        label: "BYPASS",
+        kind: Kind::Toggle,
+        default: 0.0,
+        color: theme::NEUTRAL,
+        hint: "Host bypass.",
+    },
+];
+
+impl ParamId {
+    /// All parameters in declaration order.
+    pub const ALL: [ParamId; PARAM_COUNT] = [
+        ParamId::Push,
+        ParamId::Ceiling,
+        ParamId::OutTrim,
+        ParamId::SatOn,
+        ParamId::SatAmt,
+        ParamId::SatTilt,
+        ParamId::SatChar,
+        ParamId::SatMix,
+        ParamId::SatSide,
+        ParamId::Ms,
+        ParamId::ClipOn,
+        ParamId::ClipShape,
+        ParamId::ClipDetail,
+        ParamId::ClipSym,
+        ParamId::LimOn,
+        ParamId::LimLook,
+        ParamId::LimRel,
+        ParamId::AutoRel,
+        ParamId::LimLink,
+        ParamId::TruePeak,
+        ParamId::Oversampling,
+        ParamId::Offline16,
+        ParamId::Dither,
+        ParamId::Delta,
+        ParamId::MatchedBypass,
+        ParamId::Bypass,
+    ];
+
+    /// Position in [`ParamId::ALL`].
+    pub fn index(self) -> usize {
+        self as usize
+    }
+
+    /// The static description.
+    pub fn spec(self) -> &'static ParamSpec {
+        &SPECS[self.index()]
+    }
+
+    /// Stable parameter ID string.
+    pub fn key(self) -> &'static str {
+        self.spec().key
+    }
+
+    /// Looks a parameter up by its stable ID string.
+    pub fn from_key(key: &str) -> Option<ParamId> {
+        ParamId::ALL.into_iter().find(|id| id.key() == key)
+    }
+
+    /// Whether presets, A/B slots and snapshot undo include this parameter. Monitoring switches
+    /// (delta, matched bypass, host bypass) are left alone so loading a preset never changes
+    /// what the user is listening to.
+    pub fn in_snapshot(self) -> bool {
+        !matches!(
+            self,
+            ParamId::Delta | ParamId::MatchedBypass | ParamId::Bypass
+        )
+    }
+
+    /// Whether changing this parameter from the editor creates an undo step. As in the mockup,
+    /// delta and matched bypass are monitoring switches and are not undoable.
+    pub fn undoable(self) -> bool {
+        self.in_snapshot()
+    }
+
+    /// Default value, normalized.
+    pub fn default_normalized(self) -> f32 {
+        self.normalize(self.spec().default)
+    }
+
+    /// Plain value to normalized, clamped to the range.
+    pub fn normalize(self, plain: f32) -> f32 {
+        match self.spec().kind {
+            Kind::Float {
+                min, max, mapping, ..
+            } => {
+                let t = ((plain.clamp(min, max) - min) / (max - min)).clamp(0.0, 1.0);
+                match mapping {
+                    Mapping::Linear => t,
+                    Mapping::SkewedCenter(center) => t.powf(skew_factor(min, max, center)),
+                }
+            }
+            Kind::Toggle => {
+                if plain >= 0.5 {
+                    1.0
+                } else {
+                    0.0
+                }
+            }
+            Kind::Choice(options) => {
+                let last = (options.len() - 1) as f32;
+                (plain.round().clamp(0.0, last)) / last
+            }
+        }
+    }
+
+    /// Normalized value to plain, clamping the input to 0..1. Choices return the index.
+    pub fn unnormalize(self, normalized: f32) -> f32 {
+        let n = if normalized.is_finite() {
+            normalized.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        match self.spec().kind {
+            Kind::Float {
+                min, max, mapping, ..
+            } => {
+                let t = match mapping {
+                    Mapping::Linear => n,
+                    Mapping::SkewedCenter(center) => n.powf(skew_factor(min, max, center).recip()),
+                };
+                min + t * (max - min)
+            }
+            // Same rule as nice-plug's `BoolParam`: exactly 0.5 is off.
+            Kind::Toggle => {
+                if n > 0.5 {
+                    1.0
+                } else {
+                    0.0
+                }
+            }
+            Kind::Choice(options) => (n * (options.len() - 1) as f32).round(),
+        }
+    }
+
+    /// Display string for a normalized value, formatted like the mockup: `+14.0 dB`, `80 ms`,
+    /// `30 %`. Never prints `-0`.
+    pub fn format(self, normalized: f32) -> String {
+        let plain = self.unnormalize(normalized);
+        match self.spec().kind {
+            Kind::Float {
+                unit,
+                decimals,
+                signed,
+                ..
+            } => format!("{} {unit}", format_number(plain, decimals, signed)),
+            Kind::Toggle => if plain >= 0.5 { "On" } else { "Off" }.to_owned(),
+            Kind::Choice(options) => options[plain as usize].to_owned(),
+        }
+    }
+
+    /// Whether the value is "on" (toggles) given a normalized value.
+    pub fn is_on(normalized: f32) -> bool {
+        normalized > 0.5
+    }
+}
+
+/// nice-plug skew factor that puts `center` at normalized 0.5.
+fn skew_factor(min: f32, max: f32, center: f32) -> f32 {
+    0.5_f32.ln() / ((center - min) / (max - min)).ln()
+}
+
+/// Formats `value` with `decimals` digits; `signed` adds `+` to positive values.
+pub fn format_number(value: f32, decimals: usize, signed: bool) -> String {
+    let scale = 10f32.powi(decimals as i32);
+    let mut rounded = (value * scale).round() / scale;
+    if rounded == 0.0 {
+        rounded = 0.0; // drop the sign of -0.0
+    }
+    if signed && rounded > 0.0 {
+        format!("+{rounded:.decimals$}")
+    } else {
+        format!("{rounded:.decimals$}")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn table_is_in_declaration_order() {
+        for (i, id) in ParamId::ALL.into_iter().enumerate() {
+            assert_eq!(id.index(), i);
+            assert_eq!(ParamId::from_key(id.key()), Some(id));
+        }
+        assert_eq!(ParamId::from_key("nope"), None);
+    }
+
+    #[test]
+    fn linear_mapping_round_trips() {
+        let p = ParamId::Push;
+        assert_eq!(p.normalize(12.0), 0.5);
+        assert_eq!(p.unnormalize(0.5), 12.0);
+        assert_eq!(p.normalize(-5.0), 0.0);
+        assert_eq!(p.normalize(99.0), 1.0);
+        assert_eq!(p.unnormalize(f32::NAN), 0.0);
+        let c = ParamId::Ceiling;
+        assert!((c.unnormalize(c.normalize(-0.1)) + 0.1).abs() < 1e-6);
+    }
+
+    #[test]
+    fn release_centre_is_geometric_mean() {
+        let r = ParamId::LimRel;
+        assert!((r.unnormalize(0.5) - (10.0_f32 * 500.0).sqrt()).abs() < 0.01);
+        assert!((r.unnormalize(r.normalize(80.0)) - 80.0).abs() < 1e-3);
+        assert_eq!(r.unnormalize(0.0), 10.0);
+    }
+
+    #[test]
+    fn choices_and_toggles() {
+        let os = ParamId::Oversampling;
+        assert_eq!(os.default_normalized(), 1.0);
+        assert_eq!(os.normalize(1.0), 1.0 / 3.0);
+        assert_eq!(os.unnormalize(0.34), 1.0);
+        assert_eq!(os.format(2.0 / 3.0), "4x");
+        assert_eq!(ParamId::Ms.default_normalized(), 0.0);
+        assert_eq!(ParamId::SatOn.default_normalized(), 1.0);
+    }
+
+    #[test]
+    fn formats_like_the_mockup() {
+        let f = |id: ParamId, plain: f32| id.format(id.normalize(plain));
+        assert_eq!(f(ParamId::Push, 14.0), "+14.0 dB");
+        assert_eq!(f(ParamId::Push, 0.0), "0.0 dB");
+        assert_eq!(f(ParamId::Ceiling, -0.1), "-0.1 dB");
+        assert_eq!(f(ParamId::SatAmt, 30.0), "30 %");
+        assert_eq!(f(ParamId::LimRel, 80.0), "80 ms");
+        assert_eq!(f(ParamId::ClipSym, 0.0), "0 %");
+        assert_eq!(f(ParamId::ClipSym, -35.0), "-35 %");
+        assert_eq!(f(ParamId::SatSide, 4.0), "+4.0 dB");
+        assert_eq!(format_number(-0.04, 1, false), "0.0");
+    }
+
+    #[test]
+    fn monitoring_switches_are_not_in_snapshots() {
+        assert!(!ParamId::Delta.in_snapshot());
+        assert!(!ParamId::MatchedBypass.in_snapshot());
+        assert!(!ParamId::Bypass.in_snapshot());
+        assert!(ParamId::Oversampling.in_snapshot());
+        assert!(ParamId::Push.undoable());
+    }
+}

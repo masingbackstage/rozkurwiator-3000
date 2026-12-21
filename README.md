@@ -8,7 +8,7 @@ Signal chain: saturation → detail-preserving clipper → true-peak limiter.
 
 ## Status
 
-M0: scaffolding. The plugin loads, exposes every parameter and saves its state, but only applies Push, a hard clamp at the ceiling and the output trim. There is no editor yet; hosts show their generic parameter UI.
+M0: scaffolding. The plugin loads, exposes every parameter and saves its state, but only applies Push, a hard clamp at the ceiling and the output trim. The pixel-art editor (M6) follows the mockup; loudness readouts and Learn arrive with M5.
 
 See [`docs/PLAN.md`](docs/PLAN.md) for the plan. The UI mockup is in [`design/ui-mockup.html`](design/ui-mockup.html). Open it in a browser. It runs a simplified signal simulation, so the knobs, meters and displays respond.
 
@@ -16,7 +16,14 @@ See [`docs/PLAN.md`](docs/PLAN.md) for the plan. The UI mockup is in [`design/ui
 
 Rust 1.98.0 is pinned in `rust-toolchain.toml`. If rustup does not install it automatically, run `rustup toolchain install`.
 
-On Linux no extra system packages are needed yet. The editor (M6) will need the X11/OpenGL development packages listed in `.github/workflows/ci.yml`.
+On Linux the editor needs the X11/OpenGL development packages:
+
+```sh
+sudo apt-get install pkg-config libgl-dev libx11-xcb-dev libxcb1-dev libxcb-dri2-0-dev \
+  libxcb-icccm4-dev libxcursor-dev libxkbcommon-dev libxcb-shape0-dev libxcb-xfixes0-dev
+```
+
+To render the editor to PNG files without a window (demo data, no host): `cargo run -p rozkurwiator-ui --example snapshot --release -- <output-dir>`.
 
 Build the plugin bundles:
 

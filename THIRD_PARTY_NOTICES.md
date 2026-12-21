@@ -21,11 +21,15 @@ bindings for the [CLAP](https://github.com/free-audio/clap) plugin API (MIT).
 Plugin framework: [nice-plug](https://codeberg.org/RustAudio/nice-plug) (ISC), a fork of
 nih-plug.
 
-## Silkscreen font (planned)
+## Silkscreen font
 
-The editor (milestone M6) will embed the Silkscreen pixel font by Jason Kottke, licensed
-under the SIL Open Font License 1.1. The font is not included yet. When it is, its licence
-text will ship next to it and be added here.
+The editor embeds the Silkscreen pixel font (`assets/fonts/Silkscreen-Regular.ttf`, from
+[google/fonts](https://github.com/google/fonts/tree/main/ofl/silkscreen)).
+
+- Copyright 2001 The Silkscreen Project Authors (Jason Kottke)
+- Licence: SIL Open Font License 1.1, full text in [`assets/fonts/OFL.txt`](assets/fonts/OFL.txt)
+
+The font is embedded unmodified; the licence permits bundling it with software.
 
 ## Other Rust crates
 
