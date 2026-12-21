@@ -70,6 +70,7 @@ use crate::oversampling::{MAX_FACTOR_LOG2, Oversampler, RateFamily, latency_samp
 use crate::params::EngineParams;
 use crate::util::{DelayLine, db_to_lin, flush_denormal_f64};
 use envelope::HoldBox;
+use shape::{clip_antiderivative, clip_residual};
 use split::Split;
 
 /// ρ at DETAIL 100%: the ride budget as a fraction of the ceiling.
@@ -180,50 +181,137 @@ impl Derived {
         }
     }
 
-    #[inline]
-    fn thresholds(&self, env_p: f64, env_n: f64) -> (f64, f64) {
-        let lo = MIN_THRESHOLD * self.t;
-        (
-            (self.t - ENV_MARGIN * env_p)
-                .min(self.cp_sym)
-                .clamp(lo, self.t),
-            (self.t - ENV_MARGIN * env_n)
-                .min(self.cn_sym)
-                .clamp(lo, self.t),
-        )
+    /// Threshold of one polarity: `clamp(min(T − ENV_MARGIN·env, c_sym), T/4, T)`.
+    #[inline(always)]
+    fn threshold(&self, env: f64, c_sym: f64) -> f64 {
+        // `max` then `min` is `clamp(lo, T)` for `lo ≤ T`, and vectorizes.
+        (self.t - ENV_MARGIN * env)
+            .min(c_sym)
+            .max(MIN_THRESHOLD * self.t)
+            .min(self.t)
     }
 }
 
-/// Antiderivative of the asymmetric clip residual `c·g(b/c)` (`c = c₊` for `b ≥ 0`, else
-/// `c₋`). Continuous at 0 because `G(0) = 0`.
-#[inline]
-fn clip_antiderivative(b: f64, cp: f64, cn: f64, tab: &ShapeTables) -> f64 {
-    let c = if b >= 0.0 { cp } else { cn };
-    let u = b / c;
-    if tab.is_hard() {
-        let a = u.abs();
-        if a <= 1.0 {
-            0.0
-        } else {
-            c * c * (a - 0.5 - 0.5 * u * u)
+/// Oversampled samples per pass of [`Channel::process`]: the ride, envelope, delay and clip
+/// run as separate passes over chunks of this length, so the table lookups and ADAA
+/// quotients vectorize.
+const CHUNK: usize = 256;
+
+/// ADAA1 quotients `a[j] = (hi[j] − lo[j]) / (x[j + 1] − x[j])` for every `j`. Returns
+/// whether any segment has `|x[j + 1] − x[j]| ≤ ADAA_EPS` (those need the midpoint fallback
+/// instead).
+fn quotients(x: &[f64], hi: &[f64], lo: &[f64], a: &mut [f64]) -> bool {
+    let m = a.len();
+    let (x, hi, lo) = (&x[..=m], &hi[..m], &lo[..m]);
+    #[cfg(target_arch = "x86_64")]
+    if crate::simd::avx2() {
+        // SAFETY: AVX2 is available (runtime check).
+        return unsafe { quotients_avx2(x, hi, lo, a) };
+    }
+    let mut small = false;
+    for (j, a) in a.iter_mut().enumerate() {
+        let d = x[j + 1] - x[j];
+        *a = (hi[j] - lo[j]) / d;
+        small |= needs_fallback(d);
+    }
+    small
+}
+
+/// Whether ADAA1 uses the midpoint fallback for the step `d` (also for NaN).
+#[inline(always)]
+#[allow(clippy::neg_cmp_op_on_partial_ord)]
+fn needs_fallback(d: f64) -> bool {
+    !(d.abs() > ADAA_EPS)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+fn quotients_avx2(x: &[f64], hi: &[f64], lo: &[f64], a: &mut [f64]) -> bool {
+    use std::arch::x86_64::*;
+    let m = a.len();
+    assert!(x.len() > m && hi.len() >= m && lo.len() >= m);
+    let sign = _mm256_set1_pd(-0.0);
+    let eps = _mm256_set1_pd(ADAA_EPS);
+    let mut small = _mm256_setzero_pd();
+    let mut j = 0;
+    while j + 4 <= m {
+        // SAFETY: `j + 4 <= m`, and `x` has `m + 1` elements.
+        unsafe {
+            let d = _mm256_sub_pd(
+                _mm256_loadu_pd(x.as_ptr().add(j + 1)),
+                _mm256_loadu_pd(x.as_ptr().add(j)),
+            );
+            let q = _mm256_div_pd(
+                _mm256_sub_pd(
+                    _mm256_loadu_pd(hi.as_ptr().add(j)),
+                    _mm256_loadu_pd(lo.as_ptr().add(j)),
+                ),
+                d,
+            );
+            small = _mm256_or_pd(
+                small,
+                _mm256_cmp_pd::<_CMP_NGT_UQ>(_mm256_andnot_pd(sign, d), eps),
+            );
+            _mm256_storeu_pd(a.as_mut_ptr().add(j), q);
         }
-    } else {
-        c * c * tab.antiderivative(u)
+        j += 4;
+    }
+    let mut any = _mm256_movemask_pd(small) != 0;
+    for k in j..m {
+        let d = x[k + 1] - x[k];
+        a[k] = (hi[k] - lo[k]) / d;
+        any |= needs_fallback(d);
+    }
+    any
+}
+
+/// Per-chunk scratch of one channel (allocated in `OsPath::new`). Arrays marked "+1" hold
+/// the previous chunk's last value at index 0.
+#[derive(Debug, Clone)]
+struct Scratch {
+    /// Oversampled input `xd↑` (+1).
+    xs: Vec<f32>,
+    /// Ride input `h` (+1).
+    h: Vec<f64>,
+    /// Ride antiderivative (+1).
+    big: Vec<f64>,
+    /// ADAA1 outputs (+1), of the ride and then of the clip.
+    a: Vec<f64>,
+    /// Body before the delay, and the thresholds.
+    b: Vec<f64>,
+    cp: Vec<f64>,
+    cn: Vec<f64>,
+    /// Delayed body (+1).
+    bd: Vec<f64>,
+    /// Clip antiderivative at the segment's end and start (envelope inputs before that).
+    g1: Vec<f64>,
+    g0: Vec<f64>,
+    /// Error of the current table.
+    e: Vec<f64>,
+}
+
+impl Scratch {
+    fn new() -> Self {
+        let v = |len| vec![0.0; len];
+        Self {
+            xs: vec![0.0; CHUNK + 1],
+            h: v(CHUNK + 1),
+            big: v(CHUNK + 1),
+            a: v(CHUNK + 1),
+            b: v(CHUNK),
+            cp: v(CHUNK),
+            cn: v(CHUNK),
+            bd: v(CHUNK + 1),
+            g1: v(CHUNK),
+            g0: v(CHUNK),
+            e: v(CHUNK),
+        }
     }
 }
 
-/// The asymmetric clip residual `c·g(b/c)`.
-#[inline]
-fn clip_residual(b: f64, cp: f64, cn: f64, tab: &ShapeTables) -> f64 {
-    let c = if b >= 0.0 { cp } else { cn };
-    if tab.is_hard() {
-        b.clamp(-c, c) - b
-    } else {
-        c * tab.residual(b / c)
-    }
-}
-
-/// ADAA1 of the clip residual `c·g(b/c)` over the segment `[b0, b1]`, thresholds held.
+/// ADAA1 of the clip residual for one chunk and one table, into `sc.a[1..=m]`: the segment
+/// `[bd[j], bd[j + 1]]` with thresholds `cp[j]`, `cn[j]` held. With `steady` thresholds the
+/// segment's start value is the previous segment's end value.
 ///
 /// The caller averages two consecutive outputs, which centres the result on the sample
 /// between the segments (plain ADAA1 lags by half a sample, and in residual form that lag
@@ -231,41 +319,34 @@ fn clip_residual(b: f64, cp: f64, cn: f64, tab: &ShapeTables) -> f64 {
 /// first-order consistency term `(tri(b) − b)·k̄` would cancel it too, but it measured 3–10 dB
 /// more aliasing (8x sweep: hard -69 vs -72 dB, SHAPE 75% DETAIL 100% -78 vs -84 dB; 1x
 /// hard -16 vs -26 dB), so it is not used.
-#[inline]
-fn clip_adaa(b0: f64, b1: f64, cp: f64, cn: f64, tab: &ShapeTables, cache: &mut AntiCache) -> f64 {
-    let d = b1 - b0;
-    if d.abs() > ADAA_EPS {
-        let sigma = tab.sigma();
-        let g0 = if cache.key == [b0, cp, cn, sigma] {
-            cache.value
-        } else {
-            clip_antiderivative(b0, cp, cn, tab)
-        };
-        let g1 = clip_antiderivative(b1, cp, cn, tab);
-        *cache = AntiCache {
-            key: [b1, cp, cn, sigma],
-            value: g1,
-        };
-        (g1 - g0) / d
+#[inline(always)]
+fn clip_quotients(sc: &mut Scratch, m: usize, tab: &ShapeTables, steady: bool) {
+    let Scratch {
+        a,
+        cp,
+        cn,
+        bd,
+        g1,
+        g0,
+        ..
+    } = sc;
+    let (cp, cn, bd) = (&cp[..m], &cn[..m], &bd[..=m]);
+    tab.clip_antiderivative_block(&bd[1..], cp, cn, &mut g1[..m]);
+    if steady {
+        g0[0] = clip_antiderivative(bd[0], cp[0], cn[0], tab);
+        g0.copy_within(..m - 1, 1);
+        g0[1..m].copy_from_slice(&g1[..m - 1]);
     } else {
-        cache.key[0] = f64::NAN;
-        clip_residual(0.5 * (b0 + b1), cp, cn, tab)
+        tab.clip_antiderivative_block(&bd[..m], cp, cn, &mut g0[..m]);
     }
-}
-
-/// The last clip antiderivative evaluated, keyed by `(b, c₊, c₋, σ)`: with steady
-/// thresholds each oversampled sample needs one table evaluation instead of two.
-#[derive(Debug, Clone, Copy)]
-struct AntiCache {
-    key: [f64; 4],
-    value: f64,
-}
-
-impl AntiCache {
-    const EMPTY: Self = Self {
-        key: [f64::NAN; 4],
-        value: 0.0,
-    };
+    let a = &mut a[1..=m];
+    if quotients(bd, &g1[..m], &g0[..m], a) {
+        for (j, a) in a.iter_mut().enumerate() {
+            if needs_fallback(bd[j + 1] - bd[j]) {
+                *a = clip_residual(0.5 * (bd[j] + bd[j + 1]), cp[j], cn[j], tab);
+            }
+        }
+    }
 }
 
 /// Crossfade state between the two shape table slots, for one block.
@@ -275,6 +356,210 @@ struct Fade<'a> {
     /// The table being faded in, and the fade position at the block start and per sample.
     next: Option<(&'a ShapeTables, f64, f64)>,
     cur_slot: usize,
+}
+
+/// The oversampled-rate part of one channel: ride, envelope, body delay and clip.
+#[derive(Debug, Clone)]
+struct OsPath {
+    x_prev: f32,
+    h_prev: f64,
+    q_adaa_prev: f64,
+    env_p: HoldBox,
+    env_n: HoldBox,
+    /// Delay of the body `b` that aligns it with the envelope.
+    bdelay: Vec<f32>,
+    bpos: usize,
+    blen: usize,
+    b_prev: f64,
+    /// Previous clip ADAA1 output for each table slot.
+    clip_adaa_prev: [f64; 2],
+    sc: Scratch,
+}
+
+impl OsPath {
+    fn new(max_os: usize) -> Self {
+        Self {
+            x_prev: 0.0,
+            h_prev: 0.0,
+            q_adaa_prev: 0.0,
+            env_p: HoldBox::new(max_os + 1),
+            env_n: HoldBox::new(max_os + 1),
+            bdelay: vec![0.0; max_os],
+            bpos: 0,
+            blen: 0,
+            b_prev: 0.0,
+            clip_adaa_prev: [0.0; 2],
+            sc: Scratch::new(),
+        }
+    }
+
+    /// See [`Channel::configure`].
+    fn configure(&mut self, env_os: usize) {
+        let env_os = env_os.max(3);
+        self.env_p.set_lengths(env_os + 1, env_os - 1);
+        self.env_n.set_lengths(env_os + 1, env_os - 1);
+        self.blen = env_os - 2;
+        self.reset();
+    }
+
+    fn reset(&mut self) {
+        self.x_prev = 0.0;
+        self.reset_ride();
+        self.bdelay.fill(0.0);
+        self.bpos = 0;
+        self.b_prev = 0.0;
+        self.clip_adaa_prev = [0.0; 2];
+    }
+
+    fn reset_ride(&mut self) {
+        self.h_prev = 0.0;
+        self.q_adaa_prev = 0.0;
+        self.env_p.reset();
+        self.env_n.reset();
+    }
+
+    /// Replaces the oversampled body `xu` by the clip error. `hu` is the oversampled high
+    /// band (empty when the ride is off).
+    fn run(&mut self, xu: &mut [f32], hu: &[f32], d: &Derived, fade: Fade, rt: &RideTable) {
+        #[cfg(target_arch = "x86_64")]
+        if crate::simd::avx2() {
+            // SAFETY: AVX2 is available (runtime check).
+            unsafe { self.run_avx2(xu, hu, d, fade, rt) };
+            return;
+        }
+        self.run_generic(xu, hu, d, fade, rt);
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2")]
+    fn run_avx2(&mut self, xu: &mut [f32], hu: &[f32], d: &Derived, fade: Fade, rt: &RideTable) {
+        self.run_generic(xu, hu, d, fade, rt);
+    }
+
+    #[inline(always)]
+    fn run_generic(&mut self, xu: &mut [f32], hu: &[f32], d: &Derived, fade: Fade, rt: &RideTable) {
+        let total = xu.len();
+        let ride = d.r > 0.0;
+        let mut j0 = 0;
+        while j0 < total {
+            let m = CHUNK.min(total - j0);
+            let hu = if ride { &hu[j0..j0 + m] } else { &[][..] };
+            self.chunk(&mut xu[j0..j0 + m], hu, j0, d, fade, rt);
+            j0 += m;
+        }
+    }
+
+    /// One chunk of at most [`CHUNK`] samples; `j0` is its offset in the block (for the
+    /// table crossfade).
+    #[inline(always)]
+    fn chunk(
+        &mut self,
+        xu: &mut [f32],
+        hu: &[f32],
+        j0: usize,
+        d: &Derived,
+        fade: Fade,
+        rt: &RideTable,
+    ) {
+        let m = xu.len();
+        let ride = d.r > 0.0;
+        let sc = &mut self.sc;
+        sc.xs[0] = self.x_prev;
+        sc.xs[1..=m].copy_from_slice(xu);
+        self.x_prev = sc.xs[m];
+
+        // Ride and body, centred on the previous oversampled sample, then the thresholds.
+        if ride {
+            let (r, inv_r) = (d.r, 1.0 / d.r);
+            sc.h[0] = self.h_prev;
+            for (h, &v) in sc.h[1..=m].iter_mut().zip(hu) {
+                *h = f64::from(v);
+            }
+            sc.big[0] = rt.antiderivative(self.h_prev, r, inv_r);
+            rt.antiderivative_block(&sc.h[1..=m], r, inv_r, &mut sc.big[1..=m]);
+            sc.a[0] = self.q_adaa_prev;
+            rt.adaa_block(&sc.h, &sc.big, r, inv_r, ADAA_EPS, &mut sc.a[1..=m]);
+            let (h, a, xs) = (&sc.h[..=m], &sc.a[..=m], &sc.xs[..=m]);
+            let (b, ep_in, en_in) = (&mut sc.b[..m], &mut sc.g1[..m], &mut sc.g0[..m]);
+            for j in 0..m {
+                let q = 0.5 * (a[j + 1] + a[j]);
+                let ride_now = h[j] - q;
+                b[j] = f64::from(xs[j]) - ride_now;
+                ep_in[j] = ride_now.max(0.0);
+                en_in[j] = (-ride_now).max(0.0);
+            }
+            self.q_adaa_prev = sc.a[m];
+            self.h_prev = sc.h[m];
+            self.env_p.process_block(&sc.g1[..m], &mut sc.cp[..m]);
+            self.env_n.process_block(&sc.g0[..m], &mut sc.cn[..m]);
+            for cp in &mut sc.cp[..m] {
+                *cp = d.threshold(*cp, d.cp_sym);
+            }
+            for cn in &mut sc.cn[..m] {
+                *cn = d.threshold(*cn, d.cn_sym);
+            }
+        } else {
+            for (b, &x) in sc.b[..m].iter_mut().zip(&sc.xs[..m]) {
+                *b = f64::from(x);
+            }
+            sc.cp[..m].fill(d.cp_sym);
+            sc.cn[..m].fill(d.cn_sym);
+        }
+
+        // Body delayed into line with the envelope.
+        sc.bd[0] = self.b_prev;
+        let blen = self.blen;
+        if blen == 0 {
+            sc.bd[1..=m].copy_from_slice(&sc.b[..m]);
+        } else {
+            let mut k = 0;
+            while k < m {
+                let pos = self.bpos;
+                let len = (blen - pos).min(m - k);
+                let ring = &mut self.bdelay[pos..pos + len];
+                for ((bd, b), slot) in sc.bd[k + 1..k + 1 + len]
+                    .iter_mut()
+                    .zip(&sc.b[k..k + len])
+                    .zip(ring)
+                {
+                    *bd = f64::from(*slot);
+                    *slot = *b as f32;
+                }
+                self.bpos = if pos + len == blen { 0 } else { pos + len };
+                k += len;
+            }
+        }
+        self.b_prev = sc.bd[m];
+
+        // Clip, averaging two consecutive ADAA1 outputs.
+        let cur = fade.cur_slot;
+        let other = 1 - cur;
+        sc.a[0] = self.clip_adaa_prev[cur];
+        clip_quotients(sc, m, fade.cur, !ride);
+        for (e, a) in sc.e[..m].iter_mut().zip(sc.a[..=m].windows(2)) {
+            *e = 0.5 * (a[1] + a[0]);
+        }
+        self.clip_adaa_prev[cur] = sc.a[m];
+        if let Some((next, start, step)) = fade.next {
+            sc.a[0] = self.clip_adaa_prev[other];
+            clip_quotients(sc, m, next, !ride);
+            for (j, (y, (&e_cur, a))) in xu
+                .iter_mut()
+                .zip(sc.e[..m].iter().zip(sc.a[..=m].windows(2)))
+                .enumerate()
+            {
+                let e_next = 0.5 * (a[1] + a[0]);
+                let alpha = (start + (j0 + j) as f64 * step).min(1.0);
+                *y = (e_cur + alpha * (e_next - e_cur)) as f32;
+            }
+            self.clip_adaa_prev[other] = sc.a[m];
+        } else {
+            self.clip_adaa_prev[other] = self.clip_adaa_prev[cur];
+            for (y, &e) in xu.iter_mut().zip(&sc.e[..m]) {
+                *y = e as f32;
+            }
+        }
+    }
 }
 
 /// One channel of the clipper (without the trim).
@@ -290,20 +575,7 @@ struct Channel {
     xd: Vec<f32>,
     high: Vec<f32>,
     err: Vec<f32>,
-    // Oversampled-rate state.
-    x_prev: f32,
-    h_prev: f64,
-    q_adaa_prev: f64,
-    env_p: HoldBox,
-    env_n: HoldBox,
-    /// Delay of the body `b` that aligns it with the envelope.
-    bdelay: Vec<f32>,
-    bpos: usize,
-    blen: usize,
-    b_prev: f64,
-    /// Previous clip ADAA1 output for each table slot.
-    clip_adaa_prev: [f64; 2],
-    anti_cache: [AntiCache; 2],
+    os: OsPath,
     /// DC blocker on the decimated error.
     hp_x1: f64,
     hp_y1: f64,
@@ -327,17 +599,7 @@ impl Channel {
             xd: vec![0.0; max_block],
             high: vec![0.0; max_block],
             err: vec![0.0; max_block],
-            x_prev: 0.0,
-            h_prev: 0.0,
-            q_adaa_prev: 0.0,
-            env_p: HoldBox::new(max_os + 1),
-            env_n: HoldBox::new(max_os + 1),
-            bdelay: vec![0.0; max_os],
-            bpos: 0,
-            blen: 0,
-            b_prev: 0.0,
-            clip_adaa_prev: [0.0; 2],
-            anti_cache: [AntiCache::EMPTY; 2],
+            os: OsPath::new(max_os),
             hp_x1: 0.0,
             hp_y1: 0.0,
             ride_on: false,
@@ -353,26 +615,14 @@ impl Channel {
     /// The envelope (hold `env_os + 1`, box `env_os − 1`) then covers the ride at the three
     /// body samples each error sample uses.
     fn configure(&mut self, env_os: usize) {
-        let env_os = env_os.max(3);
-        self.env_p.set_lengths(env_os + 1, env_os - 1);
-        self.env_n.set_lengths(env_os + 1, env_os - 1);
-        self.blen = env_os - 2;
+        self.os.configure(env_os);
         self.reset_os_state();
     }
 
     fn reset_os_state(&mut self) {
         self.os_x.reset();
         self.os_h.reset();
-        self.x_prev = 0.0;
-        self.h_prev = 0.0;
-        self.q_adaa_prev = 0.0;
-        self.env_p.reset();
-        self.env_n.reset();
-        self.bdelay.fill(0.0);
-        self.bpos = 0;
-        self.b_prev = 0.0;
-        self.clip_adaa_prev = [0.0; 2];
-        self.anti_cache = [AntiCache::EMPTY; 2];
+        self.os.reset();
         self.hp_x1 = 0.0;
         self.hp_y1 = 0.0;
     }
@@ -409,10 +659,7 @@ impl Channel {
             // The ride's state is stale (or about to be unused): start it from silence.
             self.ride_on = ride;
             self.os_h.reset();
-            self.h_prev = 0.0;
-            self.q_adaa_prev = 0.0;
-            self.env_p.reset();
-            self.env_n.reset();
+            self.os.reset_ride();
         }
         let high = if ride {
             Some(&mut self.high[..n])
@@ -421,99 +668,13 @@ impl Channel {
         };
         self.split.process(x, &mut self.xd[..n], high);
 
-        let Self {
-            os_x,
-            os_h,
-            xd,
-            high,
-            x_prev,
-            h_prev,
-            q_adaa_prev,
-            env_p,
-            env_n,
-            bdelay,
-            bpos,
-            blen,
-            b_prev,
-            clip_adaa_prev,
-            anti_cache,
-            ..
-        } = self;
-        let xu = os_x.process_up(&xd[..n], factor);
+        let xu = self.os_x.process_up(&self.xd[..n], factor);
         let hu: &[f32] = if ride {
-            os_h.process_up(&high[..n], factor)
+            self.os_h.process_up(&self.high[..n], factor)
         } else {
             &[]
         };
-        let r = d.r;
-        let inv_r = if ride { 1.0 / r } else { 0.0 };
-        let mut q_big_prev = if ride {
-            rt.antiderivative(*h_prev, r, inv_r)
-        } else {
-            0.0
-        };
-        let blen = *blen;
-        let other = 1 - fade.cur_slot;
-        for j in 0..xu.len() {
-            // Body and ride, centred on the previous oversampled sample.
-            let (b, ride_now) = if ride {
-                let h1 = f64::from(hu[j]);
-                let h0 = *h_prev;
-                let q_big = rt.antiderivative(h1, r, inv_r);
-                let dh = h1 - h0;
-                let a = if dh.abs() > ADAA_EPS {
-                    (q_big - q_big_prev) / dh
-                } else {
-                    rt.residual(0.5 * (h0 + h1), r, inv_r)
-                };
-                q_big_prev = q_big;
-                let q = 0.5 * (a + *q_adaa_prev);
-                *q_adaa_prev = a;
-                *h_prev = h1;
-                let ride_now = h0 - q;
-                (f64::from(*x_prev) - ride_now, ride_now)
-            } else {
-                (f64::from(*x_prev), 0.0)
-            };
-            *x_prev = xu[j];
-
-            let (cp, cn) = if ride {
-                let ep = env_p.process(ride_now.max(0.0));
-                let en = env_n.process((-ride_now).max(0.0));
-                d.thresholds(ep, en)
-            } else {
-                (d.cp_sym, d.cn_sym)
-            };
-
-            // Body delayed into line with the envelope.
-            let bd = if blen == 0 {
-                b
-            } else {
-                let out = f64::from(bdelay[*bpos]);
-                bdelay[*bpos] = b as f32;
-                *bpos += 1;
-                if *bpos == blen {
-                    *bpos = 0;
-                }
-                out
-            };
-
-            let a_cur = clip_adaa(*b_prev, bd, cp, cn, fade.cur, &mut anti_cache[0]);
-            let e_cur = 0.5 * (a_cur + clip_adaa_prev[fade.cur_slot]);
-            clip_adaa_prev[fade.cur_slot] = a_cur;
-            let e = if let Some((next, start, step)) = fade.next {
-                let a_next = clip_adaa(*b_prev, bd, cp, cn, next, &mut anti_cache[1]);
-                let e_next = 0.5 * (a_next + clip_adaa_prev[other]);
-                clip_adaa_prev[other] = a_next;
-                let alpha = (start + j as f64 * step).min(1.0);
-                e_cur + alpha * (e_next - e_cur)
-            } else {
-                clip_adaa_prev[other] = a_cur;
-                e_cur
-            };
-            *b_prev = bd;
-            xu[j] = e as f32;
-        }
+        self.os.run(xu, hu, d, fade, rt);
         self.os_x.process_down(&mut self.err[..n]);
 
         for ((s, &e), &w) in x.iter_mut().zip(&self.err[..n]).zip(weights) {
@@ -915,9 +1076,7 @@ impl DetailClipper {
                 ch.idle(x);
             }
             let trim_on = on && self.trim_on;
-            for (s, &w) in x.iter_mut().zip(weights) {
-                *s = trim.process_sample_weighted(*s, target, if trim_on { w } else { 0.0 });
-            }
+            trim.process_block(x, target, weights, trim_on);
             // Gain reduction where the input is loud enough for it to mean something.
             let in_peak = aligned[..n].iter().fold(0.0f32, |m, a| m.max(a.abs()));
             if in_peak > half {

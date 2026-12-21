@@ -667,12 +667,16 @@ fn sweep_alias_db(factor: u32, p: &ClipperParams) -> f64 {
 }
 
 /// Sweep limits at 8x. With DETAIL 100% on a full-scale high tone (+6 dB over T above
-/// 15 kHz) the ride's `tanh` runs deep into saturation and its corners fold over: the worst
-/// frames sit at 16–19 kHz, about -82 dB at 8x and -108 dB at 16x. Fixed tones up to 12 kHz
-/// meet -90 dB with DETAIL 100% too (`aliasing_fixed_tones`).
+/// 15 kHz) the ride's `tanh` runs deep into saturation (`h/r` ≈ 6.7, a near-square ride) and
+/// its ADAA1 lets the corners fold over. Inside clipped stretches the output is `c + ride`,
+/// so that fold-over reaches the output; the lowered threshold makes those stretches long.
+/// It is not the envelope: a threshold frozen at its steady value changes it by < 2 dB. The
+/// worst frames sit at 16–19 kHz: -83.8 dB (SHAPE 75%) and -82.2 dB (SHAPE 0%) at 8x,
+/// -108 dB at 16x. Fixed tones up to 12 kHz meet -90 dB with DETAIL 100% too
+/// (`aliasing_fixed_tones`).
 fn sweep_limit(shape: f32, detail: f32) -> f64 {
     if detail > 0.0 {
-        alias_limit(shape).max(-80.0)
+        alias_limit(shape).max(-82.0)
     } else {
         alias_limit(shape)
     }

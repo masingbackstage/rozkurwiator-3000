@@ -61,6 +61,7 @@
 
 pub mod curve;
 pub mod filters;
+mod math;
 
 use crate::oversampling::{MAX_FACTOR_LOG2, Oversampler, RateFamily, latency_samples};
 use crate::params::EngineParams;
@@ -193,6 +194,9 @@ struct Channel {
     adaa: Adaa1,
     shape: Shape,
     dry: Delay,
+    /// Oversampled `v = g·x/T` and `Ψ(v)` of one sub-block.
+    v: Vec<f64>,
+    p: Vec<f64>,
 }
 
 impl Channel {
@@ -313,6 +317,8 @@ impl Saturation {
             adaa: Adaa1::new(),
             shape: Shape::default(),
             dry: Delay::new(latency),
+            v: vec![0.0; SUB_BLOCK << MAX_FACTOR_LOG2],
+            p: vec![0.0; SUB_BLOCK << MAX_FACTOR_LOG2],
         };
         let defaults = SaturationParams::default();
         let mut s = Self {
@@ -541,6 +547,8 @@ impl Saturation {
                 de,
                 adaa,
                 shape,
+                v,
+                p,
                 ..
             } = ch;
             let x = &mut input[c][..n];
@@ -552,20 +560,33 @@ impl Saturation {
             // v = g·x/T, residual = (T/g)·ADAA(ψ)(v).
             let (g0, g1) = (start.g(c, self.mid_side), end.g(c, self.mid_side));
             let (t0, t1) = (start.ceiling, end.ceiling);
+            let m = up.len();
+            let (v, p) = (&mut v[..m], &mut p[..m]);
             if g0 == g1 && t0 == t1 {
                 let g = g0.max(G_FLOOR);
                 let (gain_in, gain_out) = (g / t0, t0 / g);
-                for s in up.iter_mut() {
-                    *s = (adaa.process(shape, f64::from(*s) * gain_in, g) * gain_out) as f32;
+                for (v, &s) in v.iter_mut().zip(up.iter()) {
+                    *v = f64::from(s) * gain_in;
+                }
+                shape.big_psi_block(v, p);
+                for ((s, &v), &p) in up.iter_mut().zip(v.iter()).zip(p.iter()) {
+                    *s = (adaa.process_with(shape, v, p, g) * gain_out) as f32;
                 }
             } else {
-                let step = 1.0 / up.len() as f64;
-                for (i, s) in up.iter_mut().enumerate() {
+                let step = 1.0 / m as f64;
+                let at = |i: usize| {
                     let frac = (i + 1) as f64 * step;
                     let g = (g0 + (g1 - g0) * frac).max(G_FLOOR);
-                    let ceiling = t0 + (t1 - t0) * frac;
-                    let v = f64::from(*s) * g / ceiling;
-                    *s = (adaa.process(shape, v, g) * ceiling / g) as f32;
+                    (g, t0 + (t1 - t0) * frac)
+                };
+                for (i, (v, &s)) in v.iter_mut().zip(up.iter()).enumerate() {
+                    let (g, ceiling) = at(i);
+                    *v = f64::from(s) * g / ceiling;
+                }
+                shape.big_psi_block(v, p);
+                for (i, ((s, &v), &p)) in up.iter_mut().zip(v.iter()).zip(p.iter()).enumerate() {
+                    let (g, ceiling) = at(i);
+                    *s = (adaa.process_with(shape, v, p, g) * ceiling / g) as f32;
                 }
             }
             let r = &mut residual[c][..n];

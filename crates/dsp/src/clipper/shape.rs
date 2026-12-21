@@ -276,6 +276,161 @@ impl ShapeTables {
     }
 }
 
+impl ShapeTables {
+    /// The asymmetric clip antiderivative `c²·G(b/c)` (`c = c₊` for `b ≥ 0`, else `c₋`) for
+    /// every sample: `out[j]` from `b[j]`, `cp[j]`, `cn[j]`. Bit-identical to the scalar
+    /// [`clip_antiderivative`] (the AVX2 path does the same operations in the same order).
+    pub(crate) fn clip_antiderivative_block(
+        &self,
+        b: &[f64],
+        cp: &[f64],
+        cn: &[f64],
+        out: &mut [f64],
+    ) {
+        let n = out.len();
+        let (b, cp, cn) = (&b[..n], &cp[..n], &cn[..n]);
+        #[cfg(target_arch = "x86_64")]
+        if crate::simd::avx2() {
+            // SAFETY: AVX2 is available (runtime check).
+            unsafe { self.clip_antiderivative_avx2(b, cp, cn, out) };
+            return;
+        }
+        for (((o, &b), &cp), &cn) in out.iter_mut().zip(b).zip(cp).zip(cn) {
+            *o = clip_antiderivative(b, cp, cn, self);
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2")]
+    fn clip_antiderivative_avx2(&self, b: &[f64], cp: &[f64], cn: &[f64], out: &mut [f64]) {
+        use std::arch::x86_64::*;
+        let n = out.len();
+        assert!(b.len() >= n && cp.len() >= n && cn.len() >= n);
+        assert_eq!(self.nodes.len(), POINTS + 1);
+        let zero = _mm256_setzero_pd();
+        let half = _mm256_set1_pd(0.5);
+        let one = _mm256_set1_pd(1.0);
+        let sign = _mm256_set1_pd(-0.0);
+        let inv_h = _mm256_set1_pd(self.inv_h);
+        let h = _mm256_set1_pd(self.h);
+        let u_max = _mm256_set1_pd(self.u_max);
+        let g_tail = _mm256_set1_pd(self.g_tail);
+        let slope = _mm256_set1_pd(1.0 - self.u_max);
+        // Clamp before the integer conversion (out-of-range lanes use the tail form).
+        let big = _mm256_set1_pd(1e9);
+        let last = _mm_set1_epi32((POINTS - 1) as i32);
+        let base = self.nodes.as_ptr().cast::<f64>();
+        let hard = self.is_hard();
+        let mut j = 0;
+        while j + 4 <= n {
+            // SAFETY: `j + 4 <= n` and every slice is at least `n` long; gather indices are
+            // clamped to `0..=3·(POINTS − 1) + 4`, inside `nodes` (`POINTS + 1` nodes of 3).
+            unsafe {
+                let bv = _mm256_loadu_pd(b.as_ptr().add(j));
+                let ge = _mm256_cmp_pd::<_CMP_GE_OQ>(bv, zero);
+                let c = _mm256_blendv_pd(
+                    _mm256_loadu_pd(cn.as_ptr().add(j)),
+                    _mm256_loadu_pd(cp.as_ptr().add(j)),
+                    ge,
+                );
+                let u = _mm256_div_pd(bv, c);
+                let a = _mm256_andnot_pd(sign, u);
+                let cc = _mm256_mul_pd(c, c);
+                let r = if hard {
+                    let v = _mm256_sub_pd(
+                        _mm256_sub_pd(a, half),
+                        _mm256_mul_pd(_mm256_mul_pd(half, u), u),
+                    );
+                    let inside = _mm256_cmp_pd::<_CMP_LE_OQ>(a, one);
+                    _mm256_andnot_pd(inside, _mm256_mul_pd(cc, v))
+                } else {
+                    let x = _mm256_mul_pd(a, inv_h);
+                    let i = _mm_min_epi32(_mm256_cvttpd_epi32(_mm256_min_pd(x, big)), last);
+                    let t = _mm256_sub_pd(x, _mm256_cvtepi32_pd(i));
+                    let idx = _mm_add_epi32(_mm_add_epi32(i, i), i);
+                    let p0 = _mm256_i32gather_pd::<8>(base, idx);
+                    let g0 = _mm256_i32gather_pd::<8>(base.add(1), idx);
+                    let p1 = _mm256_i32gather_pd::<8>(base.add(3), idx);
+                    let g1 = _mm256_i32gather_pd::<8>(base.add(4), idx);
+                    let table = hermite_avx2(p0, _mm256_mul_pd(g0, h), p1, _mm256_mul_pd(g1, h), t);
+                    let d = _mm256_sub_pd(a, u_max);
+                    let tail = _mm256_sub_pd(
+                        _mm256_add_pd(g_tail, _mm256_mul_pd(d, slope)),
+                        _mm256_mul_pd(_mm256_mul_pd(half, d), d),
+                    );
+                    let beyond = _mm256_cmp_pd::<_CMP_GE_OQ>(a, u_max);
+                    _mm256_mul_pd(cc, _mm256_blendv_pd(table, tail, beyond))
+                };
+                _mm256_storeu_pd(out.as_mut_ptr().add(j), r);
+            }
+            j += 4;
+        }
+        for k in j..n {
+            out[k] = clip_antiderivative(b[k], cp[k], cn[k], self);
+        }
+    }
+}
+
+/// The asymmetric clip residual `c·g(b/c)` (`c = c₊` for `b ≥ 0`, else `c₋`).
+#[inline]
+pub(crate) fn clip_residual(b: f64, cp: f64, cn: f64, tab: &ShapeTables) -> f64 {
+    let c = if b >= 0.0 { cp } else { cn };
+    if tab.is_hard() {
+        b.clamp(-c, c) - b
+    } else {
+        c * tab.residual(b / c)
+    }
+}
+
+/// Antiderivative of [`clip_residual`]. Continuous at 0 because `G(0) = 0`.
+#[inline]
+pub(crate) fn clip_antiderivative(b: f64, cp: f64, cn: f64, tab: &ShapeTables) -> f64 {
+    let c = if b >= 0.0 { cp } else { cn };
+    let u = b / c;
+    if tab.is_hard() {
+        let a = u.abs();
+        if a <= 1.0 {
+            0.0
+        } else {
+            c * c * (a - 0.5 - 0.5 * u * u)
+        }
+    } else {
+        c * c * tab.antiderivative(u)
+    }
+}
+
+/// [`hermite`] on four lanes, same operations in the same order.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[inline]
+pub(crate) fn hermite_avx2(
+    p0: std::arch::x86_64::__m256d,
+    m0: std::arch::x86_64::__m256d,
+    p1: std::arch::x86_64::__m256d,
+    m1: std::arch::x86_64::__m256d,
+    t: std::arch::x86_64::__m256d,
+) -> std::arch::x86_64::__m256d {
+    use std::arch::x86_64::*;
+    let two = _mm256_set1_pd(2.0);
+    let three = _mm256_set1_pd(3.0);
+    let d = _mm256_sub_pd(p1, p0);
+    let c2 = _mm256_sub_pd(
+        _mm256_sub_pd(_mm256_mul_pd(three, d), _mm256_mul_pd(two, m0)),
+        m1,
+    );
+    let c3 = _mm256_sub_pd(_mm256_add_pd(m0, m1), _mm256_mul_pd(two, d));
+    _mm256_add_pd(
+        p0,
+        _mm256_mul_pd(
+            t,
+            _mm256_add_pd(
+                m0,
+                _mm256_mul_pd(t, _mm256_add_pd(c2, _mm256_mul_pd(t, c3))),
+            ),
+        ),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

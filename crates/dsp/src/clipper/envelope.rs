@@ -14,6 +14,8 @@
 const SCALE: f64 = (1u64 << 40) as f64;
 /// Inputs are clamped to this, which keeps the sum far from overflow for any window.
 const MAX_VALUE: f64 = 4096.0;
+/// Samples per internal pass of [`HoldBox::process_block`].
+const PIECE: usize = 256;
 
 /// Sliding max then moving average, for non-negative inputs. Allocates only in
 /// [`HoldBox::new`].
@@ -35,9 +37,9 @@ pub(crate) struct HoldBox {
     /// Position in the current block and its running max.
     pos: usize,
     prefix: i64,
-    /// The last `boxlen` held values and their sum.
-    ring: Vec<i64>,
-    ring_pos: usize,
+    /// Held values: the last `boxlen` (oldest first), then those of the current pass.
+    hist: Vec<i64>,
+    /// Sum of the last `boxlen` held values.
     sum: i64,
     inv_box: f64,
 }
@@ -53,8 +55,7 @@ impl HoldBox {
             suffix: vec![0; capacity + 1],
             pos: 0,
             prefix: 0,
-            ring: vec![0; capacity],
-            ring_pos: 0,
+            hist: vec![0; capacity + PIECE],
             sum: 0,
             inv_box: 1.0,
         };
@@ -65,7 +66,7 @@ impl HoldBox {
     /// Sets the window lengths (clamped to the capacity, `boxlen ≤ hold`) and clears the
     /// state.
     pub(crate) fn set_lengths(&mut self, hold: usize, boxlen: usize) {
-        let cap = self.ring.len();
+        let cap = self.block.len();
         self.hold = hold.clamp(1, cap);
         self.boxlen = boxlen.clamp(1, self.hold);
         self.inv_box = 1.0 / (self.boxlen as f64 * SCALE);
@@ -78,44 +79,135 @@ impl HoldBox {
         self.suffix.fill(0);
         self.pos = 0;
         self.prefix = 0;
-        self.ring.fill(0);
-        self.ring_pos = 0;
+        self.hist.fill(0);
         self.sum = 0;
     }
 
     /// Pushes one value (`≥ 0`) and returns the envelope.
-    #[inline]
+    #[cfg(test)]
     pub(crate) fn process(&mut self, x: f64) -> f64 {
-        // Rounded up. `f64::ceil` is a library call on baseline x86-64 (no SSE4.1); the
-        // truncation is exact here (values below 2^53) and non-negative, so this is the same.
-        let v = x.clamp(0.0, MAX_VALUE) * SCALE;
-        let t = v as i64;
-        let q = if (t as f64) < v { t + 1 } else { t };
-        let pos = self.pos;
-        self.block[pos] = q;
-        self.prefix = if pos == 0 { q } else { self.prefix.max(q) };
-        // The window [i − hold + 1, i] starts at `pos + 1` in the previous block (or is the
-        // whole current block when `pos + 1 == hold`; `suffix[hold]` is 0).
-        let held = self.prefix.max(self.suffix[pos + 1]);
-        self.pos += 1;
-        if self.pos == self.hold {
-            self.pos = 0;
-            let hold = self.hold;
-            self.suffix[hold] = 0;
-            let mut m = 0;
-            for j in (0..hold).rev() {
-                m = m.max(self.block[j]);
-                self.suffix[j] = m;
-            }
-        }
+        let mut out = [0.0];
+        self.process_block(&[x], &mut out);
+        out[0]
+    }
 
-        self.sum += held - self.ring[self.ring_pos];
-        self.ring[self.ring_pos] = held;
-        self.ring_pos += 1;
-        if self.ring_pos == self.boxlen {
-            self.ring_pos = 0;
+    /// Pushes `x` (values `≥ 0`) and writes the envelope after each value to `out`.
+    #[inline]
+    pub(crate) fn process_block(&mut self, x: &[f64], out: &mut [f64]) {
+        let n = x.len().min(out.len());
+        let mut start = 0;
+        while start < n {
+            let len = PIECE.min(n - start);
+            self.piece(&x[start..start + len], &mut out[start..start + len]);
+            start += len;
         }
-        self.sum as f64 * self.inv_box
+    }
+
+    /// [`HoldBox::process_block`] for at most [`PIECE`] values.
+    #[inline(always)]
+    fn piece(&mut self, x: &[f64], out: &mut [f64]) {
+        let n = x.len();
+        let hold = self.hold;
+        let boxlen = self.boxlen;
+        // Sliding max, one segment up to the end of the current `hold` block at a time.
+        let mut k0 = 0;
+        while k0 < n {
+            let pos = self.pos;
+            let len = (hold - pos).min(n - k0);
+            let block = &mut self.block[pos..pos + len];
+            quantize(&x[k0..k0 + len], block);
+            // The window [i − hold + 1, i] starts at `pos + k + 1` in the previous block (or
+            // is the whole current block when `pos + k + 1 == hold`; `suffix[hold]` is 0).
+            let suffix = &self.suffix[pos + 1..pos + 1 + len];
+            let held = &mut self.hist[boxlen + k0..boxlen + k0 + len];
+            let mut prefix = if pos == 0 { 0 } else { self.prefix };
+            for ((h, &q), &s) in held.iter_mut().zip(block.iter()).zip(suffix) {
+                prefix = prefix.max(q);
+                *h = prefix.max(s);
+            }
+            self.prefix = prefix;
+            self.pos = pos + len;
+            if self.pos == hold {
+                self.pos = 0;
+                let block = &self.block[..hold];
+                let suffix = &mut self.suffix[..=hold];
+                suffix[hold] = 0;
+                let mut m = 0;
+                for j in (0..hold).rev() {
+                    m = m.max(block[j]);
+                    suffix[j] = m;
+                }
+            }
+            k0 += len;
+        }
+        // Moving average: add the new held value, drop the one `boxlen` samples older.
+        let hist = &self.hist[..boxlen + n];
+        let inv_box = self.inv_box;
+        let mut sum = self.sum;
+        for ((o, &add), &drop) in out.iter_mut().zip(&hist[boxlen..]).zip(&hist[..n]) {
+            sum += add - drop;
+            *o = sum as f64 * inv_box;
+        }
+        self.sum = sum;
+        self.hist.copy_within(n..n + boxlen, 0);
+    }
+}
+
+/// The fixed-point value of each input: `ceil(clamp(x, 0, MAX_VALUE)·SCALE)`, NaN as 0.
+#[inline]
+fn quantize(x: &[f64], q: &mut [i64]) {
+    #[cfg(target_arch = "x86_64")]
+    if crate::simd::avx2() {
+        // SAFETY: AVX2 is available (runtime check).
+        unsafe { quantize_avx2(x, q) };
+        return;
+    }
+    for (q, &x) in q.iter_mut().zip(x) {
+        *q = quantize_one(x);
+    }
+}
+
+#[inline(always)]
+#[allow(clippy::manual_clamp)] // `clamp` keeps NaN; this maps it to 0.
+fn quantize_one(x: f64) -> i64 {
+    // `max` first maps NaN to 0. Rounded up: `f64::ceil` is a library call on baseline x86-64
+    // (no SSE4.1); the truncation is exact here (non-negative values up to 2^52), so this is
+    // the same.
+    let v = x.max(0.0).min(MAX_VALUE) * SCALE;
+    // SAFETY: `v` is finite and in `0..=2^52`, so it fits an i64.
+    let t = unsafe { v.to_int_unchecked::<i64>() };
+    t + i64::from((t as f64) < v)
+}
+
+/// [`quantize`] on four lanes: `ceil` by rounding, then the integer from the bits of
+/// `c + 2^52` (exact for integers `0..=2^52`). Same results as [`quantize_one`].
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+fn quantize_avx2(x: &[f64], q: &mut [i64]) {
+    use std::arch::x86_64::*;
+    let n = x.len().min(q.len());
+    let zero = _mm256_setzero_pd();
+    let max = _mm256_set1_pd(MAX_VALUE);
+    let scale = _mm256_set1_pd(SCALE);
+    let magic = _mm256_set1_pd(4_503_599_627_370_496.0); // 2^52
+    let magic_bits = _mm256_castpd_si256(magic);
+    let mut j = 0;
+    while j + 4 <= n {
+        // SAFETY: `j + 4 <= n` for both slices.
+        unsafe {
+            // maxpd returns the second operand for NaN, like `f64::max(NaN, 0)`.
+            let v = _mm256_mul_pd(
+                _mm256_min_pd(_mm256_max_pd(_mm256_loadu_pd(x.as_ptr().add(j)), zero), max),
+                scale,
+            );
+            let c = _mm256_round_pd::<{ _MM_FROUND_TO_POS_INF | _MM_FROUND_NO_EXC }>(v);
+            let bits = _mm256_sub_epi64(_mm256_castpd_si256(_mm256_add_pd(c, magic)), magic_bits);
+            _mm256_storeu_si256(q.as_mut_ptr().add(j).cast(), bits);
+        }
+        j += 4;
+    }
+    for k in j..n {
+        q[k] = quantize_one(x[k]);
     }
 }
 

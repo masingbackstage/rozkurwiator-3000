@@ -44,6 +44,9 @@ use crate::true_peak::{BS1770_PHASES, TruePeakDetector};
 /// Lookahead (and ramp length) of the correction, ms.
 pub const TRIM_MS: f64 = 0.5;
 
+/// Samples per internal pass of [`Trim::process_block`].
+const TRIM_CHUNK: usize = 64;
+
 /// Lookahead of the trim in samples at `sample_rate`.
 pub fn trim_lookahead(sample_rate: f32) -> usize {
     ((TRIM_MS * 1e-3 * f64::from(sample_rate)).round() as usize).max(1)
@@ -112,12 +115,6 @@ impl Trim {
         self.pos = 0;
     }
 
-    #[inline]
-    fn past(&self, age: usize) -> f32 {
-        let len = self.ring.len();
-        self.ring[(self.pos + len - age) % len]
-    }
-
     /// Processes one sample against `target` (linear). With `active == false` the signal is
     /// only delayed (the state keeps running so switching back on is seamless).
     #[inline]
@@ -130,52 +127,100 @@ impl Trim {
     /// together with the clipper.
     #[inline]
     pub fn process_sample_weighted(&mut self, x: f32, target: f32, weight: f32) -> f32 {
-        self.pos += 1;
-        if self.pos == self.ring.len() {
-            self.pos = 0;
+        let mut y = [x];
+        self.process_block(&mut y, target, &[weight], true);
+        y[0]
+    }
+
+    /// [`Trim::process_sample_weighted`] over a block in place, with `weights[i]` for
+    /// `x[i]`, or weight 0 everywhere when `active` is false.
+    pub fn process_block(&mut self, x: &mut [f32], target: f32, weights: &[f32], active: bool) {
+        let n = x.len().min(weights.len());
+        let mut start = 0;
+        while start < n {
+            let m = TRIM_CHUNK.min(n - start);
+            self.process_chunk(
+                &mut x[start..start + m],
+                target,
+                &weights[start..start + m],
+                active,
+            );
+            start += m;
         }
-        self.ring[self.pos] = x;
-        let tp = f64::from(self.detector.process_sample(x));
-        // The detector's value covers the interval (n − lat − 1, n − lat].
-        let a = f64::from(self.past(self.det_latency));
-        let b = f64::from(self.past(self.det_latency + 1));
-        // The detector reports magnitudes only. An interval between samples of one sign
-        // peaks with that sign; across a sign change the peak may have either sign, so it
-        // counts for both sides (the gain then takes it out).
-        let (mut pp, mut pn) = if a >= 0.0 && b >= 0.0 {
-            (tp, 0.0)
-        } else if a <= 0.0 && b <= 0.0 {
-            (0.0, tp)
-        } else {
-            (tp, tp)
-        };
-        // A sample's own value always goes by its sign.
-        pp = pp.max(a);
-        pn = pn.max(-a);
+    }
+
+    fn process_chunk(&mut self, x: &mut [f32], target: f32, weights: &[f32], active: bool) {
+        let m = x.len();
         let t = f64::from(target);
-        // A shift `s` moves a detector phase by `G·s`, with `G` its DC gain (0.973 to 1.002
-        // for the BS.1770 filter). Excess is scaled by `1/G_min` so every phase comes down
-        // by at least the excess.
-        let ep = self.excess[0].process((pp - t) / self.dc_min);
-        let en = self.excess[1].process((pn - t) / self.dc_min);
-        let peak_p = self.peak[0].process(pp);
-        let peak_n = self.peak[1].process(pn);
-        let delayed = self.past(self.det_latency + self.lookahead);
-        if weight <= 0.0 {
-            return delayed;
+        let len = self.ring.len();
+        let past = |ring: &[f32], pos: usize, age: usize| {
+            let i = pos + len - age;
+            ring[if i >= len { i - len } else { i }]
+        };
+        // Envelope inputs: excess over the target and peak, per side; and the delayed input.
+        let mut env_in = [[0.0f64; TRIM_CHUNK]; 4];
+        let mut delayed = [0.0f32; TRIM_CHUNK];
+        let (mut tp_s, mut tp_i) = ([0.0f32; TRIM_CHUNK], [0.0f32; TRIM_CHUNK]);
+        self.detector
+            .process_block_split(x, &mut tp_s[..m], &mut tp_i[..m]);
+        for (k, &xk) in x.iter().enumerate() {
+            self.pos += 1;
+            if self.pos == len {
+                self.pos = 0;
+            }
+            self.ring[self.pos] = xk;
+            let tp = f64::from(tp_s[k].max(tp_i[k]));
+            // The detector's value covers the interval (n − lat − 1, n − lat].
+            let a = f64::from(past(&self.ring, self.pos, self.det_latency));
+            let b = f64::from(past(&self.ring, self.pos, self.det_latency + 1));
+            // The detector reports magnitudes only. An interval between samples of one sign
+            // peaks with that sign; across a sign change the peak may have either sign, so it
+            // counts for both sides (the gain then takes it out).
+            let (mut pp, mut pn) = if a >= 0.0 && b >= 0.0 {
+                (tp, 0.0)
+            } else if a <= 0.0 && b <= 0.0 {
+                (0.0, tp)
+            } else {
+                (tp, tp)
+            };
+            // A sample's own value always goes by its sign.
+            pp = pp.max(a);
+            pn = pn.max(-a);
+            // A shift `s` moves a detector phase by `G·s`, with `G` its DC gain (0.973 to 1.002
+            // for the BS.1770 filter). Excess is scaled by `1/G_min` so every phase comes down
+            // by at least the excess.
+            env_in[0][k] = (pp - t) / self.dc_min;
+            env_in[1][k] = (pn - t) / self.dc_min;
+            env_in[2][k] = pp;
+            env_in[3][k] = pn;
+            delayed[k] = past(&self.ring, self.pos, self.det_latency + self.lookahead);
         }
-        let s = en - ep;
-        // Upper bounds of every phase after the shift: pushed up by at most `G_max`, pulled
-        // down by at least `G_min`.
-        let worst = (peak_p + self.dc_max * en - self.dc_min * ep)
-            .max(peak_n + self.dc_max * ep - self.dc_min * en);
-        let y = f64::from(delayed) + s;
-        let y = if worst > t { y * (t / worst) } else { y };
-        if weight >= 1.0 {
-            y as f32
-        } else {
-            let d = f64::from(delayed);
-            (d + f64::from(weight) * (y - d)) as f32
+        let mut env = [[0.0f64; TRIM_CHUNK]; 4];
+        for (i, e) in self.excess.iter_mut().chain(&mut self.peak).enumerate() {
+            e.process_block(&env_in[i][..m], &mut env[i][..m]);
+        }
+        let [ep, en, peak_p, peak_n] = &env;
+        for (k, (y, &w)) in x.iter_mut().zip(weights).enumerate() {
+            let delayed = delayed[k];
+            let weight = if active { w } else { 0.0 };
+            if weight <= 0.0 {
+                *y = delayed;
+                continue;
+            }
+            let (ep, en) = (ep[k], en[k]);
+            let s = en - ep;
+            // Upper bounds of every phase after the shift: pushed up by at most `G_max`,
+            // pulled down by at least `G_min`.
+            let worst = (peak_p[k] + self.dc_max * en - self.dc_min * ep)
+                .max(peak_n[k] + self.dc_max * ep - self.dc_min * en);
+            let v = f64::from(delayed) + s;
+            let v = if worst > t { v * (t / worst) } else { v };
+            *y = if weight >= 1.0 {
+                v as f32
+            } else {
+                let d = f64::from(delayed);
+                (d + f64::from(weight) * (v - d)) as f32
+            };
         }
     }
 }

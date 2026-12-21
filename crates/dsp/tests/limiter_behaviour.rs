@@ -120,11 +120,10 @@ fn lf_hold_keeps_bass_clean() {
 /// 7–9 dB on every kick.
 ///
 /// PLAN.md's goal is a drop below 1 dB. Measured (pre-clip 4 dB, sample mode): auto release
-/// 1.2–1.3 dB on kicks and 1.35–1.4 dB on snares, manual 80 ms 0.6 and 0.8 dB. The auto release of PLAN.md §4
-/// (`max(F, S)` snaps back to the slow envelope after a hit, F releases in τ/4) puts the
-/// reduction on the transients and lets the body through, which is what the measure
-/// penalises; see PLAN.md §4 for the trade-off. The asserts guard against regressions:
-/// manual release keeps kicks under 1 dB, every case stays under 2 dB.
+/// 0.72 dB on kicks and 0.91 dB on snares at 1.5 ms lookahead (0.77 and 0.85 dB at 5 ms),
+/// manual 80 ms 0.60 and 0.82 dB. (M4's auto release, `max(F, S)`, snapped back to the slow
+/// envelope right after each hit and measured 1.2–1.4 dB.) Asserted: every pre-clipped case
+/// under 1 dB; the raw mix is reported only.
 #[test]
 fn punch_survives_two_db_of_limiting() {
     const PRE_CLIP_DB: f64 = 4.0;
@@ -212,14 +211,11 @@ fn punch_survives_two_db_of_limiting() {
             );
             if pre_clip > 0.0 {
                 worst = worst.max(kick).max(snare);
-                if !p.auto_release {
-                    assert!(kick < 1.0, "manual release kick TSR drop {kick} dB");
-                }
             }
         }
     }
     eprintln!("punch at 2 dB average GR:\n{report}");
-    assert!(worst < 2.0, "TSR drop {worst} dB");
+    assert!(worst < 1.0, "TSR drop {worst} dB");
 }
 
 /// Auto release recovers faster after a short transient than after sustained limiting;
@@ -231,7 +227,7 @@ fn auto_release_is_program_dependent() {
     let amp = ceiling * db_to_lin_f64(6.0);
     let tone = |len_ms: f64| -> Vec<f32> {
         let len = (len_ms * 0.001 * f64::from(sr)) as usize;
-        let total = len + (0.6 * f64::from(sr)) as usize;
+        let total = len + (2.0 * f64::from(sr)) as usize;
         (0..total)
             .map(|n| {
                 if n < len {
