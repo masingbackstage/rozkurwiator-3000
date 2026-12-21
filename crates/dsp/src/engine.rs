@@ -1,12 +1,14 @@
 //! The processing engine: owns every stage and runs the signal chain.
 //!
 //! M0 implements only Push, the final safety clamp at the ceiling, out trim and the
-//! bypass/delta routing. The stage modules ([`saturation`](crate::saturation),
+//! bypass/delta routing. M1 adds loudness and true-peak meters on the input and the output. The stage modules ([`saturation`](crate::saturation),
 //! [`clipper`](crate::clipper), [`limiter`](crate::limiter), ...) plug into
 //! `Engine::process_frame` in the order of the signal chain.
 
+use crate::loudness::LoudnessMeter;
 use crate::params::EngineParams;
-use crate::telemetry::MeterFrame;
+use crate::telemetry::{Loudness, MeterFrame};
+use crate::true_peak::TruePeakDetector;
 use crate::util::{DelayLine, db_to_lin};
 
 /// Block size assumed by [`Engine::new`] until [`Engine::prepare`] is called.
@@ -29,6 +31,47 @@ pub struct Engine {
     /// Latency-aligned dry signal for bypass, matched bypass and delta.
     dry_delay: [DelayLine; 2],
     meter: MeterFrame,
+    /// Meters before Push and after the whole chain.
+    in_meters: Meters,
+    out_meters: Meters,
+}
+
+/// Loudness and true-peak meters for one stereo signal.
+#[derive(Debug, Clone)]
+struct Meters {
+    loudness: LoudnessMeter,
+    true_peak: [TruePeakDetector; 2],
+}
+
+impl Meters {
+    /// Allocates.
+    fn new(sample_rate: f32) -> Self {
+        Self {
+            loudness: LoudnessMeter::new(sample_rate, 2),
+            true_peak: [TruePeakDetector::bs1770(), TruePeakDetector::bs1770()],
+        }
+    }
+
+    fn reset(&mut self) {
+        self.loudness.reset();
+        self.true_peak.iter_mut().for_each(TruePeakDetector::reset);
+    }
+
+    /// Measures a block; folds its true peak into `true_peak`.
+    fn process(&mut self, left: &[f32], right: &[f32], true_peak: &mut [f32; 2]) {
+        self.loudness.process(&[left, right]);
+        for ((det, x), tp) in self.true_peak.iter_mut().zip([left, right]).zip(true_peak) {
+            *tp = tp.max(det.process_block(x));
+        }
+    }
+
+    fn readings(&self) -> Loudness {
+        Loudness {
+            momentary: self.loudness.momentary() as f32,
+            short_term: self.loudness.short_term() as f32,
+            integrated: self.loudness.integrated() as f32,
+        }
+    }
 }
 
 impl Default for Engine {
@@ -95,6 +138,8 @@ impl Engine {
             latency: 0,
             dry_delay: [DelayLine::new(), DelayLine::new()],
             meter: MeterFrame::default(),
+            in_meters: Meters::new(DEFAULT_SAMPLE_RATE),
+            out_meters: Meters::new(DEFAULT_SAMPLE_RATE),
         };
         engine.prepare(DEFAULT_SAMPLE_RATE, DEFAULT_MAX_BLOCK, false);
         engine
@@ -120,6 +165,8 @@ impl Engine {
             d.allocate(self.latency as usize);
             d.set_delay(self.latency as usize);
         }
+        self.in_meters = Meters::new(self.sample_rate);
+        self.out_meters = Meters::new(self.sample_rate);
         self.reset();
     }
 
@@ -131,11 +178,14 @@ impl Engine {
         self.latency
     }
 
-    /// Clears all internal state (delay lines, filters, envelopes, meters). Real-time safe.
+    /// Clears all internal state (delay lines, filters, envelopes, meters, including
+    /// integrated loudness). Real-time safe.
     pub fn reset(&mut self) {
         for d in &mut self.dry_delay {
             d.reset();
         }
+        self.in_meters.reset();
+        self.out_meters.reset();
         self.meter = MeterFrame::default();
     }
 
@@ -162,7 +212,8 @@ impl Engine {
             .effective_factor(self.sample_rate, self.offline && params.offline16)
     }
 
-    /// Telemetry for the most recent [`Engine::process`] call.
+    /// Telemetry for the most recent [`Engine::process`] call. Peaks cover that call; the
+    /// loudness readings are the running values at its end.
     pub fn meter(&self) -> MeterFrame {
         self.meter
     }
@@ -195,6 +246,8 @@ impl Engine {
         {
             self.process_block(l, r, &gains, &mut meter);
         }
+        meter.in_loudness = self.in_meters.readings();
+        meter.out_loudness = self.out_meters.readings();
         self.meter = meter;
     }
 
@@ -207,11 +260,14 @@ impl Engine {
         gains: &BlockGains,
         meter: &mut MeterFrame,
     ) {
+        self.in_meters.process(left, right, &mut meter.in_true_peak);
         for (l, r) in left.iter_mut().zip(right.iter_mut()) {
             let [out_l, out_r] = self.process_frame([*l, *r], gains, meter);
             *l = out_l;
             *r = out_r;
         }
+        self.out_meters
+            .process(left, right, &mut meter.out_true_peak);
         meter.frames = meter.frames.saturating_add(left.len() as u32);
     }
 
@@ -391,6 +447,41 @@ mod tests {
             l.iter()
                 .all(|&y| (y - 0.001 * db_to_lin(14.0)).abs() < 1e-7)
         );
+    }
+
+    #[test]
+    fn meters_read_input_and_output() {
+        let mut e = Engine::new();
+        e.prepare(48_000.0, 512, false);
+        // 1 kHz sine at -23 dBFS in both channels reads -23 LUFS; +6 dB Push and -6 dB out
+        // trim leave the output identical.
+        let p = EngineParams {
+            push_db: 6.0,
+            out_trim_db: -6.0,
+            ..quiet_params()
+        };
+        let amp = db_to_lin(-23.0);
+        let mut n = 0;
+        // 4 s, so the 3 s short-term window is full.
+        for _ in 0..400 {
+            let mut l: Vec<f32> = (n..n + 480)
+                .map(|i| amp * (std::f32::consts::TAU * 1000.0 * i as f32 / 48_000.0).sin())
+                .collect();
+            n += 480;
+            let mut r = l.clone();
+            e.process(&mut l, &mut r, &p);
+        }
+        let m = e.meter();
+        for v in [m.in_loudness, m.out_loudness] {
+            assert!((v.momentary + 23.0).abs() < 0.1, "{v:?}");
+            assert!((v.short_term + 23.0).abs() < 0.1, "{v:?}");
+            assert!((v.integrated + 23.0).abs() < 0.1, "{v:?}");
+        }
+        assert!((m.in_true_peak_db() + 23.0).abs() < 0.05);
+        assert!((m.out_true_peak_db() + 23.0).abs() < 0.05);
+
+        e.reset();
+        assert_eq!(e.meter().out_loudness.integrated, f32::NEG_INFINITY);
     }
 
     #[test]
