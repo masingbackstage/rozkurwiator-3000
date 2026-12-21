@@ -1,0 +1,83 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+env:
+  CARGO_TERM_COLOR: always
+  BUNDLE_NAME: "Rozkurwiator 3000"
+
+jobs:
+  build:
+    name: build-${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      matrix:
+        include:
+          - name: linux-x86_64
+            os: ubuntu-22.04
+          - name: windows-x86_64
+            os: windows-2025
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install toolchain (rust-toolchain.toml)
+        run: |
+          rustup toolchain install
+          rustup show active-toolchain
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Test
+        run: cargo test --workspace --locked
+
+      - name: Bundle
+        run: cargo xtask bundle rozkurwiator --release --locked
+
+      - name: Stage files
+        run: |
+          stage="dist/rozkurwiator-3000-${GITHUB_REF_NAME}-${{ matrix.name }}"
+          mkdir -p "$stage"
+          cp -R "target/bundled/$BUNDLE_NAME.vst3" "target/bundled/$BUNDLE_NAME.clap" "$stage/"
+          cp LICENSE THIRD_PARTY_NOTICES.md README.md "$stage/"
+          echo "STAGE=$stage" >> "$GITHUB_ENV"
+
+      - name: Zip (Linux)
+        if: runner.os == 'Linux'
+        run: cd dist && zip -r "$(basename "$STAGE").zip" "$(basename "$STAGE")"
+
+      - name: Zip (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $name = Split-Path $env:STAGE -Leaf
+          Compress-Archive -Path "dist/$name" -DestinationPath "dist/$name.zip"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: release-${{ matrix.name }}
+          path: dist/*.zip
+          if-no-files-found: error
+
+  release:
+    needs: build
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: release-*
+          path: dist
+          merge-multiple: true
+
+      - uses: softprops/action-gh-release@v3
+        with:
+          files: dist/*.zip
+          fail_on_unmatched_files: true
+          generate_release_notes: true
+          prerelease: ${{ contains(github.ref_name, '-') }}

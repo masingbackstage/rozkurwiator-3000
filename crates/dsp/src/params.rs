@@ -1,0 +1,194 @@
+//! Plain-unit parameter values passed to [`Engine::process`](crate::Engine::process).
+//!
+//! The plugin maps its host parameters to an [`EngineParams`] once per block; the CLI builds
+//! one from command-line flags. Values are in the units shown in the UI: dB, percent
+//! (`0.0..=100.0`, or `-100.0..=100.0` for bipolar controls) and milliseconds. The engine
+//! clamps nothing beyond what it needs for safety, so callers should stay inside the
+//! documented ranges.
+
+/// Oversampling factor chosen by the user for saturation and the clipper.
+///
+/// The factor is relative to 48 kHz (decision 3 in `docs/PLAN.md`): at 88.2/96 kHz the
+/// effective factor is halved and at 176.4/192 kHz it is quartered, never below 1x. See
+/// [`Oversampling::effective_factor`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Oversampling {
+    /// No oversampling.
+    X1,
+    /// 2x.
+    X2,
+    /// 4x.
+    X4,
+    /// 8x, the default for real-time use.
+    #[default]
+    X8,
+}
+
+impl Oversampling {
+    /// The nominal factor (1, 2, 4 or 8).
+    pub const fn factor(self) -> u32 {
+        match self {
+            Oversampling::X1 => 1,
+            Oversampling::X2 => 2,
+            Oversampling::X4 => 4,
+            Oversampling::X8 => 8,
+        }
+    }
+
+    /// The factor actually run at `sample_rate`.
+    ///
+    /// `render16` selects 16x (the "16x RENDER" option during an offline render). The nominal
+    /// factor is relative to 48 kHz: it is halved for each doubling of the sample-rate family
+    /// above 48 kHz (88.2/96 kHz → ÷2, 176.4/192 kHz → ÷4, 352.8/384 kHz → ÷8), with a
+    /// minimum of 1.
+    pub fn effective_factor(self, sample_rate: f32, render16: bool) -> u32 {
+        let nominal = if render16 { 16 } else { self.factor() };
+        nominal / rate_family_multiple(sample_rate).min(nominal)
+    }
+}
+
+/// How many times faster than the 44.1/48 kHz family `sample_rate` is: 1, 2, 4 or 8.
+///
+/// Rates up to about 64 kHz count as the base family.
+pub fn rate_family_multiple(sample_rate: f32) -> u32 {
+    let mut multiple = 1;
+    // Thresholds sit between families (e.g. between 48k and 88.2k) so odd rates round sensibly.
+    let mut threshold = 66_000.0;
+    while sample_rate > threshold && multiple < 8 {
+        multiple *= 2;
+        threshold *= 2.0;
+    }
+    multiple
+}
+
+/// Output dither mode. Dither is never applied in bypass or delta.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DitherMode {
+    /// No dither.
+    #[default]
+    Off,
+    /// TPDF dither at 24-bit.
+    Tpdf24,
+    /// TPDF dither at 16-bit.
+    Tpdf16,
+    /// 16-bit with noise shaping (TPDF only at 88.2 kHz and above).
+    Shaped16,
+}
+
+/// Every audio-relevant parameter, in plain units.
+///
+/// `Default` matches the defaults in `design/ui-mockup.html`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct EngineParams {
+    /// Input gain into the chain, dB, `0..=24`.
+    pub push_db: f32,
+    /// Output ceiling, dBFS (dBTP with `true_peak`), `-3..=0`. Also the clipper threshold.
+    pub ceiling_db: f32,
+    /// Output trim after the limiter, dB, `-12..=0`.
+    pub out_trim_db: f32,
+
+    /// Saturation module on.
+    pub sat_on: bool,
+    /// Saturation drive, percent, `0..=100`.
+    pub sat_amount: f32,
+    /// Highs saturate less by this amount, dB, `0..=6`.
+    pub sat_tilt_db: f32,
+    /// Even/odd balance, percent, `0..=100`.
+    pub sat_character: f32,
+    /// Saturation dry/wet, percent, `0..=100`.
+    pub sat_mix: f32,
+    /// Extra side drive in M/S mode, dB, `-12..=12`.
+    pub sat_side_db: f32,
+    /// Saturate mid and side separately.
+    pub mid_side: bool,
+
+    /// Detail clipper module on.
+    pub clip_on: bool,
+    /// Clip curve, percent, `0` smoothest to `100` hard clip.
+    pub clip_shape: f32,
+    /// Detail preservation, percent, `0` is an ordinary clipper.
+    pub clip_detail: f32,
+    /// Clip symmetry, percent, `-100..=100`, `0` is symmetric.
+    pub clip_symmetry: f32,
+
+    /// Limiter module on. The ceiling holds either way.
+    pub lim_on: bool,
+    /// Limiter lookahead, ms, `0.5..=5`.
+    pub lim_lookahead_ms: f32,
+    /// Limiter release, ms, `10..=500`.
+    pub lim_release_ms: f32,
+    /// Program-dependent release.
+    pub auto_release: bool,
+    /// Stereo link, percent, `0..=100`.
+    pub lim_link: f32,
+    /// True-peak detection (BS.1770) instead of sample peak.
+    pub true_peak: bool,
+
+    /// Oversampling for saturation and the clipper.
+    pub oversampling: Oversampling,
+    /// Use 16x oversampling when the engine was prepared for offline rendering.
+    pub offline16: bool,
+    /// Output dither.
+    pub dither: DitherMode,
+
+    /// Output only the difference the processing makes.
+    pub delta: bool,
+    /// Compare against the dry signal at matched loudness (see [`Engine::process`](crate::Engine::process)).
+    pub matched_bypass: bool,
+    /// Host bypass: output the dry signal, delayed by the reported latency.
+    pub bypass: bool,
+}
+
+impl Default for EngineParams {
+    fn default() -> Self {
+        Self {
+            push_db: 14.0,
+            ceiling_db: -0.1,
+            out_trim_db: 0.0,
+            sat_on: true,
+            sat_amount: 30.0,
+            sat_tilt_db: 2.0,
+            sat_character: 20.0,
+            sat_mix: 100.0,
+            sat_side_db: 0.0,
+            mid_side: false,
+            clip_on: true,
+            clip_shape: 75.0,
+            clip_detail: 100.0,
+            clip_symmetry: 0.0,
+            lim_on: true,
+            lim_lookahead_ms: 1.5,
+            lim_release_ms: 80.0,
+            auto_release: true,
+            lim_link: 100.0,
+            true_peak: true,
+            oversampling: Oversampling::X8,
+            offline16: true,
+            dither: DitherMode::Off,
+            delta: false,
+            matched_bypass: false,
+            bypass: false,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn effective_factor_is_relative_to_48k() {
+        use Oversampling::*;
+        assert_eq!(X8.effective_factor(44_100.0, false), 8);
+        assert_eq!(X8.effective_factor(48_000.0, false), 8);
+        assert_eq!(X8.effective_factor(88_200.0, false), 4);
+        assert_eq!(X8.effective_factor(96_000.0, false), 4);
+        assert_eq!(X8.effective_factor(176_400.0, false), 2);
+        assert_eq!(X8.effective_factor(192_000.0, false), 2);
+        assert_eq!(X2.effective_factor(192_000.0, false), 1);
+        assert_eq!(X1.effective_factor(96_000.0, false), 1);
+        assert_eq!(X1.effective_factor(48_000.0, true), 16);
+        assert_eq!(X4.effective_factor(96_000.0, true), 8);
+        assert_eq!(X8.effective_factor(384_000.0, false), 1);
+    }
+}

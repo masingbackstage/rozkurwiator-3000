@@ -1,0 +1,45 @@
+[workspace]
+resolver = "3"
+members = ["crates/dsp", "crates/ui", "crates/plugin", "crates/cli", "xtask"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.98"
+license = "GPL-3.0-or-later"
+repository = "https://github.com/masingbackstage/rozkurwiator-3000"
+publish = false
+
+[workspace.dependencies]
+rozkurwiator-dsp = { path = "crates/dsp" }
+
+nice-plug = { version = "=0.4.2", default-features = false, features = [
+    "vst3",
+    "editor",
+    "assert_process_allocs",
+    "unsafe_flush_denormals",
+] }
+nice-plug-xtask = "=0.1.1"
+serde = { version = "=1.0.230", features = ["derive"] }
+
+clap = { version = "=4.6.10", features = ["derive"] }
+hound = "=3.5.1"
+
+# `warn_*` modes count violations instead of aborting, so tests can assert on them
+# in both debug and release builds.
+assert_no_alloc = { version = "=1.1.2", default-features = false, features = [
+    "warn_debug",
+    "warn_release",
+] }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+# No DWARF in shipped bundles (line tables alone grow the plugin from ~1.4 MB to ~11 MB).
+# The symbol table is kept, so backtraces still show function names. Use
+# `--profile profiling` for a release build with full debug info.
+debug = false
+
+[profile.profiling]
+inherits = "release"
+debug = true
