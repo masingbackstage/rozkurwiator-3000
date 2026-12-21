@@ -1,16 +1,23 @@
 //! `rk3k`: offline processing and analysis of WAV files with the Rozkurwiator 3000 engine.
 //!
-//! - `rk3k process in.wav out.wav [--push dB --ceiling dB ...]` renders through the engine.
-//! - `rk3k analyze file.wav` prints levels (sample peak for now; LUFS and true peak in M1).
+//! - `rk3k process in.wav out.wav [--push dB --ceiling dB ...]` renders through the engine
+//!   and prints loudness and true peak before and after.
+//! - `rk3k analyze file.wav...` prints sample peak, true peak, loudness and LRA.
+//! - `rk3k gen out_dir` writes the synthetic test corpus.
+//! - `rk3k bench` times the engine and the oversampling cascade.
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand, ValueEnum};
-use rozkurwiator_dsp::util::lin_to_db;
 use rozkurwiator_dsp::{DitherMode, Engine, EngineParams, Oversampling};
 
+mod analyze;
+mod bench;
+mod corpus;
 mod wav;
+
+use analyze::Analysis;
 
 #[derive(Parser)]
 #[command(name = "rk3k", version, about = "Rozkurwiator 3000 command-line tool")]
@@ -36,11 +43,53 @@ enum Command {
         #[arg(long)]
         realtime: bool,
     },
-    /// Print levels of a WAV file.
+    /// Print sample peak, true peak (BS.1770 4x), loudness (integrated, max short-term, max
+    /// momentary) and loudness range of WAV files. Several files print as a table.
     Analyze {
-        /// WAV file to analyze.
-        input: PathBuf,
+        /// WAV files to analyze.
+        #[arg(required = true)]
+        inputs: Vec<PathBuf>,
+        /// Print JSON (an object for one file, an array for several).
+        #[arg(long)]
+        json: bool,
     },
+    /// Write the synthetic test corpus (stereo 32-bit float WAV, deterministic).
+    Gen {
+        /// Output directory (created if missing).
+        out_dir: PathBuf,
+        /// Sample rate in Hz.
+        #[arg(long, default_value_t = 48_000, value_parser = parse_rate)]
+        sample_rate: u32,
+        /// Length of each file in seconds.
+        #[arg(long, default_value_t = 10.0, value_parser = parse_seconds)]
+        seconds: f64,
+    },
+    /// Time the engine, the oversampling cascade and the meters (build with --release).
+    Bench {
+        /// Sample rate in Hz.
+        #[arg(long, default_value_t = 48_000)]
+        sample_rate: u32,
+        /// Seconds of audio per measurement.
+        #[arg(long, default_value_t = 10.0, value_parser = parse_seconds)]
+        seconds: f64,
+        /// Block size.
+        #[arg(long, default_value_t = 512, value_parser = clap::value_parser!(u32).range(1..=65536))]
+        block_size: u32,
+    },
+}
+
+fn parse_rate(s: &str) -> Result<u32, String> {
+    match s.parse::<u32>() {
+        Ok(v @ (44_100 | 48_000 | 88_200 | 96_000)) => Ok(v),
+        _ => Err("expected 44100, 48000, 88200 or 96000".to_owned()),
+    }
+}
+
+fn parse_seconds(s: &str) -> Result<f64, String> {
+    match s.parse::<f64>() {
+        Ok(v) if v > 0.0 && v <= 3600.0 => Ok(v),
+        _ => Err("expected seconds between 0 and 3600".to_owned()),
+    }
 }
 
 /// Engine parameters. Defaults match the plugin defaults.
@@ -150,7 +199,20 @@ fn main() -> ExitCode {
             block_size as usize,
             !realtime,
         ),
-        Command::Analyze { input } => analyze(&input),
+        Command::Analyze { inputs, json } => analyze(&inputs, json),
+        Command::Gen {
+            out_dir,
+            sample_rate,
+            seconds,
+        } => generate(&out_dir, sample_rate, seconds),
+        Command::Bench {
+            sample_rate,
+            seconds,
+            block_size,
+        } => {
+            bench::run(sample_rate, seconds, block_size as usize);
+            Ok(())
+        }
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -170,6 +232,7 @@ fn process(
 ) -> Result<(), String> {
     let audio = wav::read_stereo(input)?;
     let frames = audio.left.len();
+    let before = Analysis::measure(audio.sample_rate, &[&audio.left, &audio.right]);
 
     let mut engine = Engine::new();
     engine.prepare(audio.sample_rate as f32, block_size, offline);
@@ -191,37 +254,64 @@ fn process(
     right.drain(..latency);
 
     wav::write_stereo_f32(output, audio.sample_rate, &left, &right)?;
+    let after = Analysis::measure(audio.sample_rate, &[&left, &right]);
     eprintln!(
-        "{} → {}: {} frames at {} Hz, latency {} samples, oversampling {}x, out peak {:.2} dBFS",
+        "{} → {}: {} frames at {} Hz, latency {} samples, oversampling {}x",
         input.display(),
         output.display(),
         frames,
         audio.sample_rate,
         latency,
         engine.effective_oversampling(params),
-        lin_to_db(peak(&left).max(peak(&right))),
     );
-    Ok(())
-}
-
-fn analyze(input: &Path) -> Result<(), String> {
-    let audio = wav::read(input)?;
-    println!("file:        {}", input.display());
-    println!("sample rate: {} Hz", audio.sample_rate);
-    println!("channels:    {}", audio.channels.len());
-    let frames = audio.channels.first().map_or(0, Vec::len);
-    println!(
-        "duration:    {:.3} s ({frames} frames)",
-        frames as f64 / f64::from(audio.sample_rate)
-    );
-    for (i, ch) in audio.channels.iter().enumerate() {
-        println!("peak ch{}:    {:.2} dBFS", i + 1, lin_to_db(peak(ch)));
+    for (label, a) in [("before", &before), ("after", &after)] {
+        eprintln!(
+            "  {label:<7} {} LUFS integrated, {} LUFS max short-term, peak {} dBFS, true peak {} dBTP",
+            analyze::fmt(a.integrated, 2),
+            analyze::fmt(a.max_short_term, 2),
+            analyze::fmt(a.sample_peak(), 2),
+            analyze::fmt(a.true_peak(), 2),
+        );
     }
-    let overall = audio.channels.iter().map(|c| peak(c)).fold(0.0, f32::max);
-    println!("sample peak: {:.2} dBFS", lin_to_db(overall));
     Ok(())
 }
 
-fn peak(samples: &[f32]) -> f32 {
-    samples.iter().fold(0.0, |m, s| m.max(s.abs()))
+fn analyze(inputs: &[PathBuf], json: bool) -> Result<(), String> {
+    let mut results = Vec::with_capacity(inputs.len());
+    for input in inputs {
+        let audio = wav::read(input)?;
+        let channels: Vec<&[f32]> = audio.channels.iter().map(Vec::as_slice).collect();
+        results.push((
+            input.display().to_string(),
+            Analysis::measure(audio.sample_rate, &channels),
+        ));
+    }
+    match (json, results.as_slice()) {
+        (true, [(name, a)]) => println!("{}", a.to_json(name)),
+        (true, _) => {
+            let items: Vec<String> = results.iter().map(|(n, a)| a.to_json(n)).collect();
+            println!("[\n  {}\n]", items.join(",\n  "));
+        }
+        (false, [(name, a)]) => print!("{}", a.to_text(name)),
+        (false, _) => {
+            println!("{}", analyze::table_header());
+            for (name, a) in &results {
+                let short = Path::new(name)
+                    .file_name()
+                    .map_or(name.clone(), |f| f.to_string_lossy().into_owned());
+                println!("{}", analyze::table_row(&short, a));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn generate(out_dir: &Path, sample_rate: u32, seconds: f64) -> Result<(), String> {
+    std::fs::create_dir_all(out_dir).map_err(|e| format!("{}: {e}", out_dir.display()))?;
+    for signal in corpus::corpus(sample_rate, seconds) {
+        let path = out_dir.join(signal.file_name);
+        wav::write_stereo_f32(&path, sample_rate, &signal.left, &signal.right)?;
+        println!("{}  {}", path.display(), signal.description);
+    }
+    Ok(())
 }
