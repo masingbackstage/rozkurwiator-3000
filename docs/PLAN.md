@@ -58,24 +58,44 @@ Implemented in `crates/dsp/src/saturation/` (M2).
 
 ## 3. Detail clipper
 
-Per channel, base rate, `T = ceiling`:
+Per channel, `T = ceiling`. Code: `crates/dsp/src/clipper.rs` and `clipper/`.
 
 ```
-L = LP_fir(x, 1.2 kHz, linear phase), xd = delay(x), H = xd − L
-ride = r · tanh(H / r),   r = ρ(DETAIL) · T,  ρ = 0.30 · DETAIL (tune 0.20–0.35)
-b = xd − ride
-env± = hold+box lookahead envelope of ±ride (W = 1 ms, env ≥ ride by construction)
-c± = clamp(min(T − 1.06·env±, c±_sym), 0.25T, T)
-e = HP5Hz(↓[ c·gsc(b↑ / c) − b↑ ])     (ADAA1 inside the oversampled loop)
-y1 = x_aligned + e  ─► trim ─► limiter
+L = LP_fir(x, 1.2 kHz, linear phase), xd = delay(x), H = xd − L           (base rate)
+ride = r · tanh(H / r),   r = ρ · T,   ρ = 0.30 · DETAIL                   ┐
+b = xd − ride                                                             │
+env± = hold+box lookahead envelope of ±ride (W = 1 ms, env ≥ ride)        │ oversampled
+c± = clamp(min(T − 1.06·env±, c±_sym), 0.25T, T)                          │
+e = c·g(b / c),  g = f − identity       (ADAA1, two outputs averaged)     ┘
+y1 = x_aligned + HP5Hz(↓e)  ─► trim ─► limiter
 ```
 
-- DETAIL 0% is exactly an ordinary clipper.
-- SHAPE: `f_σ(u) = F_σ(κu)`, a hard clip convolved with a Gaussian of width σ, normalized to unit slope. σ comes from SHAPE through a measured table (100% → 0, 75% → 0.221, 0% → 0.977). Runtime uses 4096-point lookup tables for f, F1 and F2, rebuilt off the audio thread and crossfaded when SHAPE changes.
-- SYMMETRY: `c+ = T·10^(−6·max(a,0)/20)`, `c− = T·10^(−6·max(−a,0)/20)`. DC is removed from the error signal only.
-- Prototype results on synthetic signals (53 Hz at +6 dB over T plus 5 kHz at -20 dB, hard shape): the 5 kHz tone inside clipped regions is at -33 dB with DETAIL 0% and -0.23 dB with DETAIL 100%. Sidebands drop from +2.8 dBc to -38 dBc. Peak stays ≤ T.
-- Latency about 4.3 ms at 48k for the clipper and trim.
-- Fallback if the split causes audible crossover artifacts: band-weighted iterated error projection (4 linear-phase bands, error weights from band envelopes, 2–3 passes). About 3x the CPU and 6–10 ms of latency.
+- Split: Kaiser-windowed sinc (β = 6, about 63 dB stopband, ±480 Hz transition), 2 ms half-length, so 193 taps at 48k and 177 at 44.1k. `H = xd − L` is exactly complementary.
+- `xd` and `H` are upsampled by two oversamplers. Ride, envelope and clip run at the oversampled rate; only the error `e` is decimated, so clean audio is only delayed. Where the body is not clipped the output equals the delayed input exactly (measured -200 dB, i.e. bit-exact, at 1 dB below T for every factor and DETAIL).
+- The envelope runs at the oversampled rate (hold `W+1`, box `W−1` samples), so it covers the ride at every oversampled sample. Ride, body and thresholds share one 1 ms delay.
+- ADAA1 in residual form lags half a sample, which leaves `½·Δx` unclipped (+1.5 dB peaks on a clipped 7 kHz tone at 8x). Ride and clip therefore average two consecutive ADAA1 outputs. That is zero phase and leaves `¼·Δ²x`, which the trim removes. A first-order consistency term that also cancels `¼·Δ²x` was tried and dropped: it cost 3–10 dB of aliasing.
+- The ride's `ln cosh` and `tanh` come from a 4097-point Hermite table (accurate to 1e-11). It was the largest cost at 8x.
+- DETAIL 0% is an ordinary clipper: it matches an independent oversampled ADAA1 hard clipper to -129…-133 dB at 1x–16x.
+- SHAPE: `f_σ(u) = F_σ(κu)`, a hard clip convolved with a Gaussian of width σ, `κ = 1/erf(1/(σ√2))` (unit slope at 0). σ comes from `tools/clipper/shape_sigma.py`, which moves the knee (first 0.1 dB of gain reduction) linearly from -13.4 dB re T at 0% to the hard clip at 100%: 0% → 0.9815 (κ 1.446), 25% → 0.414, 50% → 0.318, 75% → 0.222 (κ 1.000007), 90% → 0.129, 100% → 0. The script writes the 101-entry table to `clipper/sigma_table.rs`; `--check` verifies it. The residual `g` and its antiderivative come from 4097-point cubic Hermite tables (closed forms via erfc, errors below 1e-9 and 1e-12). σ below 1e-3 uses the closed-form hard clip.
+- `ShapeTables` are built with `ShapeTables::new(σ)` (allocates) and swapped in with `install_shape_tables`, which returns the old set for dropping off the audio thread. Until M5 builds them on a background thread, `set_params` rebuilds the spare slot in place (no allocation) when σ moves by more than 0.005. The error crossfades between the two slots over 10 ms.
+- SYMMETRY: `c+ = T·10^(−6·max(a,0)/20)`, `c− = T·10^(−6·max(−a,0)/20)`. The curve is `c+·f(b/c+)` for `b ≥ 0` and `c−·f(b/c−)` below. DC is removed from the error signal only (first-order high-pass at 5 Hz).
+- Trim: two lookahead envelopes per polarity (0.5 ms; plateau over the two intervals touching the sample plus one on each side) follow the 4x BS.1770 detector's excess and peak. Each interval's reading goes to the polarity of its samples, or to both across a sign change. The trim subtracts the excess as a smooth shift. Where both polarities exceed T in one window, or the shift would push the other polarity over, a gain takes out the rest. The excess is divided by the smallest DC gain of the detector's phases (0.973), because a shift moves each phase reading by its DC gain. Sample peaks never exceed T (`T − 0.0001 dB`). The 4x true peak is within +0.03 dB at 2x–16x and +0.25 dB at 1x, where transients overshoot more. On steady high tones the gain follows the detector's reading as it beats against the sample grid, which adds sidebands: -38 dB re the tone on a clipped 12 kHz sine, -50 to -56 dB at 5–7 kHz. The aliasing limits below are for the clipper alone.
+- Latency is constant for a sample rate: split 2 ms + envelope 1 ms + oversampling round trip + trim (0.5 ms + 5). That is 217 samples (4.52 ms) at 48k, 232 (5.26 ms) at 44.1k and 385 (4.01 ms) at 96k.
+
+Measured (`crates/dsp/tests/clipper.rs`; the full matrices and the sweep run with `cargo test --release -p rozkurwiator-dsp --test clipper -- --ignored --nocapture`):
+
+| Test | Result |
+|---|---|
+| Detail: 53 Hz at +6 dB over T plus 5 kHz at -20 dB, hard | DETAIL 100%: tone -0.24 dB, sidebands -37.7 dBc. DETAIL 0%: -30.0 dB, +2.7 dBc |
+| Same at SHAPE 75% | DETAIL 100%: -0.23 dB, -38.8 dBc. DETAIL 0%: -25.0 dB, +1.8 dBc |
+| Ceiling: fs/4 at 45°, square, kick and 40 Hz bass, pink noise, drum loop; +0/6/12 dB; 44.1/48/96k; 1x–16x; SHAPE 0/75/100; DETAIL 0/100; SYMMETRY -100/0/100 | Sample peak ≤ T everywhere. 4x TP worst +0.029 dB (2x–16x), +0.249 dB (1x) |
+| Aliasing, fixed tones 997/4999/7001/12007 Hz at +6 dB, 8x, clipper | Hard -81.9 dB (DETAIL 0%), -83.6 dB (100%). SHAPE 75%: -110.8 / -95.2 dB. SHAPE 0%: -112.3 / -95.5 dB |
+| Aliasing, log sweep 400 Hz–20 kHz at +6 dB, 8x, clipper | Hard -75.2 / -72.4 dB. SHAPE 75%: -106.0 / -83.8 dB. SHAPE 0%: -110.4 / -82.2 dB |
+| CPU, 48k stereo, SHAPE 75%, DETAIL 60%, drum loop at +6 dB | 67x real time at 1x, 30x at 4x, 18x at 8x, 10x at 16x (scalar) |
+
+- Deviation: with DETAIL 100%, a full-scale tone above 15 kHz drives the ride's `tanh` deep into saturation. Its corners fold over at 8x: -82 to -84 dB worst on the sweep at 16–19 kHz, against the -90 dB target. At 16x the same frames measure -108 dB, and fixed tones up to 12 kHz meet -90 dB. The sweep test holds DETAIL > 0 to -80 dB.
+- CPU: the envelopes, ride and clip run in f64 at the oversampled rate. SIMD and a base-rate envelope are the obvious next steps if needed.
+- Fallback, if the split causes audible crossover artifacts: band-weighted iterated error projection (4 linear-phase bands, error weights from band envelopes, 2–3 passes). About 3x the CPU and 6–10 ms of latency. Not needed so far.
 
 ## 4. Limiter and true peak
 
