@@ -67,8 +67,10 @@
 //!   the full wet signal. WET is the wet signal turned down to the dry loudness, DRY the
 //!   aligned dry input at unity. [`LoudnessMatch`] runs all the time (K-weighted energy over
 //!   10 s, gated below −50 LUFS, smoothed 1.5 s); its gain is frozen when COMPARE leaves OFF
-//!   (or, if nothing has passed the gate yet, at its first valid estimate) and held while
-//!   switching between WET and DRY, so the comparison does not drift. The attenuation glides
+//!   and held while switching between WET and DRY, so the comparison does not drift. The
+//!   estimate is frozen only once it rests on at least 3 s of gated audio; until then (e.g.
+//!   COMPARE pressed right after starting playback) the comparison follows the live estimate,
+//!   which never boosts, and freezes it as soon as the 3 s are in. The attenuation glides
 //!   over 10 ms both ways; OFF always returns to the full wet signal, with nothing left
 //!   over. COMPARE takes precedence over Delta. Dither is never heard in the dry or delta
 //!   routes.
@@ -180,8 +182,9 @@ pub struct Engine {
     match_gain: Ramp,
     /// The COMPARE setting of the last `apply_params`.
     compare: Compare,
-    /// Match gain frozen for the running comparison; `None` until the matcher has a valid
-    /// estimate (or while COMPARE is off).
+    /// Match gain frozen for the running comparison; `None` until the matcher has measured
+    /// [`crate::matching::SETTLE_S`] of gated audio (the live estimate applies meanwhile), and
+    /// while COMPARE is off.
     frozen_match: Option<f32>,
     safety_clamps: u64,
 
@@ -703,7 +706,7 @@ impl Engine {
         if p.compare == Compare::Off {
             self.frozen_match = None;
         } else if self.compare == Compare::Off || self.fresh {
-            self.frozen_match = self.matcher.is_valid().then(|| self.matcher.gain());
+            self.frozen_match = self.matcher.is_settled().then(|| self.matcher.gain());
         }
         self.compare = p.compare;
         if self.fresh {
@@ -856,13 +859,16 @@ impl Engine {
             let wet = [left[i], right[i]];
             let dry = [dry_l[i], dry_r[i]];
             let m = self.matcher.process(wet, dry);
-            if comparing && self.frozen_match.is_none() && self.matcher.is_valid() {
+            // Until the matcher has measured enough audio, a comparison follows its live
+            // estimate (never above 1), and freezes it as soon as it has.
+            if comparing && self.frozen_match.is_none() && self.matcher.is_settled() {
                 self.frozen_match = Some(m);
             }
-            let g = self.match_gain.next(if comparing {
-                self.frozen_match.unwrap_or(1.0)
-            } else {
-                1.0
+            let g = self.match_gain.next(match self.frozen_match {
+                _ if !comparing => 1.0,
+                Some(frozen) => frozen,
+                None if self.matcher.is_valid() => m,
+                None => 1.0,
             });
             let [ww, wd, wx] = self.routes.next(&target);
             if ww == 1.0 && g == 1.0 {
@@ -1468,6 +1474,54 @@ mod tests {
             .fold(0.0f32, |m, (p, q)| m.max((p - q).abs()));
         assert!(worst < 1e-6, "OFF left something behind: {worst}");
         assert_eq!(b.meter().match_gain_db, 0.0);
+    }
+
+    /// COMPARE pressed right after playback starts: the match is not frozen on the first
+    /// 100 ms block. It follows the live estimate (never boosting) until 3 s of gated audio
+    /// have been measured, then freezes and holds.
+    #[test]
+    fn compare_freezes_only_after_enough_audio() {
+        let fs = 48_000.0;
+        let sec = 48_000;
+        let mut e = Engine::new();
+        e.prepare(fs, 480, false);
+        let mut n = 0;
+        let mut gains = Vec::new();
+        let mut frozen_at = None;
+        // A quiet start (0.3 s), then the material proper: the first blocks are not
+        // representative.
+        for block in 0..80 {
+            let amp = if block < 3 { 0.02 } else { 0.3 };
+            run(
+                &mut e,
+                &tone_at(fs, sec / 10, n, amp),
+                &compare_params(Compare::Wet),
+            );
+            n += sec / 10;
+            let g = e.meter().match_gain_db;
+            assert!(g <= 0.0, "boost {g} dB at block {block}");
+            gains.push(g);
+            if frozen_at.is_none() && e.frozen_match_db().is_some() {
+                frozen_at = Some(block);
+            }
+        }
+        let frozen_at = frozen_at.expect("frozen once enough audio was measured");
+        let frozen = e.frozen_match_db().unwrap();
+        println!(
+            "first block {:.2} dB, frozen at block {frozen_at} at {frozen:.2} dB, last {:.2} dB",
+            gains[1], gains[79]
+        );
+        // Not before 3 s of gated audio (the 0.02 blocks pass the gate too).
+        assert!((29..=31).contains(&frozen_at), "{frozen_at}");
+        assert!(
+            (gains[1] - frozen).abs() > 1.5,
+            "froze on the first block: {} vs {frozen}",
+            gains[1]
+        );
+        let drift = gains[frozen_at + 1..]
+            .iter()
+            .fold(0.0f32, |m, g| m.max((g - frozen).abs()));
+        assert!(drift < 0.2, "{drift}");
     }
 
     /// The match gain is frozen while comparing: after entering WET, 30 s of material that

@@ -12,6 +12,8 @@
 //! - The applied gain follows the estimate through a one-pole with a [`SMOOTH_S`] time
 //!   constant, per sample. The first valid block sets it directly, so a comparison made a
 //!   few seconds after starting playback is already matched.
+//! - [`LoudnessMatch::is_settled`] tells when [`SETTLE_S`] of gated audio have been measured:
+//!   COMPARE freezes the gain only then, not on a single 100 ms block.
 
 use crate::loudness::{KWeighting, LOUDNESS_OFFSET};
 use crate::util::db_to_lin;
@@ -26,9 +28,13 @@ pub const GATE_LUFS: f64 = -50.0;
 pub const SMOOTH_S: f64 = 1.5;
 /// Largest attenuation, dB.
 pub const MIN_GAIN_DB: f32 = -40.0;
+/// Gated audio the estimate must have measured before COMPARE may freeze it, seconds.
+pub const SETTLE_S: f64 = 3.0;
 
 const BLOCKS: usize = 100;
 const _: () = assert!((WINDOW_S / BLOCK_S) as usize == BLOCKS);
+const SETTLE_BLOCKS: usize = 30;
+const _: () = assert!((SETTLE_S / BLOCK_S) as usize == SETTLE_BLOCKS);
 
 /// Wet-to-dry loudness match. Allocation-free after [`LoudnessMatch::new`] (which does not
 /// allocate either: the block ring is a fixed array).
@@ -46,6 +52,8 @@ pub struct LoudnessMatch {
     gain: f64,
     coef: f64,
     valid: bool,
+    /// Blocks that passed the gate since the last reset, up to [`SETTLE_BLOCKS`].
+    gated: usize,
 }
 
 impl LoudnessMatch {
@@ -65,6 +73,7 @@ impl LoudnessMatch {
             gain: 1.0,
             coef: 1.0 - (-1.0 / (SMOOTH_S * fs)).exp(),
             valid: false,
+            gated: 0,
         }
     }
 
@@ -80,6 +89,7 @@ impl LoudnessMatch {
         self.target = 1.0;
         self.gain = 1.0;
         self.valid = false;
+        self.gated = 0;
     }
 
     /// Measures one stereo frame of the processed output (`wet`) and the aligned dry input,
@@ -110,6 +120,7 @@ impl LoudnessMatch {
         if dry_lufs < GATE_LUFS {
             return;
         }
+        self.gated = (self.gated + 1).min(SETTLE_BLOCKS);
         self.ring[self.ring_pos] = (wet, dry);
         self.ring_pos = (self.ring_pos + 1) % BLOCKS;
         let (sum_wet, sum_dry) = self
@@ -137,6 +148,12 @@ impl LoudnessMatch {
     pub fn is_valid(&self) -> bool {
         self.valid
     }
+
+    /// Whether at least [`SETTLE_S`] of gated audio have been measured since the last reset,
+    /// so the estimate is worth freezing.
+    pub fn is_settled(&self) -> bool {
+        self.gated >= SETTLE_BLOCKS
+    }
 }
 
 #[cfg(test)]
@@ -161,6 +178,19 @@ mod tests {
         // Never boosts.
         let mut m = LoudnessMatch::new(48_000.0);
         assert_eq!(run(&mut m, 0.1, 0.5, 1.0), 1.0);
+    }
+
+    #[test]
+    fn settles_after_three_seconds_of_gated_audio() {
+        let mut m = LoudnessMatch::new(48_000.0);
+        run(&mut m, 0.8, 0.0, 5.0);
+        assert!(!m.is_valid() && !m.is_settled(), "silence counts");
+        run(&mut m, 0.8, 0.2, 2.95);
+        assert!(m.is_valid() && !m.is_settled());
+        run(&mut m, 0.8, 0.2, 0.1);
+        assert!(m.is_settled());
+        m.reset();
+        assert!(!m.is_settled());
     }
 
     #[test]
