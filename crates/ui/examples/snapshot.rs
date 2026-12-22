@@ -860,6 +860,30 @@ fn main() {
             params: &[(ParamId::Balance, 0.0)],
             ..Shot::DEFAULT
         },
+        // BALANCE 100: the threshold and the ceiling coincide.
+        Shot {
+            name: "curve-balance-100",
+            tab: Tab::Curve,
+            params: &[(ParamId::Balance, 100.0)],
+            ..Shot::DEFAULT
+        },
+        // The lowest ceiling (#37), and the highest threshold the CURVE scale has to hold.
+        Shot {
+            name: "curve-ceiling-low",
+            tab: Tab::Curve,
+            params: &[(ParamId::Ceiling, -3.0)],
+            ..Shot::DEFAULT
+        },
+        Shot {
+            name: "curve-extreme",
+            tab: Tab::Curve,
+            params: &[
+                (ParamId::Ceiling, 0.0),
+                (ParamId::Balance, 0.0),
+                (ParamId::ClipSym, -100.0),
+            ],
+            ..Shot::DEFAULT
+        },
         Shot {
             name: "compare-wet",
             hover: Some((1040.0, 668.0)),
@@ -910,6 +934,21 @@ fn main() {
         Display {
             window: None,
             pixels_per_point: 1.5,
+        },
+    );
+    // The smallest crisp size: one physical pixel per art pixel.
+    let smallest = Shot {
+        name: "curve-smallest",
+        tab: Tab::Curve,
+        ..Shot::DEFAULT
+    };
+    render(
+        &out,
+        &smallest,
+        15.0,
+        Display {
+            window: Some((550.0, 355.0)),
+            pixels_per_point: 1.0,
         },
     );
 }
