@@ -1102,7 +1102,10 @@ mod tests {
         eprintln!("below threshold: sat {sat:e} clip {clip:e} lim {lim:e}");
         assert!(clip < 1e-6, "CLIP delta below threshold: {clip:e}");
         assert!(lim < 1e-6, "LIM delta below threshold: {lim:e}");
-        assert!(sat > 1e-4, "SAT delta missing: {sat:e}");
+        // The tape Drive (#16) is calibrated at the post-Push peak level (`u ≈ 4`); at this
+        // quiet level (`u ≈ 0.04`) its residual is about −100 dBFS, still well above the
+        // other two.
+        assert!(sat > 4e-6, "SAT delta missing: {sat:e}");
     }
 
     /// DELTA SOLO (#13): the three module deltas add up to ALL, and each one carries work when

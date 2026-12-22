@@ -12,16 +12,16 @@ use rozkurwiator_cli::render;
 use rozkurwiator_dsp::EngineParams;
 use rozkurwiator_dsp::presets;
 
-/// Largest clipper gain reduction (dB, real-time render, Default + Learn) with the #16
-/// saturation and M7's auto release, i.e. before the density-driven release of #14. The
-/// clipper's share that #16 added (its tape Drive no longer soft-limits peaks by several dB)
-/// is in here, so the test isolates what the limiter's release costs. For reference, before
-/// #16 as well: kick + bass 5.64, pink noise 4.98, drum loop 8.45, vocal 4.84.
+/// Largest clipper gain reduction (dB, real-time render, Default + Learn, BALANCE 93%) with
+/// the #16 saturation and M7's auto release, i.e. before the density-driven release of #14.
+/// The clipper's share that #16 added (its tape Drive no longer soft-limits peaks by several
+/// dB) is in here, so the test isolates what the limiter's release costs. For reference,
+/// before #16 as well: kick + bass 4.81, pink noise 4.34, drum loop 7.18, vocal 4.37.
 const CLIP_GR_BEFORE_14: [(&str, f32); 4] = [
-    ("kick_bass", 12.82),
-    ("pink", 7.89),
-    ("dnb", 18.07),
-    ("vocal", 8.26),
+    ("kick_bass", 11.60),
+    ("pink", 7.92),
+    ("dnb", 15.96),
+    ("vocal", 7.82),
 ];
 
 /// How much more clipping than [`CLIP_GR_BEFORE_14`] the auto release may cause, dB.
@@ -29,10 +29,11 @@ const CLIP_GR_ALLOWANCE_DB: f32 = 1.5;
 
 /// Default preset + Learn on the dense corpus signals: −4 ± 0.1 LUFS with Push below its
 /// 24 dB maximum, and the clipper's peak reduction within [`CLIP_GR_ALLOWANCE_DB`] of the
-/// pre-#14 numbers. Measured: kick + bass 13.73 dB Push / −4.02 LUFS / 12.82 dB clip GR, pink
-/// noise 12.65 / −3.99 / 7.89, drum loop 20.97 / −4.07 / 17.97, vocal 11.10 / −3.93 / 8.26.
-/// (The first density-driven release, slow end 8τ and full weight at 1 dB, failed this: the
-/// drum loop needed the full 24 dB of Push and still reached only −4.29 LUFS.)
+/// pre-#14 numbers. Measured: kick + bass 13.50 dB Push / −4.09 LUFS / 11.59 dB clip GR, pink
+/// noise 13.63 / −3.91 / 7.92, drum loop 20.34 / −4.09 / 15.89, vocal 11.40 / −4.02 / 7.80
+/// (pre-#14: 13.52 / 13.63 / 20.41 / 11.42 dB Push). (The first density-driven release, slow
+/// end 8τ and full weight at 1 dB, failed this before BALANCE: the drum loop needed the full
+/// 24 dB of Push and still reached only −4.29 LUFS.)
 #[test]
 #[ignore = "heavy: run in release"]
 fn default_learn_keeps_the_loudness_budget() {

@@ -42,7 +42,8 @@ pub const FACTORY: &[FactoryPreset] = &[
         values: &[
             ("push", 17.0),
             ("balance", 100.0),
-            ("sat_amt", 45.0),
+            ("sat_amt", 70.0),
+            ("sat_char", 40.0),
             ("clip_shape", 90.0),
             ("clip_detail", 85.0),
             ("lim_rel", 60.0),
@@ -55,6 +56,7 @@ pub const FACTORY: &[FactoryPreset] = &[
             ("push", 10.0),
             ("balance", 80.0),
             ("sat_amt", 15.0),
+            ("sat_char", 60.0),
             ("sat_tilt", 3.0),
             ("clip_shape", 55.0),
             ("clip_detail", 100.0),
@@ -77,11 +79,12 @@ pub const FACTORY: &[FactoryPreset] = &[
         target_lufs: -5.0,
         values: &[
             ("push", 12.0),
-            ("sat_amt", 40.0),
-            ("sat_char", 50.0),
+            ("sat_amt", 80.0),
+            ("sat_char", 80.0),
             ("clip_shape", 50.0),
             ("clip_sym", 30.0),
             ("clip_detail", 90.0),
+            ("lim_rel", 100.0),
         ],
     },
     FactoryPreset {
@@ -90,7 +93,7 @@ pub const FACTORY: &[FactoryPreset] = &[
         values: &[
             ("push", 6.0),
             ("balance", 85.0),
-            ("sat_amt", 10.0),
+            ("sat_amt", 20.0),
             ("clip_shape", 40.0),
             ("clip_detail", 100.0),
             ("lim_rel", 150.0),
