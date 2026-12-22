@@ -1858,12 +1858,16 @@ mod tests {
                         gr[sec] = (gr[sec].0.min(g), gr[sec].1.max(g));
                         assert_eq!(e.meter().clamp_count, 0);
                     }
+                    let kink_of = |from: usize, to: usize| {
+                        out[from..to].array_windows::<4>().fold(0.0f32, |m, w| {
+                            m.max((w[3] - 3.0 * w[2] + 3.0 * w[1] - w[0]).abs())
+                        })
+                    };
+                    // Steady at `a` and at `b`: well away from the switches.
+                    let steady = kink_of(48_000, 96_000).max(kink_of(120_000, 144_000));
                     for sec in 1..4 {
                         let y = &out[sec * 48_000..(sec + 1) * 48_000];
-                        for w in y.array_windows::<4>() {
-                            let d = w[3] - 3.0 * w[2] + 3.0 * w[1] - w[0];
-                            kink[sec] = kink[sec].max(d.abs());
-                        }
+                        kink[sec] = kink_of(sec * 48_000, sec * 48_000 + 12_000);
                         for w in y.as_chunks::<240>().0 {
                             let ms = w.iter().map(|&v| f64::from(v).powi(2)).sum::<f64>() / 240.0;
                             let db = 10.0 * ms.log10();
@@ -1880,7 +1884,7 @@ mod tests {
                         assert!(gr[sec].1 < gr[1].1 + 0.1, "{gr:?}");
                         assert!(gr[sec].0 > gr[1].0 - 0.1, "{gr:?}");
                         assert!(rms[sec].0 > rms[1].0 - 0.1, "{rms:?}");
-                        assert!(kink[sec] < 1.1 * kink[1].max(kink[2]), "{kink:?}");
+                        assert!(kink[sec] < 1.1 * steady, "{kink:?}");
                     }
                 }
             }

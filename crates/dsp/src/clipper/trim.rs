@@ -29,7 +29,8 @@
 //! at every sample they cover, the sample peak never exceeds the target. Between samples the
 //! shift and gain move, so the 4x reading can exceed the target by an amount that grows with
 //! the size of the correction, on top of the [`INTERP_TOLERANCE_DB`] it leaves alone: at most
-//! 0.034 dB together, measured at 1x–16x (`tests/clipper.rs`).
+//! 0.034 dB together on the test corpus at 1x–16x (`tests/clipper.rs`), up to 0.1 dB on white
+//! noise just over the threshold at 1x.
 //!
 //! Anything at or below the target everywhere in the window (between samples: up to
 //! [`INTERP_TOLERANCE_DB`] above it) passes unchanged (`s = 0`, `g = 1` exactly).

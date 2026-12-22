@@ -50,8 +50,9 @@
 //! [`trim::Trim`] follows the clipper: a 0.5 ms additive lookahead correction driven by the
 //! BS.1770 4x true-peak detector, with a gain fallback, removes the overshoot (Gibbs ripple,
 //! and the `¼·Δ²x` above) that the decimation filter leaves. Target: [`TRIM_MARGIN_DB`]
-//! below `T`. Sample peaks never exceed it; the 4x true peak stays within 0.035 dB of it at
-//! every oversampling factor, 1x included (up to [`trim::INTERP_TOLERANCE_DB`] is left alone
+//! below `T`. Sample peaks never exceed it; the 4x true peak stays within 0.035 dB of it on
+//! the test corpus at every oversampling factor (white noise just over the threshold reads up to
+//! 0.1 dB at 1x, 0.06 dB above; the limiter takes that) (up to [`trim::INTERP_TOLERANCE_DB`] is left alone
 //! on purpose).
 //!
 //! # Oversampling switch

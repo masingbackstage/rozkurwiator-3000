@@ -55,12 +55,12 @@
 //!   since the previous onset is below 30 ms, the gain may not rise for `1.25 · interval`
 //!   (capped at 25 ms). Bass peaks then meet a flat gain instead of a ripple that would add odd
 //!   harmonics.
-//! - **Ripple hold.** Dips in the demand shallower than [`CONTACT_TOLERANCE_DB`] do not count
+//! - **Ripple hold.** Dips in the demand shallower than [`RIPPLE_DEPTH_DB`] do not count
 //!   as onsets, so the LF hold misses them: clipped bass, whose flat tops sag by 0.02 dB between
 //!   their corners, let the gain breathe by 0.002 dB in step with the sample grid. That is
 //!   inharmonic (-87 to -93 dB at Push +24 dB, #20). The gain therefore does not release into
 //!   such a dip until the peak has stayed away for [`LF_HOLD_CAP_MS`]. Deeper dips release as
-//!   before; the cost is at most 0.1 dB for 25 ms.
+//!   before; the cost is at most 0.05 dB for 25 ms.
 //! - **Targets.** Sample target `T = ceiling − dither margin`; the dither margin is the
 //!   largest `|y − x|` the dither stage can add ([`Dither::peak_error`]). With `true_peak`, the
 //!   detector target is lower by `dither margin × (interpolation gain bound − 1)`, so the
@@ -121,6 +121,10 @@ pub const LF_HOLD_FACTOR: f32 = 1.25;
 pub const LF_HOLD_CAP_MS: f32 = 25.0;
 /// The hold counts as touching the gain when it is within this much above it, dB.
 pub const CONTACT_TOLERANCE_DB: f32 = 0.1;
+/// Ripple hold: deepest dip in the demand it holds through, dB. Clearly less than
+/// [`CONTACT_TOLERANCE_DB`]: at the same value a slowly fading tone lost contact each time the
+/// hold let go, the return counted as an onset for the LF hold, and the gain fell in steps.
+pub const RIPPLE_DEPTH_DB: f32 = 0.05;
 /// Ripple hold: demand within this much of the held gain reduction counts as the same peak
 /// again and restarts the hold, dB. A repeating peak reads up to 0.002 dB differently each
 /// time, depending on how it falls on the sample grid.
@@ -285,7 +289,7 @@ impl Env {
         if k.auto {
             self.track_density(h_ln, k);
         }
-        // Ripple hold: no release into dips shallower than the contact tolerance while the
+        // Ripple hold: no release into shallow dips (`RIPPLE_DEPTH_DB`) while the
         // peaks keep coming back.
         let gap = h_ln - self.f_ln;
         if h_ln == 0.0 || gap > k.ripple_max {
@@ -716,7 +720,7 @@ impl Limiter {
                 0
             },
             ripple_touch: db_to_lin(RIPPLE_TOUCH_DB).ln(),
-            ripple_max: db_to_lin(CONTACT_TOLERANCE_DB).ln(),
+            ripple_max: db_to_lin(RIPPLE_DEPTH_DB).ln(),
             contact_tol: db_to_lin(CONTACT_TOLERANCE_DB),
         };
         self.true_peak = p.true_peak;
