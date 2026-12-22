@@ -40,11 +40,13 @@
 //!   release with the user's time τ. Auto (program-dependent, #14): the release time follows
 //!   the *gain-reduction density* `d`, a one-pole average ([`DENSITY_MS`]) of the duty cycle
 //!   of the demand: the deepest required reduction of the last [`DENSITY_HOLD_MS`] (so the
-//!   gaps between bass peaks do not count as silence), weighted up to 1 at
-//!   [`DENSITY_FULL_DB`]. The release time goes geometrically from `τ_fast = τ/2` (at least
-//!   5 ms) at `d ≤ 0.2` to `τ_slow = 8τ` (at most 3 s) at `d ≥ 0.6` (smoothstep in between):
-//!   isolated hits recover fast, dense sustained limiting recovers slowly and does not pump.
-//!   The Release knob therefore scales both ends (40 ms / 640 ms at the default 80 ms). The
+//!   gaps between bass peaks do not count as silence), weighted by depth up to 1 at
+//!   [`DENSITY_FULL_DB`]. The release time goes geometrically from `τ_fast = 0.75τ` (at least
+//!   5 ms) at `d ≤ 0.35` to `τ_slow = 4τ` (at most 1 s) at `d ≥ 0.85` (smoothstep in between):
+//!   isolated hits and shallow limiting recover fast, deep sustained limiting recovers slowly
+//!   and does not pump. Every bit of held reduction costs loudness that Learn buys back with
+//!   Push, so the slow end is reserved for deep, continuous limiting (PLAN §4).
+//!   The Release knob therefore scales both ends (60 ms / 320 ms at the default 80 ms). The
 //!   density decays during idle stretches too (applied lazily when the envelope wakes up).
 //!   The slow release on dense material keeps the reduction on the sustain as well as the
 //!   transient, which is what preserves the transient-to-sustain ratio of drums.
@@ -84,27 +86,32 @@ pub const TP_MARGIN_DB: f32 = 0.03;
 pub const TP_SAFETY_MARGIN_DB: f32 = 0.005;
 /// Release of the TP safety stage, ms (manual release, LF hold on).
 pub const TP_SAFETY_RELEASE_MS: f32 = 20.0;
-/// Auto release after isolated peaks (density 0), as a multiple of the Release knob τ.
-pub const AUTO_FAST_FACTOR: f32 = 0.5;
+/// Auto release after isolated peaks and under light limiting (density 0), as a multiple of
+/// the Release knob τ. Faster than manual, but not so fast that a hit's reduction is gone
+/// before its sustain (punch, PLAN §4).
+pub const AUTO_FAST_FACTOR: f32 = 0.75;
 /// Shortest auto release, ms.
 pub const AUTO_FAST_MIN_MS: f32 = 5.0;
 /// Auto release under dense limiting (density 1), as a multiple of τ.
-pub const AUTO_SLOW_FACTOR: f32 = 8.0;
-/// Longest auto release, ms.
-pub const AUTO_SLOW_MAX_MS: f32 = 3000.0;
+pub const AUTO_SLOW_FACTOR: f32 = 4.0;
+/// Longest auto release, ms. Held reduction costs loudness that Learn then buys back with
+/// Push (and so with clipping), so the slow end stays short.
+pub const AUTO_SLOW_MAX_MS: f32 = 1000.0;
 /// Time constant of the gain-reduction density (a one-pole average of the duty cycle), ms.
 pub const DENSITY_MS: f32 = 400.0;
 /// Gain-reduction demand counts for this long after it happened, ms (bridges the gaps
 /// between bass peaks, so a sustained low note reads as continuous limiting).
 pub const DENSITY_HOLD_MS: f32 = 30.0;
 /// Demand of this much gain reduction or more counts fully towards the density, dB; less
-/// counts proportionally.
-pub const DENSITY_FULL_DB: f32 = 1.0;
+/// counts proportionally. Limiting of a few dB (what the limiter does next to the clipper,
+/// up to about 3 dB on average with BALANCE handing it work) therefore stays near the fast
+/// end: it barely distorts with a fast release, and a slow one would only cost loudness.
+pub const DENSITY_FULL_DB: f32 = 7.0;
 /// Density up to which auto release stays at its fast time (smoothstep up to
 /// [`DENSITY_HIGH`], geometric in time).
-pub const DENSITY_LOW: f32 = 0.2;
+pub const DENSITY_LOW: f32 = 0.35;
 /// Density from which auto release is at its slow time.
-pub const DENSITY_HIGH: f32 = 0.6;
+pub const DENSITY_HIGH: f32 = 0.85;
 /// LF hold engages when gain-reduction onsets are closer than this, ms.
 pub const LF_HOLD_MAX_INTERVAL_MS: f32 = 30.0;
 /// LF hold length as a multiple of the onset interval.
