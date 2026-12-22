@@ -97,6 +97,10 @@ const HINT_TAB_CURVE: Hint = (
     "CURVE",
     "Red is the clipper threshold. BALANCE can put it above the blue ceiling: the limiter brings that part down to the ceiling.",
 );
+const HINT_TAB_CURVE_TRANSPARENT: Hint = (
+    "CURVE",
+    "TRANSPARENT CLIP has no fixed curve: it turns peaks down instead. Red shows only where they are held.",
+);
 const HINT_M_IN: Hint = ("IN", "Input peak level.");
 const HINT_M_OUT: Hint = ("OUT", "Output peak level.");
 const HINT_M_CLIP: Hint = ("CLP", "Clipper gain reduction.");
@@ -1168,10 +1172,15 @@ impl EditorUi {
         draw.fill(140.0, 46.0, 788.0, 22.0, theme::EDGE);
         draw.fill(140.0, 46.0, 788.0, 20.0, theme::STRIP);
         let tab_w = 788.0 / 3.0;
+        let curve_hint = if ParamId::is_on(host.normalized(ParamId::ClipMode)) {
+            HINT_TAB_CURVE_TRANSPARENT
+        } else {
+            HINT_TAB_CURVE
+        };
         for (i, (tab, label, hint)) in [
             (Tab::History, "HISTORY", HINT_TAB_HIST),
             (Tab::Scope, "SCOPE", HINT_TAB_SCOPE),
-            (Tab::Curve, "CURVE", HINT_TAB_CURVE),
+            (Tab::Curve, "CURVE", curve_hint),
         ]
         .into_iter()
         .enumerate()

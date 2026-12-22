@@ -843,6 +843,14 @@ fn main() {
             params: &[(ParamId::ClipMode, 1.0), (ParamId::SatAmt, 70.0)],
             ..Shot::DEFAULT
         },
+        // The CURVE hint while the transparent clip runs.
+        Shot {
+            name: "curve-transparent",
+            tab: Tab::Curve,
+            hover: Some((795.0, 56.0)),
+            params: &[(ParamId::ClipMode, 1.0), (ParamId::Balance, 0.0)],
+            ..Shot::DEFAULT
+        },
         Shot {
             name: "history-2x",
             zoom: 2.0,
