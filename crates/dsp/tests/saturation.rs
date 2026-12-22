@@ -557,6 +557,141 @@ fn transfer_curve_matches_static_saturation() {
     assert!((curve::drive_thd(red) - 0.03).abs() < 1e-6);
 }
 
+/// Amplitude of the harmonic at `k·bin` of a steady tone through the stage.
+fn tone_spectrum(p: &SaturationParams, bin: usize, u: f64) -> Vec<f64> {
+    const N: usize = 16_384;
+    const SETTLE: usize = 24_000;
+    let t = f64::from(db_to_lin(p.ceiling_db));
+    let x = sine(
+        bin as f64 * f64::from(FS) / N as f64,
+        u * t,
+        SETTLE + N + 64,
+    );
+    let (y, _, lat) = run(p, 8, &x, &x);
+    amplitudes(&y[SETTLE + lat..SETTLE + lat + N])
+}
+
+/// FREQ (#34) at 200 Hz: a 50 Hz tone gets at least 20 dB less 2nd harmonic than with FREQ
+/// OFF, a 2 kHz tone keeps all of its harmonics, and neither fundamental changes level.
+#[test]
+fn freq_spares_the_lows() {
+    let off = SaturationParams {
+        drive: 50.0,
+        ..params()
+    };
+    let on = SaturationParams {
+        freq_hz: 200.0,
+        ..off
+    };
+    for (bin, name) in [(17usize, "50 Hz"), (683, "2 kHz")] {
+        let (a, b) = (tone_spectrum(&off, bin, 4.0), tone_spectrum(&on, bin, 4.0));
+        let change = |k: usize| db(b[k * bin] / a[k * bin]);
+        eprintln!(
+            "FREQ 200 Hz vs OFF, {name}: H1 {:+.3} dB, H2 {:+.2} dB, H3 {:+.2} dB",
+            change(1),
+            change(2),
+            change(3)
+        );
+        assert!(change(1).abs() < 0.1, "{name}: fundamental {}", change(1));
+        if bin == 17 {
+            assert!(change(2) < -20.0, "{name}: H2 {}", change(2));
+        } else {
+            assert!(change(2).abs() < 0.5, "{name}: H2 {}", change(2));
+            assert!(change(3).abs() < 0.5, "{name}: H3 {}", change(3));
+        }
+    }
+}
+
+/// FREQ never touches the dry signal: with Drive 0% (or MIX 0%) the output is bit for bit the
+/// delayed input at any setting. OFF, the bottom of the knob and invalid values are the same
+/// full-band saturation, bit for bit.
+#[test]
+fn freq_keeps_the_dry_signal_and_off_is_off() {
+    let mut rng = Rng(5);
+    let x: Vec<f32> = (0..20_000).map(|_| 2.0 * rng.next()).collect();
+    for freq_hz in [0.0, 25.0, 200.0, 2000.0] {
+        for (drive, mix) in [(0.0, 100.0), (100.0, 0.0)] {
+            let p = SaturationParams {
+                drive,
+                mix,
+                freq_hz,
+                ..params()
+            };
+            let (y, _, lat) = run(&p, 8, &x, &x);
+            assert_eq!(y[lat..], x[..x.len() - lat], "FREQ {freq_hz} drive {drive}");
+        }
+    }
+    let at = |freq_hz: f32| {
+        run(
+            &SaturationParams {
+                freq_hz,
+                ..params()
+            },
+            8,
+            &x,
+            &x,
+        )
+    };
+    let (off, _, lat) = at(0.0);
+    for freq_hz in [20.0, -5.0, f32::NAN] {
+        assert_eq!(at(freq_hz).0, off, "{freq_hz}");
+    }
+    let (on, _, lat_on) = at(200.0);
+    assert_ne!(on, off);
+    assert_eq!(lat, lat_on, "FREQ changed the latency");
+}
+
+/// Moving FREQ, including on and off, puts no click into the residual. A click is a corner
+/// in the waveform, measured as the largest third difference: it must stay at least 40 dB
+/// below what switching the filter hard would give, or below -90 dBFS where the two settings
+/// hardly differ.
+#[test]
+fn freq_automation_is_click_free() {
+    let t = f64::from(db_to_lin(-0.1));
+    // A cosine, so the switch falls on a peak of the residual rather than on a zero crossing.
+    let x: Vec<f32> = (0..48_000)
+        .map(|i| (2.0 * t * (TAU * 80.0 * i as f64 / 48_000.0).cos()) as f32)
+        .collect();
+    let kink = |r: &[f32]| {
+        r.windows(4).fold(0.0f64, |m, w| {
+            m.max(f64::from((w[3] - 3.0 * w[2] + 3.0 * w[1] - w[0]).abs()))
+        })
+    };
+    let at = |freq_hz: f32| SaturationParams {
+        freq_hz,
+        drive: 100.0,
+        even_odd: 0.0,
+        ..params()
+    };
+    for (f0, f1) in [
+        (0.0, 200.0),
+        (200.0, 0.0),
+        (0.0, 25.0),
+        (25.0, 0.0),
+        (30.0, 2000.0),
+        (2000.0, 30.0),
+        (0.0, 2000.0),
+        (2000.0, 0.0),
+    ] {
+        let (r, half) = residual_with_switch(&at(f0), &at(f1), 8, 8, &x);
+        let around = kink(&r[half - 2_000..half + 8_000]);
+        let steady = |f: f32| residual_with_switch(&at(f), &at(f), 8, 8, &x).0;
+        let (a, b) = (steady(f0), steady(f1));
+        let hard = (half..half + 600)
+            .map(|i| kink(&[a[i - 1], a[i], b[i + 1], b[i + 2]]))
+            .fold(0.0, f64::max);
+        eprintln!(
+            "FREQ {f0} -> {f1} Hz: corner {:.1} dBFS, hard switch {:.1} dBFS",
+            db(around),
+            db(hard)
+        );
+        assert!(
+            around < 0.01 * hard || db(around) < -90.0,
+            "{f0} -> {f1}: {around} vs {hard}"
+        );
+    }
+}
+
 /// Release-mode CPU measurement: `cargo test --release -p rozkurwiator-dsp --test saturation
 /// -- --ignored --nocapture`.
 #[test]
@@ -569,7 +704,16 @@ fn bench_realtime_factor() {
     let x: Vec<f32> = (0..len)
         .map(|i| 2.0 * t * (0.5 * (i as f32 * 0.013).sin() + 0.5 * rng.next()))
         .collect();
-    for (name, p) in [("default", params())] {
+    for (name, p) in [
+        ("default", params()),
+        (
+            "FREQ 200 Hz",
+            SaturationParams {
+                freq_hz: 200.0,
+                ..params()
+            },
+        ),
+    ] {
         for factor in [1u32, 2, 4, 8, 16] {
             let mut sat = Saturation::new(FS, BLOCK);
             sat.set_oversampling(factor);

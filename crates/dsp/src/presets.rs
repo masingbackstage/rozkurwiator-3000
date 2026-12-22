@@ -2,7 +2,7 @@
 //!
 //! The editor (`crates/ui`) and the CLI share this table. Values are plain, keyed by the stable
 //! parameter IDs of the plugin (`push`, `sat_amt`, ...): dB, %, ms, toggles 0/1, choices by
-//! index (oversampling 1x/2x/4x/8x, dither Off/24-bit/16-bit TPDF/16-bit shaped). Parameters a
+//! index, `sat_freq` in Hz with 0 for OFF (oversampling 1x/2x/4x/8x, dither Off/24-bit/16-bit TPDF/16-bit shaped). Parameters a
 //! preset does not list load at their defaults.
 
 use crate::params::{ClipMode, Compare, DeltaSolo, DitherMode, EngineParams, Oversampling};
@@ -124,6 +124,7 @@ impl EngineParams {
             "sat_amt" => self.sat_amount = value,
             "sat_char" => self.sat_character = value,
             "sat_mix" => self.sat_mix = value,
+            "sat_freq" => self.sat_freq_hz = value,
             "clip_shape" => self.clip_shape = value,
             "clip_detail" => self.clip_detail = value,
             "clip_sym" => self.clip_symmetry = value,

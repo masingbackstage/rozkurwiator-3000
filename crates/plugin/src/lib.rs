@@ -304,6 +304,7 @@ mod tests {
                 ("push".to_owned(), ParamValue::F32(14.0)),
                 ("balance".to_owned(), ParamValue::F32(40.0)),
                 ("sat_amt".to_owned(), ParamValue::F32(55.0)),
+                ("sat_freq".to_owned(), ParamValue::F32(3.0)),
                 ("compare".to_owned(), ParamValue::String("wet".into())),
                 ("delta_solo".to_owned(), ParamValue::String("lim".into())),
             ]),
@@ -311,6 +312,7 @@ mod tests {
         };
         load(&params, &mut state);
         assert_eq!(params.balance.value(), 40.0);
+        assert_eq!(params.engine_params().sat_freq_hz, 160.0);
         params
     }
 
@@ -346,6 +348,7 @@ mod tests {
         assert_eq!(p.balance, rozkurwiator_dsp::LEGACY_BALANCE);
         assert_eq!(p.balance, 100.0);
         assert_eq!(p.sat_amount, 0.0);
+        assert_eq!(p.sat_freq_hz, 0.0, "FREQ is OFF, not what the instance had");
         assert_eq!(p.compare, rozkurwiator_dsp::Compare::Off);
         assert_eq!(p.delta_solo, rozkurwiator_dsp::DeltaSolo::All);
         assert!(p.sat_on && p.clip_on && p.lim_on);
@@ -377,6 +380,7 @@ mod tests {
                 ("push".to_owned(), ParamValue::F32(10.0)),
                 ("balance".to_owned(), ParamValue::F32(70.0)),
                 ("sat_amt".to_owned(), ParamValue::F32(30.0)),
+                ("sat_freq".to_owned(), ParamValue::F32(2.0)),
                 (
                     "clip_mode".to_owned(),
                     ParamValue::String("transparent".into()),
@@ -391,6 +395,7 @@ mod tests {
         let p = params.engine_params();
         assert_eq!(p.balance, 70.0);
         assert_eq!(p.sat_amount, 30.0);
+        assert_eq!(p.sat_freq_hz, 80.0);
         assert_eq!(p.clip_mode, rozkurwiator_dsp::ClipMode::Transparent);
         assert_eq!(p.clip_speed, 80.0);
         assert_eq!(p.compare, rozkurwiator_dsp::Compare::Dry);

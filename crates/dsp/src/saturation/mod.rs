@@ -13,13 +13,18 @@
 //! Per channel, at the base rate unless noted:
 //!
 //! ```text
-//! y = x·z^−L + w · De(HP5Hz(↓[ T·h(p↑/T) ])),   p = Pre(x),   h(u) = f(u) − u
+//! y = x·z^−L + w · De(HP5Hz(↓[ T·h(p↑/T) ])),   p = Pre(HP(x)),   h(u) = f(u) − u
 //! ```
 //!
 //! - `↑`/`↓` is the M1 halfband cascade ([`Oversampler::process_up`] /
 //!   [`Oversampler::process_down`]); `L` is its constant round-trip latency (44 samples at
 //!   48 kHz, 73 at 44.1 kHz, the same for every factor). The dry signal is only delayed by `L`;
 //!   it never passes the oversampling or emphasis filters.
+//! - `HP` is FREQ (#34), a 12 dB/oct high-pass ([`filters::HighPass`]) that keeps the lows out
+//!   of the curve. It sits only on the saturation's input, so the dry signal keeps its phase
+//!   and level and there are no bands to recombine; the filter's own phase affects only the
+//!   added harmonics. OFF skips it. Switching it on or off crossfades the curve's input over
+//!   [`FADE_MS`]; a moving cutoff glides logarithmically, per sample. It adds no latency.
 //! - Only the residual `h = f − id` is computed in the oversampled loop. Running `f` and subtracting the upsampled
 //!   input (as [`Oversampler::process_residual`] does) gives the same result for one more
 //!   buffer copy.
@@ -68,10 +73,10 @@ pub mod filters;
 mod math;
 
 use crate::oversampling::{MAX_FACTOR_LOG2, Oversampler, RateFamily, latency_samples};
-use crate::params::EngineParams;
+use crate::params::{EngineParams, SAT_FREQ_MAX_HZ, SAT_FREQ_MIN_HZ};
 use crate::util::db_to_lin;
 use curve::{Adaa1, Curve, Shape};
-use filters::FirstOrder;
+use filters::{FirstOrder, HighPass};
 
 /// Parameters are smoothed and applied once per sub-block of this many base-rate samples.
 pub const SUB_BLOCK: usize = 32;
@@ -104,6 +109,8 @@ pub struct SaturationParams {
     pub mix: f32,
     /// Ceiling `T` in dBFS: `u = x / T`.
     pub ceiling_db: f32,
+    /// FREQ, Hz: only what lies above it is saturated. [`SAT_FREQ_MIN_HZ`] and below is OFF.
+    pub freq_hz: f32,
 }
 
 impl SaturationParams {
@@ -115,6 +122,7 @@ impl SaturationParams {
             even_odd: p.sat_character,
             mix: p.sat_mix,
             ceiling_db: p.ceiling_db,
+            freq_hz: p.sat_freq_hz,
         }
     }
 
@@ -138,7 +146,7 @@ impl Default for SaturationParams {
 
 /// The static transfer curve `x ↦ y` for the GUI's CURVE tab, in linear units: the
 /// steady-state, low-frequency response, without the pre/de-emphasis, DC blocking or
-/// memory. `y = x + mix · (T·f(x/T) − x)`, or `x` when the module is off.
+/// memory, for a signal above FREQ. `y = x + mix · (T·f(x/T) − x)`, or `x` when the module is off.
 pub fn transfer(x: f32, p: &SaturationParams) -> f32 {
     if !p.on {
         return x;
@@ -188,6 +196,7 @@ impl Delay {
 #[derive(Debug, Clone)]
 struct Channel {
     os: Oversampler,
+    hp: HighPass,
     pre: FirstOrder,
     dc: FirstOrder,
     de: FirstOrder,
@@ -202,6 +211,7 @@ struct Channel {
 impl Channel {
     fn reset_wet(&mut self) {
         self.os.reset();
+        self.hp.reset();
         self.pre.reset();
         self.dc.reset();
         self.de.reset();
@@ -259,6 +269,47 @@ impl Controls {
     }
 }
 
+/// FREQ: the smoothed cutoff and the crossfade between the full band and the high-pass.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Crossover {
+    /// Cutoff to glide to, Hz; `None` is OFF.
+    target: Option<f64>,
+    /// Current cutoff, Hz.
+    cutoff: f64,
+    /// Weight of the high-passed input, `0..=1`; 0 skips the filter.
+    mix: f64,
+}
+
+impl Crossover {
+    const OFF: Self = Self {
+        target: None,
+        cutoff: SAT_FREQ_MIN_HZ as f64,
+        mix: 0.0,
+    };
+
+    fn snap(&mut self) {
+        self.cutoff = self.target.unwrap_or(self.cutoff);
+        self.mix = if self.target.is_some() { 1.0 } else { 0.0 };
+    }
+
+    /// One sub-block: the cutoff glides by `coef` on a logarithmic scale, the mix moves by up
+    /// to `step`.
+    fn advance(&mut self, coef: f64, step: f64) {
+        match self.target {
+            Some(target) => {
+                self.mix = (self.mix + step).min(1.0);
+                let ratio = target / self.cutoff;
+                self.cutoff = if (ratio - 1.0).abs() < 1e-6 {
+                    target
+                } else {
+                    self.cutoff * ratio.powf(coef)
+                };
+            }
+            None => self.mix = (self.mix - step).max(0.0),
+        }
+    }
+}
+
 /// The saturation stage (stereo, in place).
 ///
 /// Lifecycle: [`Saturation::new`] allocates everything (oversampling chains for every factor
@@ -274,6 +325,7 @@ pub struct Saturation {
     target: Controls,
     current: Controls,
     on: bool,
+    crossover: Crossover,
     /// Requested and active oversampling factor.
     factor_target: u32,
     factor: u32,
@@ -301,6 +353,7 @@ impl Saturation {
         let fs = f64::from(sample_rate);
         let channel = || Channel {
             os: Oversampler::new(family, MAX_FACTOR_LOG2, SUB_BLOCK),
+            hp: HighPass::default(),
             pre: FirstOrder::pre_emphasis(EMPHASIS_DB, fs),
             dc: FirstOrder::dc_blocker(fs),
             de: FirstOrder::de_emphasis(EMPHASIS_DB, fs),
@@ -319,6 +372,7 @@ impl Saturation {
             target: Controls::NEUTRAL,
             current: Controls::NEUTRAL,
             on: false,
+            crossover: Crossover::OFF,
             factor_target: 8,
             factor: 8,
             gate: 0.0,
@@ -378,6 +432,8 @@ impl Saturation {
             ceiling: 10f64.powf(finite(p.ceiling_db, 0.0).clamp(-60.0, 24.0) / 20.0),
             mix: (finite(p.mix, 0.0) / 100.0).clamp(0.0, 1.0),
         };
+        self.crossover.target =
+            (p.freq_hz > SAT_FREQ_MIN_HZ).then(|| f64::from(p.freq_hz.min(SAT_FREQ_MAX_HZ)));
         self.on = p.on;
         if self.fresh {
             self.snap();
@@ -408,6 +464,7 @@ impl Saturation {
     /// Jumps every smoother and the fade to its target and applies pending reconfiguration.
     fn snap(&mut self) {
         self.current = self.target;
+        self.crossover.snap();
         self.gate = if self.on { 1.0 } else { 0.0 };
         self.reconfigure();
     }
@@ -465,6 +522,40 @@ impl Saturation {
         }
     }
 
+    /// FREQ: takes the lows out of the saturation's input. Does nothing when OFF.
+    fn high_pass(&mut self, input: &mut [[f32; SUB_BLOCK]; 2], n: usize) {
+        let xo = &mut self.crossover;
+        if xo.mix == 0.0 {
+            let Some(target) = xo.target else { return };
+            // Coming from OFF: a clean filter at the new cutoff.
+            xo.cutoff = target;
+            for ch in &mut self.ch {
+                ch.hp.reset();
+            }
+        }
+        let start = *xo;
+        xo.advance(
+            1.0 - self.smooth_decay.powi(n as i32),
+            self.gate_step * n as f64,
+        );
+        let end = *xo;
+        let g0 = HighPass::coefficient(start.cutoff, self.sample_rate);
+        let g1 = if end.cutoff == start.cutoff {
+            g0
+        } else {
+            HighPass::coefficient(end.cutoff, self.sample_rate)
+        };
+        let (dg, dm) = ((g1 - g0) / n as f64, (end.mix - start.mix) / n as f64);
+        for (ch, x) in self.ch.iter_mut().zip(input) {
+            for (i, s) in x[..n].iter_mut().enumerate() {
+                let k = (i + 1) as f64;
+                let x = f64::from(*s);
+                let hp = ch.hp.process(x, g0 + dg * k);
+                *s = (x + (start.mix + dm * k) * (hp - x)) as f32;
+            }
+        }
+    }
+
     fn process_sub_block(&mut self, left: &mut [f32], right: &mut [f32]) {
         let n = left.len();
         debug_assert!(n <= SUB_BLOCK && right.len() == n);
@@ -494,6 +585,7 @@ impl Saturation {
             for ch in &mut self.ch {
                 ch.reset_wet();
             }
+            self.crossover.snap();
             self.wet_live = true;
             self.warmup = self.latency + 1;
         }
@@ -516,6 +608,7 @@ impl Saturation {
             return;
         }
 
+        self.high_pass(&mut input, n);
         let mut residual = [[0.0f32; SUB_BLOCK]; 2];
         for (c, ch) in self.ch.iter_mut().enumerate() {
             let Channel {

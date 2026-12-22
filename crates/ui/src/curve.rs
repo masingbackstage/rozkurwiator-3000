@@ -109,6 +109,8 @@ pub fn saturation_curve(x: f32, p: &CurveParams) -> f32 {
         even_odd: p.sat_character,
         mix: p.sat_mix,
         ceiling_db: p.ceiling_db,
+        // The drawn curve is the one above FREQ.
+        freq_hz: 0.0,
     };
     saturation::transfer(x, &sp)
 }

@@ -71,6 +71,10 @@ macro_rules! with_param {
                 let $p = &params.sat_mix;
                 $body
             }
+            ParamId::SatFreq => {
+                let $p = &params.sat_freq;
+                $body
+            }
             ParamId::ClipMode => {
                 let $p = &params.clip_mode;
                 $body
@@ -437,6 +441,12 @@ mod tests {
                 // SAFETY: `ptr` points into `params`, which outlives this loop.
                 let (stepped, plain) =
                     unsafe { (ptr.step_count().is_some(), ptr.preview_plain(n)) };
+                // FREQ is in octaves for the host and in Hz in the editor and the presets.
+                let plain = if id == ParamId::SatFreq {
+                    rozkurwiator_dsp::params::sat_freq_from_octaves(plain)
+                } else {
+                    plain
+                };
                 if !stepped {
                     assert!(
                         (ui_plain - plain).abs() <= 1e-3 * plain.abs().max(1.0),

@@ -19,6 +19,16 @@ fn saturation_does_not_allocate() {
             even_odd: 100.0,
             ..base
         },
+        SaturationParams {
+            freq_hz: 200.0,
+            ..base
+        },
+        SaturationParams {
+            freq_hz: 1500.0,
+            drive: 60.0,
+            even_odd: 0.0,
+            ..base
+        },
         SaturationParams { on: false, ..base },
         SaturationParams { mix: 0.0, ..base },
         SaturationParams {

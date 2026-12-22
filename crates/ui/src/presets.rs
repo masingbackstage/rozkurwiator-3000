@@ -16,9 +16,9 @@ use crate::spec::ParamId;
 use crate::state::{DEFAULT_TARGET_LUFS, Snapshot};
 
 /// Version written into preset files. 2 added BALANCE (#15) and dropped the module switches
-/// (#9). 3 has the larger DRIVE range (#30) and the clip mode (#27). Older files are brought
-/// up to date when they load.
-pub const PRESET_FORMAT: u32 = 3;
+/// (#9). 3 has the larger DRIVE range (#30) and the clip mode (#27). 4 added FREQ (#34).
+/// Older files are brought up to date when they load.
+pub const PRESET_FORMAT: u32 = 4;
 
 /// A preset: a name, a target loudness and plain parameter values.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

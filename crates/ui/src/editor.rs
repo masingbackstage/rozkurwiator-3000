@@ -1531,14 +1531,20 @@ impl EditorUi {
     }
 
     fn modules(&mut self, ui: &Ui, draw: &Draw, host: &mut dyn ParamHost, now: f64) {
-        // Saturation: three medium knobs in 123.67-px cells with a 4-px gap, centred
-        // vertically.
+        // Saturation: four medium knobs in 91.75-px cells with a 4-px gap, centred
+        // vertically. Clipper: three in 123.67-px cells.
         Self::module_header(draw, 10.0, 399.0, "SATURATION");
         let cell = 371.0 / 3.0;
         let col = |x0: f32, i: usize| x0 + i as f32 * (cell + 4.0) + cell / 2.0;
-        for (i, id) in [ParamId::SatAmt, ParamId::SatChar, ParamId::SatMix]
-            .into_iter()
-            .enumerate()
+        let sat_col = |i: usize| 20.0 + i as f32 * (91.75 + 4.0) + 91.75 / 2.0;
+        for (i, id) in [
+            ParamId::SatAmt,
+            ParamId::SatChar,
+            ParamId::SatFreq,
+            ParamId::SatMix,
+        ]
+        .into_iter()
+        .enumerate()
         {
             self.knob(
                 ui,
@@ -1546,7 +1552,7 @@ impl EditorUi {
                 host,
                 id,
                 KnobSize::Medium,
-                col(20.0, i),
+                sat_col(i),
                 534.0,
                 false,
                 now,

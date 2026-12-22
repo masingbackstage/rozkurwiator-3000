@@ -187,6 +187,10 @@ impl Snapshot {
                 self.set(id, id.default_normalized());
             }
         }
+        if !map.contains_key(ParamId::SatFreq.key()) {
+            // Saved before FREQ (#34): the whole band was saturated.
+            self.set(ParamId::SatFreq, ParamId::SatFreq.default_normalized());
+        }
         self.apply_legacy(
             !map.contains_key(ParamId::Balance.key()),
             map.get("sat_on").is_some_and(|&on| on < 0.5),
