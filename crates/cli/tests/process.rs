@@ -326,7 +326,7 @@ fn analyze_refuses_unknown_layouts() {
     );
 }
 
-/// `--sat-freq` (#34): 0, `off` and leaving it out are the same render; 200 Hz is not.
+/// `--sat-freq` (#34): 0, `off` and leaving it out are the same render; 2 kHz is not.
 #[test]
 fn sat_freq_flag() {
     let input = tmp("freq_in.wav");
@@ -347,5 +347,5 @@ fn sat_freq_flag() {
     let base = render("freq_base.wav", &[]);
     assert_eq!(render("freq_off.wav", &["--sat-freq", "off"]), base);
     assert_eq!(render("freq_0.wav", &["--sat-freq", "0"]), base);
-    assert_ne!(render("freq_200.wav", &["--sat-freq", "2000"]), base);
+    assert_ne!(render("freq_2000.wav", &["--sat-freq", "2000"]), base);
 }

@@ -15,7 +15,7 @@ use std::process::ExitCode;
 use clap::{Parser, Subcommand, ValueEnum};
 use rozkurwiator_cli::analyze::{self, Analysis};
 use rozkurwiator_cli::{bench, corpus, render, wav};
-use rozkurwiator_dsp::params::{SAT_FREQ_MAX_HZ, parse_sat_freq};
+use rozkurwiator_dsp::params::{SAT_FREQ_MAX_HZ, SAT_FREQ_MIN_HZ, parse_sat_freq};
 use rozkurwiator_dsp::{ClipMode, DeltaSolo, DitherMode, EngineParams, Oversampling, presets};
 
 #[derive(Parser)]
@@ -264,7 +264,15 @@ enum DeltaSoloArg {
 }
 
 fn sat_freq_arg(text: &str) -> Result<f32, String> {
-    parse_sat_freq(text).ok_or_else(|| "expected a frequency in Hz, or \"off\"".to_owned())
+    let hz =
+        parse_sat_freq(text).ok_or_else(|| "expected a frequency in Hz, or \"off\"".to_owned())?;
+    if hz == 0.0 || (SAT_FREQ_MIN_HZ..=SAT_FREQ_MAX_HZ).contains(&hz) {
+        Ok(hz)
+    } else {
+        Err(format!(
+            "expected {SAT_FREQ_MIN_HZ} to {SAT_FREQ_MAX_HZ} Hz, or \"off\""
+        ))
+    }
 }
 
 impl ParamArgs {

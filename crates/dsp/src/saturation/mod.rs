@@ -5,7 +5,8 @@
 //! by THD at the level the signal actually reaches after Push (a sine peaking at `u = 4`):
 //! 10% × drive^1.5, so 1.6% at the default 30% and 10% at 100%. Even/Odd turns that
 //! distortion from the 3rd harmonic (0%) through both equal (50%) to the 2nd (100%) at a
-//! constant THD ([`curve::solve`]). The default 96.86% keeps the 2nd 26 dB above the 3rd. A
+//! constant nominal THD ([`curve::solve`]; the measured one is up to 2.3 dB lower at ODD
+//! and full Drive). The default 96.86% keeps the 2nd 26 dB above the 3rd. A
 //! fixed 2 dB pair of exactly reciprocal pre/de-emphasis shelves ([`filters`]) keeps the
 //! highs a little cleaner.
 //!

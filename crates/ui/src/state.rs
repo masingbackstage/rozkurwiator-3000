@@ -197,7 +197,11 @@ impl Snapshot {
             sat_off: map.get("sat_on").is_some_and(|&on| on < 0.5),
             old_drive: !map.contains_key(ParamId::ClipMode.key())
                 && map.contains_key(ParamId::SatAmt.key()),
-            before_freq,
+            // Only values the slot holds are on the old scales; the others are the live ones.
+            old_balance: before_freq
+                && map.contains_key(ParamId::Balance.key())
+                && map.contains_key(ParamId::Push.key()),
+            old_even_odd: before_freq && map.contains_key(ParamId::SatChar.key()),
         });
     }
 
@@ -213,9 +217,11 @@ impl Snapshot {
             let drive = legacy_drive(plain(self, ParamId::SatAmt));
             set(self, ParamId::SatAmt, drive);
         }
-        if legacy.before_freq {
+        if legacy.old_balance {
             let balance = legacy_balance(plain(self, ParamId::Push), plain(self, ParamId::Balance));
             set(self, ParamId::Balance, balance);
+        }
+        if legacy.old_even_odd {
             let even_odd =
                 legacy_even_odd(plain(self, ParamId::SatAmt), plain(self, ParamId::SatChar));
             set(self, ParamId::SatChar, even_odd);
@@ -236,9 +242,10 @@ pub struct Legacy {
     pub sat_off: bool,
     /// DRIVE was saved in the smaller range before #30.
     pub old_drive: bool,
-    /// Saved before FREQ (#34), and so on the BALANCE and EVEN/ODD scales before #29 and
-    /// #32.
-    pub before_freq: bool,
+    /// BALANCE was saved on the scale before #29 (every setting from before FREQ, #34).
+    pub old_balance: bool,
+    /// EVEN/ODD was saved on the scale before #32 (every setting from before FREQ, #34).
+    pub old_even_odd: bool,
 }
 
 #[cfg(test)]
@@ -353,6 +360,31 @@ mod tests {
                 let mut again = Snapshot::default();
                 again.apply_param_map(&t.to_param_map());
                 assert_eq!(again.get(ParamId::Balance), t.get(ParamId::Balance));
+            }
+        }
+    }
+
+    /// A slot that lacks values (damaged or edited by hand) keeps the live ones: they are
+    /// already on the new scales and must not be converted.
+    #[test]
+    fn incomplete_ab_slot_does_not_convert_live_values() {
+        let live = Snapshot::default();
+        for missing in [
+            &["sat_freq", "sat_char"][..],
+            &["sat_freq", "push"],
+            &["sat_freq", "sat_char", "push"],
+        ] {
+            let mut map = live.to_param_map();
+            for key in missing {
+                map.remove(*key).unwrap();
+            }
+            let mut s = live;
+            s.apply_param_map(&map);
+            if missing.contains(&"sat_char") {
+                assert_eq!(s.get(ParamId::SatChar), live.get(ParamId::SatChar));
+            }
+            if missing.contains(&"push") {
+                assert_eq!(s.get(ParamId::Balance), live.get(ParamId::Balance));
             }
         }
     }

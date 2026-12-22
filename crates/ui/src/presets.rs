@@ -88,10 +88,16 @@ impl Preset {
             snapshot.set(id, defaults.get(id));
         }
         if self.format < 4 {
-            // A value missing from an old file meant the default of its time.
+            // A value missing from an old file meant the default of its time (EVEN/ODD was 20%
+            // before format 2).
+            let even_odd = if self.format < 2 {
+                20.0
+            } else {
+                LEGACY_DEFAULT_EVEN_ODD
+            };
             for (id, old) in [
                 (ParamId::Balance, LEGACY_DEFAULT_BALANCE),
-                (ParamId::SatChar, LEGACY_DEFAULT_EVEN_ODD),
+                (ParamId::SatChar, even_odd),
             ] {
                 snapshot.set(id, id.normalize(old));
             }
@@ -108,7 +114,8 @@ impl Preset {
             before_balance: self.format < 2 && !self.params.contains_key(ParamId::Balance.key()),
             sat_off: self.format < 2 && self.params.get("sat_on") == Some(&0.0),
             old_drive: self.format < 3,
-            before_freq: self.format < 4,
+            old_balance: self.format < 4,
+            old_even_odd: self.format < 4,
         });
         snapshot.target_lufs = if self.target_lufs.is_finite() {
             self.target_lufs
@@ -387,16 +394,17 @@ mod tests {
     }
 
     /// A user preset saved before #32 keeps its saturation curve; missing values mean the
-    /// defaults of its time (DRIVE 30%, EVEN/ODD 50%).
+    /// defaults of its time (DRIVE 30%, EVEN/ODD 20% in format 1 and 50% later).
     #[test]
     fn old_user_preset_keeps_its_even_odd() {
         use rozkurwiator_dsp::params::{legacy_drive, legacy_even_odd};
         for format in [1, 2, 3] {
+            let default = if format == 1 { 20.0 } else { 50.0 };
             for (params, drive, old) in [
                 (r#""sat_amt":60,"sat_char":80"#, 60.0, 80.0),
-                (r#""sat_amt":60"#, 60.0, 50.0),
+                (r#""sat_amt":60"#, 60.0, default),
                 (r#""sat_char":20"#, 30.0, 20.0),
-                ("", 30.0, 50.0),
+                ("", 30.0, default),
                 (r#""sat_amt":0,"sat_char":20"#, 0.0, 20.0),
             ] {
                 let json = format!(r#"{{"name":"x","format":{format},"params":{{{params}}}}}"#);

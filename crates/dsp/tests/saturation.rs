@@ -457,13 +457,19 @@ fn even_odd_harmonics_and_dc() {
 fn even_odd_sets_the_harmonic_ratio() {
     for drive in [10.0, 30.0, 45.0, 70.0, 100.0] {
         let at = |even_odd: f32| {
-            let (_, h2, h3) = stage_harmonics(
+            let (thd, h2, h3) = stage_harmonics(
                 &SaturationParams {
                     drive,
                     even_odd,
                     ..params()
                 },
                 4.0,
+            );
+            // The total stays near Drive's nominal THD, whatever the mix.
+            let off = db(thd / curve::drive_thd(f64::from(drive)));
+            assert!(
+                off.abs() < 2.5,
+                "drive {drive}, {even_odd}%: THD {off:+.2} dB"
             );
             (db(h2), db(h3))
         };
