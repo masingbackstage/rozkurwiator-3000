@@ -15,8 +15,10 @@ use egui::{
 };
 
 use crate::curve::{CurveParams, Transfer};
-use crate::display::{self, History, Tab};
-use crate::host::{LearnStatus, MeterReadout, ParamHost, ScopeSnapshot, TelemetrySource};
+use crate::display::{self, History, ScopeMarks, ScopeView, ScopeZoom, Tab};
+use crate::host::{
+    LearnStatus, MeterReadout, ParamHost, ScopeSnapshot, ScopeTriggerMode, TelemetrySource,
+};
 use crate::pixel::{CachedTexture, KnobSize, PixelBuf, draw_knob};
 use crate::presets::PresetStore;
 use crate::spec::{Kind, ParamId};
@@ -66,11 +68,32 @@ const HINT_TAB_HIST: Hint = (
 );
 const HINT_TAB_SCOPE: Hint = (
     "SCOPE",
-    "Waveform around a kick hit. Gray is the input after Push, white is the output.",
+    "Waveform around a kick hit or a peak over the ceiling. Gray is the input after Push, white the output.",
 );
+const HINT_SCOPE_CANVAS: Hint = (
+    "SCOPE",
+    "Gray is the input after Push, white is the output. Click or press Space to freeze.",
+);
+const HINT_FREEZE: Hint = (
+    "FREEZE",
+    "Holds the current picture. Click the scope or press Space over it to toggle.",
+);
+const HINT_TRIG_TRANSIENT: Hint = (
+    "TRIGGER",
+    "Captures around transients, like kick hits, and at least once a second.",
+);
+const HINT_TRIG_OVER: Hint = (
+    "TRIGGER",
+    "Captures when the input after Push crosses the ceiling. Shows what the clipper did to that peak.",
+);
+const HINT_AUTO_FREEZE: Hint = (
+    "AUTO FREEZE",
+    "Freezes on the next peak over the ceiling. Stays armed after you unfreeze.",
+);
+const HINT_SCOPE_ZOOM: Hint = ("ZOOM", "Time shown around the trigger.");
 const HINT_TAB_CURVE: Hint = (
     "CURVE",
-    "Transfer curve of saturation and clipper. Blue lines mark the ceiling.",
+    "Signal path step by step: saturation, then the clipper it feeds. Red marks clip thresholds, blue the ceiling.",
 );
 const HINT_M_IN: Hint = ("IN", "Input peak level.");
 const HINT_M_OUT: Hint = ("OUT", "Output peak level.");
@@ -271,6 +294,8 @@ pub struct EditorUi {
     display_tex: CachedTexture,
     history: History,
     scope: ScopeSnapshot,
+    /// Freeze, trigger and zoom of the SCOPE tab (GUI state only).
+    scope_view: ScopeView,
     meters: MeterDisplay,
     transfer: Transfer,
     last_time: Option<f64>,
@@ -304,6 +329,7 @@ impl EditorUi {
             display_tex: CachedTexture::new("rk-display"),
             history: History::default(),
             scope: ScopeSnapshot::default(),
+            scope_view: ScopeView::default(),
             meters: MeterDisplay::default(),
             transfer: Transfer::default(),
             last_time: None,
@@ -333,6 +359,11 @@ impl EditorUi {
     /// Shows `tab` in the display.
     pub fn set_tab(&mut self, tab: Tab) {
         self.tab = tab;
+    }
+
+    /// Sets the SCOPE tab's freeze, trigger and zoom.
+    pub fn set_scope_view(&mut self, view: ScopeView) {
+        self.scope_view = view;
     }
 
     /// One-time egui setup when a window opens: fonts and crisp tessellation.
@@ -405,7 +436,10 @@ impl EditorUi {
         let sample_rate = telemetry.sample_rate().unwrap_or(48000.0);
         let history = &mut self.history;
         telemetry.drain_history(&mut |frame| history.push(&frame, sample_rate));
-        if let Some(scope) = telemetry.new_scope() {
+        telemetry.set_scope_trigger(self.scope_view.trigger);
+        if let Some(scope) = telemetry.new_scope()
+            && self.scope_view.accept(scope)
+        {
             self.scope.clone_from(scope);
         }
         self.meters.update(telemetry.read_meters(), dt);
@@ -1029,20 +1063,30 @@ impl EditorUi {
             }
         }
 
-        // Canvas: one texel per art pixel.
-        let (cw, ch) = (788.0, 394.0);
+        // Canvas: one texel per art pixel. The SCOPE tab has its control strip on top.
+        let cy = if self.tab == Tab::Scope {
+            self.scope_strip(ui, draw)
+        } else {
+            68.0
+        };
+        let (cw, ch) = (788.0, 462.0 - cy);
         let (aw, ah) = ((cw / U).floor() as usize, (ch / U).floor() as usize);
         self.display_buf.resize(aw, ah);
         let plain = |id: ParamId| id.unnormalize(host.normalized(id));
         let ceiling_db = plain(ParamId::Ceiling);
         match self.tab {
             Tab::History => display::draw_history(&mut self.display_buf, &self.history, ceiling_db),
-            Tab::Scope => display::draw_scope(
-                &mut self.display_buf,
-                &self.scope,
-                ceiling_db,
-                ParamId::is_on(host.normalized(ParamId::Delta)),
-            ),
+            Tab::Scope => {
+                self.scope_canvas_input(ui, draw, (140.0, cy, cw, ch));
+                let marks = ScopeMarks {
+                    ceiling_db,
+                    // The clipper threshold sits at the ceiling until a threshold offset
+                    // parameter exists.
+                    clip_offset_db: 0.0,
+                    delta: self.scope.delta,
+                };
+                display::draw_scope(&mut self.display_buf, &self.scope, &self.scope_view, &marks);
+            }
             Tab::Curve => {
                 let params = CurveParams {
                     ceiling_db,
@@ -1053,18 +1097,139 @@ impl EditorUi {
                     clip_on: plain(ParamId::ClipOn) >= 0.5,
                     clip_shape: plain(ParamId::ClipShape),
                     clip_symmetry: plain(ParamId::ClipSym),
+                    // The clipper threshold sits at the ceiling until a threshold offset
+                    // parameter exists.
+                    clip_offset_db: 0.0,
                 };
                 display::draw_curve(&mut self.display_buf, &params, &self.transfer);
             }
         }
         let tex = self.display_tex.upload(ui.ctx(), &self.display_buf);
-        draw.fill(140.0, 68.0, cw, ch, theme::WELL);
+        draw.fill(140.0, cy, cw, ch, theme::WELL);
         draw.painter.image(
             tex.id(),
-            draw.px.rect(140.0, 68.0, aw as f32 * U, ah as f32 * U),
+            draw.px.rect(140.0, cy, aw as f32 * U, ah as f32 * U),
             Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
             Color32::WHITE,
         );
+    }
+
+    /// The SCOPE tab's control strip under the tabs: FREEZE, trigger mode, auto-freeze and
+    /// time zoom. Returns the top of the canvas below it.
+    fn scope_strip(&mut self, ui: &Ui, draw: &Draw) -> f32 {
+        draw.fill(140.0, 68.0, 788.0, 26.0, theme::EDGE);
+        draw.fill(140.0, 68.0, 788.0, 24.0, theme::STRIP);
+        let (y, h) = (70.0, 20.0);
+        let mut x = 146.0;
+        let view = self.scope_view;
+
+        let w = Self::button_width(draw, "FREEZE");
+        let r = self.button(
+            ui,
+            draw,
+            "scope-freeze",
+            (x, y, w, h),
+            "FREEZE",
+            Look::lit(view.frozen, theme::DELTA),
+        );
+        if r.hovered() {
+            self.set_hint_pair(HINT_FREEZE);
+        }
+        if r.clicked() {
+            self.scope_view.frozen = !view.frozen;
+        }
+        x += w + 12.0;
+
+        x += draw.text(x, y + 6.0, "TRIG", 8.0, theme::DIM) + 4.0;
+        for (mode, label, key, hint) in [
+            (
+                ScopeTriggerMode::Transient,
+                "TRANSIENT",
+                "scope-trig-t",
+                HINT_TRIG_TRANSIENT,
+            ),
+            (
+                ScopeTriggerMode::OverCeiling,
+                "OVER CEILING",
+                "scope-trig-o",
+                HINT_TRIG_OVER,
+            ),
+        ] {
+            let w = Self::button_width(draw, label);
+            let r = self.button(
+                ui,
+                draw,
+                key,
+                (x, y, w, h),
+                label,
+                Look::lit(view.trigger == mode, theme::NEUTRAL),
+            );
+            if r.hovered() {
+                self.set_hint_pair(hint);
+            }
+            if r.clicked() {
+                self.scope_view.trigger = mode;
+            }
+            x += w - 2.0;
+        }
+        x += 2.0 + 4.0;
+        let over = view.trigger == ScopeTriggerMode::OverCeiling;
+        let w = Self::button_width(draw, "AUTO FREEZE");
+        let r = self.button(
+            ui,
+            draw,
+            "scope-auto",
+            (x, y, w, h),
+            "AUTO FREEZE",
+            Look {
+                on: (view.auto_freeze && over).then_some(theme::CLIP),
+                enabled: over,
+            },
+        );
+        if r.hovered() {
+            self.set_hint_pair(HINT_AUTO_FREEZE);
+        }
+        if r.clicked() {
+            self.scope_view.auto_freeze = !view.auto_freeze;
+        }
+
+        // Time zoom, from the right edge.
+        let mut right = 928.0 - 6.0;
+        for (i, zoom) in ScopeZoom::ALL.into_iter().enumerate().rev() {
+            let label = zoom.label();
+            let w = Self::button_width(draw, label);
+            let key = format!("scope-zoom{i}");
+            let r = self.button(
+                ui,
+                draw,
+                &key,
+                (right - w, y, w, h),
+                label,
+                Look::lit(view.zoom == zoom, theme::NEUTRAL),
+            );
+            if r.hovered() {
+                self.set_hint_pair(HINT_SCOPE_ZOOM);
+            }
+            if r.clicked() {
+                self.scope_view.zoom = zoom;
+            }
+            right -= w - 2.0;
+        }
+        let lw = draw.text_width("ZOOM", 8.0);
+        draw.text(right - 2.0 - 4.0 - lw, y + 6.0, "ZOOM", 8.0, theme::DIM);
+        94.0
+    }
+
+    /// Click on the scope or Space while over it toggles FREEZE.
+    fn scope_canvas_input(&mut self, ui: &Ui, draw: &Draw, rect: (f32, f32, f32, f32)) {
+        let r = self.interact(ui, draw, "scope-canvas", rect, Sense::click());
+        let space = r.hovered() && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Space));
+        if r.hovered() {
+            self.set_hint_pair(HINT_SCOPE_CANVAS);
+        }
+        if r.clicked() || space {
+            self.scope_view.frozen = !self.scope_view.frozen;
+        }
     }
 
     fn meter_panel(
@@ -1843,7 +2008,6 @@ fn apply_edit(host: &mut dyn ParamHost, edit: &Edit, redo: bool) {
     }
 }
 
-/// Wheel notches this frame: positive is up. Pixel deltas count 50 px per notch.
 /// Knob value after a vertical drag of `dy` mockup pixels (down is positive). A full turn
 /// takes 260 px on the large knob, 180 px on the others and 1000 px with Shift.
 fn knob_drag(value: f32, dy: f32, size: KnobSize, fine: bool) -> f32 {
@@ -1863,20 +2027,38 @@ fn knob_wheel(value: f32, steps: f32, fine: bool) -> f32 {
     (value + steps * step).clamp(0.0, 1.0)
 }
 
+/// Wheel notches in one egui event: positive turns a knob up. Pixel deltas count 50 px per
+/// notch; line and page deltas count one notch per event whatever their size (high-resolution
+/// wheels and Windows precision touchpads send fractions of a line).
+///
+/// egui's `MouseWheel::delta` says how the *content* moves: `y > 0` moves it down, which is
+/// what scrolling up does. So wheel up is `y > 0` and maps to a positive step, no sign flip.
+/// The whole path to egui keeps that convention (checked in baseview 0.4.2 and
+/// egui-baseview 0.9.0, the versions nice-plug-egui 0.6.0 uses):
+/// - X11: button 4 (wheel up) becomes `ScrollDelta::Lines { y: 1.0 }`, button 5 `y: -1.0`.
+///   Touchpads arrive the same way (baseview reads core button events, not XI2 smooth
+///   scrolling).
+/// - Windows: `WM_MOUSEWHEEL`'s delta is positive when the wheel turns away from the user and
+///   becomes `Lines { y: delta / WHEEL_DELTA }` unchanged.
+/// - egui-baseview passes `y` through as `MouseWheelUnit::Line` (pixel deltas, macOS only, as
+///   `Point`); it flips only `x`, and only on macOS. egui keeps raw events unchanged in
+///   `InputState::events`.
+fn wheel_event_steps(event: &Event) -> f32 {
+    match event {
+        Event::MouseWheel { unit, delta, .. } => match unit {
+            egui::MouseWheelUnit::Point => delta.y / 50.0,
+            _ if delta.y > 0.0 => 1.0,
+            _ if delta.y < 0.0 => -1.0,
+            _ => 0.0,
+        },
+        _ => 0.0,
+    }
+}
+
+/// Wheel notches this frame over all events: positive is up.
 fn wheel_steps(ui: &Ui) -> f32 {
-    ui.input(|i| {
-        i.events
-            .iter()
-            .map(|e| match e {
-                Event::MouseWheel { unit, delta, .. } => match unit {
-                    egui::MouseWheelUnit::Point => -delta.y / 50.0,
-                    _ => -delta.y.signum(),
-                },
-                _ => 0.0,
-            })
-            .sum::<f32>()
-    })
-    .round()
+    ui.input(|i| i.events.iter().map(wheel_event_steps).sum::<f32>())
+        .round()
 }
 
 /// Draws one meter column inside a track: `fill_rows` lit rows from the bottom (peak meters,
@@ -1942,6 +2124,31 @@ mod tests {
         assert!((knob_wheel(0.5, 1.0, true) - 0.505).abs() < 1e-6);
         assert_eq!(knob_wheel(0.99, 3.0, false), 1.0);
         assert_eq!(knob_wheel(0.01, -3.0, false), 0.0);
+    }
+
+    /// Wheel up (content moves down, `delta.y > 0`) turns the knob up (#10).
+    #[test]
+    fn wheel_up_turns_knobs_up() {
+        let wheel = |unit, y: f32| Event::MouseWheel {
+            unit,
+            delta: vec2(0.0, y),
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Unknown,
+            modifiers: Modifiers::NONE,
+        };
+        use egui::MouseWheelUnit::{Line, Page, Point};
+        assert_eq!(wheel_event_steps(&wheel(Line, 1.0)), 1.0);
+        assert_eq!(wheel_event_steps(&wheel(Line, -1.0)), -1.0);
+        // Fractional lines (high-resolution wheels) still count one notch.
+        assert_eq!(wheel_event_steps(&wheel(Line, 0.25)), 1.0);
+        assert_eq!(wheel_event_steps(&wheel(Page, -1.0)), -1.0);
+        assert_eq!(wheel_event_steps(&wheel(Line, 0.0)), 0.0);
+        assert_eq!(wheel_event_steps(&wheel(Point, 50.0)), 1.0);
+        assert_eq!(wheel_event_steps(&wheel(Point, -100.0)), -2.0);
+        assert_eq!(wheel_event_steps(&Event::PointerGone), 0.0);
+        // End to end: one notch up raises the value.
+        let steps = wheel_event_steps(&wheel(Line, 1.0));
+        assert!(knob_wheel(0.5, steps, false) > 0.5);
     }
 
     #[test]
