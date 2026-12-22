@@ -221,9 +221,12 @@ fn punch_survives_two_db_of_limiting() {
 }
 
 /// Auto release recovers faster after a short transient than after sustained limiting;
-/// manual release recovers the same way after both. Measured: auto 100 ms after a 5 ms burst,
+/// manual release recovers the same way after both. Measured: auto 150 ms after a 5 ms burst,
 /// 298 ms after a 1 s burst; manual 199 ms after both. (The density decays while the gain
-/// recovers, so the slow end is only reached at the start of the recovery.)
+/// recovers, so the slow end is only reached at the start of the recovery.) The sustained
+/// recovery is also bounded, because the slow end is at most 4x the release: the M7 auto
+/// release (before #14) took 796 ms there, 5.3x the transient one, and fails the upper
+/// bounds.
 #[test]
 fn auto_release_is_program_dependent() {
     let sr = 48_000.0f32;
@@ -264,11 +267,16 @@ fn auto_release_is_program_dependent() {
         "recovery to -0.5 dB after a 6 dB burst: auto {at:.1} ms (5 ms burst) vs {asus:.1} ms (1 s); \
          manual {mt:.1} ms vs {msus:.1} ms"
     );
+    assert!((mt - msus).abs() < 0.2 * msus, "manual: {mt} vs {msus}");
     assert!(
-        at * 1.75 < asus,
+        at * 1.75 < asus && asus < at * 2.5,
         "auto: transient {at} ms, sustained {asus} ms"
     );
-    assert!((mt - msus).abs() < 0.2 * msus, "manual: {mt} vs {msus}");
+    assert!(at < mt, "auto after a hit {at} ms, manual {mt} ms");
+    assert!(
+        asus < 1.75 * msus,
+        "auto sustained {asus} ms, manual {msus} ms"
+    );
 }
 
 /// Effective release time of a gain curve, ms: the median over every sample where the gain is

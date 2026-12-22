@@ -33,12 +33,15 @@
 //!
 //! # Smoothing, bypass and switching
 //!
-//! Audio is processed in sub-blocks of [`SUB_BLOCK`] samples. Drive (`g`, side `g`), Even/Odd
-//! (`t`), ceiling `T`, tilt and mix follow their targets through one-pole smoothers
-//! ([`SMOOTH_MS`] time constant) updated once per sub-block. Drive, ceiling and the wet weight
-//! `w` are then interpolated linearly per sample (drive and ceiling at the oversampled rate),
-//! so drive automation has no zipper steps. Even/Odd and tilt step once per sub-block; a new
-//! Even/Odd re-bases the ADAA state on the new antiderivative.
+//! Audio is processed in sub-blocks of [`SUB_BLOCK`] samples. Drive (as its nominal THD),
+//! side drive, Even/Odd (`t`), ceiling `T`, tilt and mix follow their targets through
+//! one-pole smoothers ([`SMOOTH_MS`] time constant) updated once per sub-block; `g` is then
+//! solved from the smoothed THD and `t` ([`curve::g_for_thd`]), so automating Even/Odd at a
+//! fixed Drive keeps the nominal THD constant instead of passing through a mix of the old
+//! and new `g`. Drive, ceiling and the wet weight `w` are interpolated linearly per sample
+//! (drive and ceiling at the oversampled rate), so drive automation has no zipper steps.
+//! Even/Odd and tilt step once per sub-block; a new Even/Odd re-bases the ADAA state on the
+//! new antiderivative.
 //!
 //! The module handles its own click-free bypass: `on = false` fades `w` to 0 over
 //! [`FADE_MS`] (linear), after which the wet path is skipped entirely and the output is
@@ -215,7 +218,9 @@ impl Channel {
 /// Smoothed (or target) control values.
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct Controls {
-    /// Drive of the mid / L / R curve.
+    /// Nominal THD of the Drive setting ([`curve::drive_thd`]).
+    thd: f64,
+    /// Drive of the mid / L / R curve: always `g_for_thd(thd, t)`.
     g: f64,
     /// Linear side-drive factor.
     side: f64,
@@ -229,6 +234,7 @@ struct Controls {
 impl Controls {
     /// No drive, no mix; replaced by the first `set_params`.
     const NEUTRAL: Self = Self {
+        thd: 0.0,
         g: 0.0,
         side: 1.0,
         t: 0.0,
@@ -260,9 +266,15 @@ impl Controls {
                 *v += coef * d;
             }
         }
-        step(&mut self.g, target.g, coef, 1e-7);
+        let (thd, t) = (self.thd, self.t);
+        step(&mut self.thd, target.thd, coef, 1e-9);
         step(&mut self.side, target.side, coef, 1e-7);
         step(&mut self.t, target.t, coef, 1e-7);
+        if (self.thd, self.t) == (target.thd, target.t) {
+            self.g = target.g;
+        } else if (self.thd, self.t) != (thd, t) {
+            self.g = curve::g_for_thd(self.thd, self.t);
+        }
         step(&mut self.ceiling, target.ceiling, coef, 1e-7);
         step(&mut self.tilt_db, target.tilt_db, coef, 1e-6);
         step(&mut self.mix, target.mix, coef, 1e-7);
@@ -301,8 +313,8 @@ pub struct Saturation {
     /// Per-sample decay of the one-pole smoothers, and gate increment per sample.
     smooth_decay: f64,
     gate_step: f64,
-    /// Cache of the (drive, Even/Odd) → g solve.
-    drive_cache: (f32, f32, f64),
+    /// Cache of the (drive, Even/Odd) → (THD, g) solve.
+    drive_cache: (f32, f32, f64, f64),
 }
 
 impl Saturation {
@@ -342,7 +354,7 @@ impl Saturation {
             warmup: 0,
             smooth_decay: (-1.0 / (SMOOTH_MS * 1e-3 * fs)).exp(),
             gate_step: 1.0 / (FADE_MS * 1e-3 * fs),
-            drive_cache: (f32::NAN, f32::NAN, 0.0),
+            drive_cache: (f32::NAN, f32::NAN, 0.0, 0.0),
         };
         s.set_params(&defaults);
         s
@@ -381,13 +393,14 @@ impl Saturation {
             }
         };
         let t = curve::even_odd_to_t(finite(p.even_odd, 0.0));
-        let (drive, eo, _) = self.drive_cache;
+        let (drive, eo, ..) = self.drive_cache;
         if p.drive.to_bits() != drive.to_bits() || p.even_odd.to_bits() != eo.to_bits() {
-            let g = curve::drive_to_g(finite(p.drive, 0.0), t);
-            self.drive_cache = (p.drive, p.even_odd, g);
+            let thd = curve::drive_thd(finite(p.drive, 0.0));
+            self.drive_cache = (p.drive, p.even_odd, thd, curve::g_for_thd(thd, t));
         }
         self.target = Controls {
-            g: self.drive_cache.2,
+            thd: self.drive_cache.2,
+            g: self.drive_cache.3,
             side: 10f64.powf(finite(p.side_db, 0.0).clamp(-24.0, 24.0) / 20.0),
             t,
             ceiling: 10f64.powf(finite(p.ceiling_db, 0.0).clamp(-60.0, 24.0) / 20.0),
@@ -616,6 +629,49 @@ impl Saturation {
                 *l += a;
                 *r += b;
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Nominal THD of `(g, t)` at [`curve::DRIVE_REF_U`] (the estimate `g_for_thd` inverts).
+    fn nominal_thd(g: f64, t: f64) -> f64 {
+        let x = (g * curve::DRIVE_REF_U).powi(2);
+        ((0.5 * t).powi(2) * x + (0.25 * (1.0 / 3.0 - t * t)).powi(2) * x * x).sqrt()
+    }
+
+    /// Automating Even/Odd at a fixed Drive keeps the nominal THD: `g` is solved from the
+    /// smoothed THD and `t`, not smoothed on its own (which bumped the THD mid-transition).
+    #[test]
+    fn even_odd_automation_keeps_the_drive_thd() {
+        let mut sat = Saturation::new(48_000.0, 512);
+        let mut p = SaturationParams {
+            on: true,
+            drive: 100.0,
+            even_odd: 0.0,
+            mix: 100.0,
+            ..SaturationParams::default()
+        };
+        sat.set_params(&p);
+        let (mut l, mut r) = (vec![0.0_f32; 256], vec![0.0_f32; 256]);
+        sat.process(&mut l, &mut r);
+        let thd = curve::drive_thd(100.0);
+        for eo in [50.0, 0.0, 100.0, 20.0] {
+            p.even_odd = eo;
+            sat.set_params(&p);
+            let mut moved = false;
+            for _ in 0..120 {
+                sat.process(&mut l, &mut r);
+                let c = sat.current;
+                moved |= c.t != sat.target.t;
+                let err = nominal_thd(c.g, c.t) / thd - 1.0;
+                assert!(err.abs() < 1e-9, "EO {eo}, t {}: THD off by {err:e}", c.t);
+            }
+            assert!(moved);
+            assert_eq!(sat.current, sat.target, "EO {eo}");
         }
     }
 }

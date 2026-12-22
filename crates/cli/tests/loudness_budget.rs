@@ -40,6 +40,7 @@ fn default_learn_keeps_the_loudness_budget() {
     let target = -4.0f32;
     let base = presets::find("Default").expect("Default preset").params();
     let mut failures = Vec::new();
+    let mut found = 0;
     println!(
         "{:<24} {:>8} {:>9} {:>8} {:>13}",
         "file", "push dB", "out LUFS", "clip GR", "pre-#14 clip"
@@ -51,6 +52,7 @@ fn default_learn_keeps_the_loudness_budget() {
         else {
             continue;
         };
+        found += 1;
         let learned = render::learn(&sig.left, &sig.right, sr as f32, &base, target, 1024, false)
             .expect("Learn");
         let p = EngineParams {
@@ -78,5 +80,10 @@ fn default_learn_keeps_the_loudness_budget() {
             ));
         }
     }
+    assert_eq!(
+        found,
+        CLIP_GR_BEFORE_14.len(),
+        "corpus signals missing: the budget must cover all of them"
+    );
     assert!(failures.is_empty(), "{failures:#?}");
 }

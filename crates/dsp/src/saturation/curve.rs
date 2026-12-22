@@ -22,7 +22,9 @@
 //! `L(v)` is evaluated as `ln1p(cosh v − 1 + t·sinh v) − t·v` for `|v| ≤ 20`, with the
 //! argument built from one `exp_m1(|v|)` (exact at `v = 0`, no cancellation for small `v`),
 //! and through the asymptotic `|v| + ln((1 ± t)/2) + ln1p(…)` form above that, so it neither
-//! overflows nor loses the small differences ADAA divides. Everything here is `f64`; the
+//! overflows nor loses the small differences ADAA divides. Below [`SERIES_V`] that form
+//! cancels (`L ≈ t·v` minus `t·v`, then `k·L ≈ v²/2` minus `v²/2`), so `Ψ` comes from its
+//! Taylor series there ([`Shape::big_psi`]). Everything here is `f64`; the
 //! per-sample cost is one `exp_m1` and one `ln_1p` (the crate's own, [`super::math`], which
 //! also run four lanes at a time in [`Shape::big_psi_block`]), plus one `tanh` when the
 //! midpoint fallback runs.
@@ -48,8 +50,15 @@ pub const DRIVE_EXPONENT: f64 = 1.5;
 
 /// Below this `g` the curve counts as the identity. The residual is about `t·g·u²` there
 /// (-125 dB at `u = 1`, -101 dB at `u = 4`); the smallest drive that maps above it is about
-/// 0.1%.
+/// 0.1%. Down to it the anti-aliased residual stays exact (see [`SERIES_V`]).
 pub const MIN_G: f64 = 1e-6;
+
+/// Below this `|v|`, `Ψ(v)` is evaluated from its Taylor series (terms `v³` to `v¹¹`; the
+/// first omitted term is below 10⁻¹⁵ of `Ψ`). The closed form loses about `ε·t·|v|` to
+/// cancellation, which the ADAA quotient divides by a step that can be as small as
+/// `ADAA_EPS·g`: at 0.1% drive that error came within 5 dB of the residual itself; with
+/// the series it is below -190 dB of the residual at every drive.
+pub const SERIES_V: f64 = 1e-2;
 
 /// ADAA falls back to the midpoint `h((u₀ + u₁)/2)` when `|u₁ − u₀|` is below this. The
 /// midpoint differs from the exact average of `h` by `h''·Δ²/24` (below -170 dB here), and
@@ -115,6 +124,8 @@ pub struct Shape {
     /// `ln((1 + t)/2)` and `ln((1 − t)/2)` for the asymptotic form of `Φ`.
     ln_hi: f64,
     ln_lo: f64,
+    /// Taylor coefficients of `Ψ`, `v³` to `v¹¹` (below [`SERIES_V`]).
+    series: [f64; 9],
 }
 
 impl Default for Shape {
@@ -127,11 +138,39 @@ impl Shape {
     /// The shape for bias `t` (clamped to `0..=0.9`).
     pub fn new(t: f64) -> Self {
         let t = if t.is_nan() { 0.0 } else { t.clamp(0.0, 0.9) };
+        // Ψ(v) = Σ cₙ·vⁿ: ψ = tanh v / (1 + t·tanh v) − v expanded as Σ (−t)ᵏ·tanhᵏ⁺¹ v,
+        // integrated term by term.
+        let t2 = t * t;
+        let poly = |c: &[f64]| c.iter().rev().fold(0.0, |acc, &c| acc * t2 + c);
+        let series = [
+            t * poly(&[-1.0 / 3.0]),
+            poly(&[-1.0 / 12.0, 1.0 / 4.0]),
+            t * poly(&[2.0 / 15.0, -1.0 / 5.0]),
+            poly(&[1.0 / 45.0, -1.0 / 6.0, 1.0 / 6.0]),
+            t * poly(&[-17.0 / 315.0, 4.0 / 21.0, -1.0 / 7.0]),
+            poly(&[-17.0 / 2520.0, 11.0 / 120.0, -5.0 / 24.0, 1.0 / 8.0]),
+            t * poly(&[62.0 / 2835.0, -2.0 / 15.0, 2.0 / 9.0, -1.0 / 9.0]),
+            poly(&[
+                31.0 / 14175.0,
+                -44.0 / 945.0,
+                8.0 / 45.0,
+                -7.0 / 30.0,
+                1.0 / 10.0,
+            ]),
+            t * poly(&[
+                -1382.0 / 155925.0,
+                848.0 / 10395.0,
+                -37.0 / 165.0,
+                8.0 / 33.0,
+                -1.0 / 11.0,
+            ]),
+        ];
         Self {
             t,
             k: 1.0 / (1.0 - t * t),
             ln_hi: (0.5 * (1.0 + t)).ln(),
             ln_lo: (0.5 * (1.0 - t)).ln(),
+            series,
         }
     }
 
@@ -182,10 +221,20 @@ impl Shape {
         self.lncosh_part(v) * self.k
     }
 
-    /// Antiderivative of `ψ`: `Ψ(v) = Φ(v) − v²/2`, 0 at 0.
+    /// Antiderivative of `ψ`: `Ψ(v) = Φ(v) − v²/2`, 0 at 0. Taylor series below
+    /// [`SERIES_V`].
     #[inline]
     pub fn big_psi(&self, v: f64) -> f64 {
-        self.lncosh_part(v) * self.k - 0.5 * v * v
+        if v.abs() < SERIES_V {
+            let c = &self.series;
+            let mut s = c[8];
+            for &c in c[..8].iter().rev() {
+                s = s * v + c;
+            }
+            v * v * v * s
+        } else {
+            self.lncosh_part(v) * self.k - 0.5 * v * v
+        }
     }
 
     /// [`Shape::big_psi`] of every `v` into `out` (identical results, four at a time with
@@ -217,6 +266,8 @@ impl Shape {
         let two = _mm256_set1_pd(2.0);
         let half = _mm256_set1_pd(0.5);
         let limit = _mm256_set1_pd(20.0);
+        let series_v = _mm256_set1_pd(SERIES_V);
+        let c = self.series.map(|c| _mm256_set1_pd(c));
         let mut j = 0;
         while j + 4 <= n {
             // SAFETY: `j + 4 <= n <= v.len()`.
@@ -247,6 +298,13 @@ impl Shape {
                 _mm256_mul_pd(l, k),
                 _mm256_mul_pd(_mm256_mul_pd(half, x), x),
             );
+            // The series where |v| < SERIES_V (same operations as the scalar branch).
+            let mut s = c[8];
+            for &c in c[..8].iter().rev() {
+                s = _mm256_add_pd(_mm256_mul_pd(s, x), c);
+            }
+            let ps = _mm256_mul_pd(_mm256_mul_pd(_mm256_mul_pd(x, x), x), s);
+            let p = _mm256_blendv_pd(p, ps, _mm256_cmp_pd::<_CMP_LT_OQ>(a, series_v));
             // SAFETY: as above.
             unsafe { _mm256_storeu_pd(out.as_mut_ptr().add(j), p) };
             j += 4;
@@ -477,11 +535,73 @@ mod tests {
         let v: Vec<f64> = (0..4001)
             .map(|i| (i as f64 - 2000.0) * 0.013)
             .chain([25.0, -30.0, 0.0, f64::NAN, 1e-9, -1e-9, 19.99, 20.01])
+            .chain([
+                SERIES_V,
+                -SERIES_V,
+                0.99 * SERIES_V,
+                -0.99 * SERIES_V,
+                1e-300,
+            ])
+            .chain((0..200).map(|i| (i as f64 - 100.0) * 1.3e-4))
             .collect();
         let mut out = vec![0.0; v.len()];
         shape.big_psi_block(&v, &mut out);
         for (&v, &o) in v.iter().zip(&out) {
             assert_eq!(o.to_bits(), shape.big_psi(v).to_bits(), "{v}");
+        }
+    }
+
+    #[test]
+    fn series_matches_closed_form() {
+        for t in [0.0, 0.115, 0.289, 0.577, 0.9] {
+            let shape = Shape::new(t);
+            let closed = |v: f64| shape.lncosh_part(v) * shape.k - 0.5 * v * v;
+            // Where the closed form is still accurate (its error is about ε·|v|), the two
+            // agree; at the switch Ψ is continuous.
+            for i in 1..=40 {
+                let v = 2.5e-4 * i as f64;
+                for v in [v, -v] {
+                    let (s, c) = (shape.big_psi(v), closed(v));
+                    assert!(
+                        (s - c).abs() < 1e-15 * shape.k * v.abs(),
+                        "t {t} v {v}: {s} vs {c}"
+                    );
+                }
+            }
+            for v in [SERIES_V, -SERIES_V] {
+                let lo = shape.big_psi(v * (1.0 - 1e-12));
+                let hi = shape.big_psi(v);
+                assert!((lo - hi).abs() < 1e-9 * hi.abs(), "t {t}: {lo} {hi}");
+            }
+        }
+    }
+
+    /// At the lowest drives the ADAA quotient divides `Ψ` differences by steps down to
+    /// `ADAA_EPS·g`: `Ψ` must stay accurate to far below `ε·v` there.
+    #[test]
+    fn adaa_is_accurate_at_tiny_drive() {
+        let (fs, f0, amp) = (384_000.0, 997.0, 4.0);
+        for g in [MIN_G, 1e-5, 1e-4, 1e-3, 1e-2] {
+            let c = Curve::new(g, even_odd_to_t(50.0));
+            let mut adaa = Adaa1::new();
+            let u = |n: usize| amp * (std::f64::consts::TAU * f0 * n as f64 / fs).sin();
+            let (mut err, mut peak) = (0.0_f64, 0.0_f64);
+            for n in 1..4000 {
+                let (u0, u1) = (u(n - 1), u(n));
+                if n == 1 {
+                    adaa.process_curve(&c, u0);
+                }
+                let y = adaa.process_curve(&c, u1);
+                // The exact segment average of h (Simpson; h is a near-parabola here).
+                let r = (c.h(u0) + 4.0 * c.h(0.5 * (u0 + u1)) + c.h(u1)) / 6.0;
+                err = err.max((y - r).abs());
+                peak = peak.max(r.abs());
+            }
+            let rel_db = 20.0 * (err / peak).log10();
+            assert!(
+                rel_db < -120.0,
+                "g {g}: error {rel_db:.1} dB re the residual"
+            );
         }
     }
 
