@@ -205,9 +205,6 @@ pub struct Engine {
     /// [`crate::matching::SETTLE_S`] of gated audio (the live estimate applies meanwhile), and
     /// while COMPARE is off.
     frozen_match: Option<f32>,
-    /// The frozen gain of a comparison that was running when the host reset the engine: an
-    /// upper limit until new audio has been measured, then it is dropped.
-    resumed_match: Option<f32>,
     safety_clamps: u64,
 
     meter: MeterFrame,
@@ -494,7 +491,6 @@ impl Engine {
             match_rise: db_to_lin(MATCH_RISE_DB_S / sample_rate),
             compare: Compare::Off,
             frozen_match: None,
-            resumed_match: None,
             safety_clamps: 0,
             meter: MeterFrame::default(),
             in_meters: Meters::new(sample_rate),
@@ -517,10 +513,9 @@ impl Engine {
             DEFAULT_SAMPLE_RATE
         };
         let external = self.clipper.external_tables();
-        let (compare, resumed) = (self.compare, self.frozen_match.or(self.resumed_match));
+        let compare = self.compare;
         *self = Self::build(sample_rate, max_block.max(1), offline);
         self.compare = compare;
-        self.resumed_match = resumed;
         self.set_external_shape_tables(external);
     }
 
@@ -544,8 +539,8 @@ impl Engine {
     }
 
     /// Clears all internal state (delay lines, filters, envelopes, meters, including
-    /// integrated loudness, and the loudness match), except a running comparison and its frozen
-    /// gain. Real-time safe.
+    /// integrated loudness, and the loudness match). A running comparison goes on, measured
+    /// again. Real-time safe.
     pub fn reset(&mut self) {
         self.saturation.reset();
         self.clipper.reset();
@@ -567,10 +562,10 @@ impl Engine {
         self.last_aligned_ceiling = 1.0;
         self.fresh = true;
         self.matcher.reset();
-        // Hosts reset the plugin whenever it is switched on or playback restarts. A running
-        // comparison comes back at its level, but is measured again: the settings or the
-        // material may have changed.
-        self.resumed_match = self.frozen_match.take().or(self.resumed_match);
+        // Hosts reset the plugin whenever it is switched on or playback restarts. The
+        // settings or the material may have changed since, so the old gain says nothing: a
+        // running comparison plays dry again until it has been measured.
+        self.frozen_match = None;
         self.safety_clamps = 0;
         self.in_meters.reset();
         self.out_meters.reset();
@@ -665,6 +660,15 @@ impl Engine {
     pub fn process(&mut self, left: &mut [f32], right: &mut [f32], params: &EngineParams) {
         debug_assert_eq!(left.len(), right.len(), "channel lengths differ");
         let len = left.len().min(right.len());
+        // COMPARE is for listening: a render never contains it.
+        let params = &EngineParams {
+            compare: if self.offline {
+                Compare::Off
+            } else {
+                params.compare
+            },
+            ..*params
+        };
         self.apply_params(params);
 
         let mut meter = MeterFrame::default();
@@ -748,23 +752,20 @@ impl Engine {
         // COMPARE: freeze the match gain when a comparison starts.
         if p.compare == Compare::Off {
             self.frozen_match = None;
-            self.resumed_match = None;
-        } else if self.compare == Compare::Off {
-            self.frozen_match = self.matcher.is_settled().then(|| self.matcher.gain());
+            self.matcher.release();
+        } else if self.compare == Compare::Off && self.matcher.is_settled() {
+            self.frozen_match = Some(self.matcher.gain());
+            self.matcher.hold();
         }
         self.compare = p.compare;
         if self.fresh {
             self.routes.w = Route::from_params(p).weights();
             self.solo.w = p.delta_solo.weights();
-            // No glide from full level when the plugin starts inside a comparison: it comes back
-            // at its last gain, or plays the dry signal until the match has been measured.
+            // A plugin that starts inside a comparison plays the dry signal until the match has
+            // been measured.
             let comparing = p.compare != Compare::Off;
-            self.match_gain.snap(match self.resumed_match {
-                Some(resumed) if comparing => resumed,
-                _ => 1.0,
-            });
-            let measured = !comparing || self.resumed_match.is_some();
-            self.match_ready.snap(if measured { 1.0 } else { 0.0 });
+            self.match_gain.snap(1.0);
+            self.match_ready.snap(if comparing { 0.0 } else { 1.0 });
         }
     }
 
@@ -923,21 +924,20 @@ impl Engine {
             // estimate (never above 1), and freezes it as soon as it has.
             if comparing && self.frozen_match.is_none() && self.matcher.is_settled() {
                 self.frozen_match = Some(m);
-                self.resumed_match = None;
+                self.matcher.hold();
             }
-            let gain = match (self.frozen_match, self.resumed_match) {
+            // Much louder material than the gain was measured on: back to dry, measure again.
+            if !self.matcher.is_ready() {
+                self.frozen_match = None;
+            }
+            let measured = !comparing || self.matcher.is_ready();
+            let gain = match self.frozen_match {
                 _ if !comparing => 1.0,
-                (Some(frozen), _) => frozen,
-                (None, Some(resumed)) if self.matcher.is_ready() => m.min(resumed),
-                (None, Some(resumed)) => resumed,
-                (None, None) if self.matcher.is_ready() => m,
+                Some(frozen) => frozen,
+                None if measured => m,
                 // Not measured yet: hold while the output fades to the dry signal.
-                (None, None) => self.match_gain.value,
+                None => self.match_gain.value,
             };
-            let measured = !comparing
-                || self.frozen_match.is_some()
-                || self.resumed_match.is_some()
-                || self.matcher.is_ready();
             let unheard = self.match_ready.value == 0.0;
             let ready = self.match_ready.next(if measured { 1.0 } else { 0.0 });
             let g = if unheard {
@@ -1655,21 +1655,18 @@ mod tests {
     }
 
     /// Switching the plugin on inside COMPARE WET (host reset or re-activation) never plays at
-    /// full level: a measured comparison comes back at its match gain, a new one plays the dry
-    /// signal until it has been measured.
+    /// full level or at an old gain: the dry signal plays until the match has been measured.
     #[test]
     fn starting_in_compare_wet_does_not_jump_in_level() {
         let fs = 48_000.0;
         let p = compare_params(Compare::Wet);
         let x = tone_at(fs, 5 * 48_000, 0, 0.3);
-        let peak = |y: &[f32]| y.iter().fold(0.0f32, |m, v| m.max(v.abs()));
         let head = 14_400;
 
         // First start, nothing measured yet: exactly the dry signal, then a crossfade.
         let mut e = Engine::new();
         e.prepare(fs, 480, false);
         let first = run(&mut e, &x, &p);
-        let steady = peak(&first[4 * 48_000..]);
         let lat = e.latency_samples() as usize;
         assert_eq!(first[lat..19_000], x[..19_000 - lat]);
         let rms = |y: &[f32]| (y.iter().map(|v| v * v).sum::<f32>() / y.len() as f32).sqrt();
@@ -1680,28 +1677,25 @@ mod tests {
         }
         let frozen = e.frozen_match_db().expect("settled");
 
-        // Reset and re-activation resume at the comparison's level.
-        for activate in [false, true] {
+        // Reset and re-activation: dry again, whatever the settings and the material were.
+        let louder = EngineParams { push_db: 20.0, ..p };
+        for (activate, p) in [(false, &p), (true, &p), (false, &louder), (true, &louder)] {
             if activate {
                 e.prepare(fs, 480, false);
             } else {
                 e.reset();
             }
-            let y = run(&mut e, &x[..head], &p);
-            assert_eq!(e.frozen_match_db(), None);
-            assert!((lin_to_db(peak(&y[head / 2..]) / steady)).abs() < 0.2);
-            assert!(peak(&y) <= 1.05 * steady);
+            let y = run(&mut e, &x, p);
+            assert_eq!(y[lat..19_000], x[..19_000 - lat]);
+            for c in y[lat..].as_chunks::<2400>().0 {
+                let db = lin_to_db(rms(c) / rms(&x[..2400]));
+                assert!(db.abs() < 1.0, "{db} dB from the dry level");
+            }
         }
         run(&mut e, &x, &p);
-        assert!((e.frozen_match_db().expect("measured again") - frozen).abs() < 0.2);
-
-        // Other settings and material after a reset: the old gain does not stick.
         e.reset();
-        let quiet = EngineParams { push_db: 3.0, ..p };
-        run(&mut e, &tone_at(fs, 5 * 48_000, 0, 0.03), &quiet);
-        let gain = e.frozen_match_db().expect("measured again");
-        assert!((gain + 3.0).abs() < 0.3, "{gain}");
-        assert!((e.meter().match_gain_db - gain).abs() < 0.05);
+        run(&mut e, &x, &p);
+        assert!((e.frozen_match_db().expect("measured again") - frozen).abs() < 0.2);
 
         // Silence first: still no burst when the material enters.
         let mut e = Engine::new();
@@ -1709,6 +1703,47 @@ mod tests {
         run(&mut e, &vec![0.0; 48_000], &p);
         let y = run(&mut e, &x[..head], &p);
         assert_eq!(y[lat..], x[..head - lat]);
+    }
+
+    /// A gain measured on a quiet intro does not stick when the loud part enters, whether it was
+    /// frozen already or not.
+    #[test]
+    fn a_quiet_intro_does_not_hold_the_loud_part_down() {
+        let fs = 48_000.0;
+        let rms = |y: &[f32]| (y.iter().map(|v| v * v).sum::<f32>() / y.len() as f32).sqrt();
+        for push_db in [14.0, 20.0] {
+            for intro in [1, 4] {
+                let p = EngineParams {
+                    push_db,
+                    ..compare_params(Compare::Wet)
+                };
+                let mut e = Engine::new();
+                e.prepare(fs, 480, false);
+                run(&mut e, &tone_at(fs, intro * 48_000, 0, 0.02), &p);
+                assert_eq!(e.frozen_match_db().is_some(), intro == 4);
+                let x = tone_at(fs, 5 * 48_000, 0, 0.32);
+                let y = run(&mut e, &x, &p);
+                // One 100 ms block to notice, the latency and the crossfade.
+                for c in y[9_600..].as_chunks::<2400>().0 {
+                    let db = lin_to_db(rms(c) / rms(&x[..2400]));
+                    assert!(db.abs() < 1.0, "Push {push_db}, intro {intro} s: {db} dB");
+                }
+            }
+        }
+    }
+
+    /// COMPARE is for listening: an offline render ignores it, so it cannot end up in a file.
+    #[test]
+    fn offline_render_ignores_compare() {
+        let x = tone_at(48_000.0, 48_000, 0, 0.3);
+        let render = |compare| {
+            let mut e = Engine::new();
+            e.prepare(48_000.0, 480, true);
+            run(&mut e, &x, &compare_params(compare))
+        };
+        let off = render(Compare::Off);
+        assert_eq!(off, render(Compare::Wet));
+        assert_eq!(off, render(Compare::Dry));
     }
 
     /// The match gain of a first comparison never rises in jumps, and does not overshoot.
@@ -1819,8 +1854,8 @@ mod tests {
             "first block {:.2} dB, frozen at block {frozen_at} at {frozen:.2} dB, last {:.2} dB",
             gains[1], gains[79]
         );
-        // Not before 3 s of gated audio (the 0.02 blocks pass the gate too).
-        assert!((29..=31).contains(&frozen_at), "{frozen_at}");
+        // Not before 3 s of the material proper (its entry restarts the measurement).
+        assert!((32..=34).contains(&frozen_at), "{frozen_at}");
         assert!(
             (gains[1] - frozen).abs() > 1.5,
             "froze on the first block: {} vs {frozen}",
@@ -1850,9 +1885,10 @@ mod tests {
             }
             out
         };
-        feed(&mut e, 12, 0.05, Compare::Off);
+        feed(&mut e, 12, 0.2, Compare::Off);
         let live_before = lin_to_db(e.matcher.gain());
-        let gains = feed(&mut e, 30, 0.3, Compare::Wet);
+        // Under 6 LU up: more would restart the measurement.
+        let gains = feed(&mut e, 30, 0.38, Compare::Wet);
         let live_after = lin_to_db(e.matcher.gain());
         let frozen = e.frozen_match_db().unwrap();
         assert!((gains[0] - frozen).abs() < 0.01, "{} {frozen}", gains[0]);

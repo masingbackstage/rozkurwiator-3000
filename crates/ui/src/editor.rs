@@ -1848,7 +1848,7 @@ impl EditorUi {
                 self.hint = Some((
                     "MATCH".to_owned(),
                     format!(
-                        "The processed signal is {:.1} dB down so it is as loud as the dry input (frozen when COMPARE left OFF).",
+                        "The processed signal is {:.1} dB down so it is as loud as the dry input (measured once, then held).",
                         -r.match_gain_db
                     ),
                 ));
@@ -2115,6 +2115,8 @@ impl EditorUi {
             return;
         }
         self.menu = None;
+        // Another plugin window may have changed the folder.
+        self.presets.reload();
         let loaded = host.last_preset();
         let loaded = self
             .presets
@@ -2147,7 +2149,8 @@ impl EditorUi {
             .fade_in(false)
             .fixed_pos(pos)
             .show(ui.ctx(), |ui| {
-                let (rect, _) = ui.allocate_exact_size(vec2(w * px.z, h * px.z), Sense::click());
+                let (rect, background) =
+                    ui.allocate_exact_size(vec2(w * px.z, h * px.z), Sense::click());
                 let local = Px {
                     origin: rect.min,
                     ..px
@@ -2163,6 +2166,10 @@ impl EditorUi {
                 d.boxed(8.0, 20.0, w - 16.0, 20.0, 2.0, theme::EDGE, theme::BG);
                 let id = Id::unique("rk-save-name");
                 let field = local.rect(14.0, 24.0, w - 28.0, 12.0);
+                if background.clicked() {
+                    // Keep typing after a click beside the field.
+                    state.opening = true;
+                }
                 if state.opening && !ui.is_sizing_pass() {
                     let mut edit = egui::text_edit::TextEditState::default();
                     edit.cursor
@@ -2239,7 +2246,8 @@ impl EditorUi {
                     ui.input(|i| (i.key_pressed(Key::Enter), i.key_pressed(Key::Escape)));
                 if escape {
                     action = Some(SaveAction::Cancel);
-                } else if enter {
+                } else if enter && action.is_none() {
+                    // (Enter on a button reached with Tab is a click on it.)
                     if can_save {
                         action = Some(SaveAction::Save);
                     } else {
@@ -2247,19 +2255,20 @@ impl EditorUi {
                         ui.memory_mut(|m| m.request_focus(id));
                     }
                 }
-                action
+                (action, matches!(check, NameCheck::User(_)))
             });
+        let (action, replace) = area.inner;
         let outside = ui.input(|i| {
             i.pointer.any_pressed()
                 && i.pointer
                     .interact_pos()
                     .is_some_and(|p| !area.response.rect.contains(p) && !anchor.contains(p))
         });
-        let result = match area.inner {
+        let result = match action {
             Some(SaveAction::Cancel) => return,
             Some(SaveAction::Save) => self
                 .presets
-                .save_user(&state.text, &Snapshot::capture(host))
+                .save_user(&state.text, &Snapshot::capture(host), replace)
                 .map(|name| (format!("Saved as {name}."), name)),
             Some(SaveAction::Rename) => {
                 let from = state.loaded.clone().unwrap_or_default();
@@ -2283,7 +2292,14 @@ impl EditorUi {
                     "SAVE".to_owned(),
                     format!("Could not save the preset: {err}"),
                 ));
-                state.error = Some("Could not write the file".to_owned());
+                state.error = Some(
+                    if err.kind() == std::io::ErrorKind::AlreadyExists {
+                        "This name has just been taken"
+                    } else {
+                        "Could not write the file"
+                    }
+                    .to_owned(),
+                );
                 self.save_box = Some(state);
             }
         }
@@ -2711,6 +2727,23 @@ mod tests {
         run(&mut editor, &mut host, vec![key(Key::Escape)]);
         assert!(editor.save_box.is_none());
         assert_eq!(names(&editor), ["Glosny mix"]);
+
+        // Tab to CANCEL and Enter: a click on CANCEL, not a save.
+        open(&mut run, &mut editor, &mut host);
+        let file = |editor: &EditorUi| {
+            let entry = std::fs::read_dir(editor.presets.dir().unwrap())
+                .unwrap()
+                .next();
+            std::fs::read(entry.unwrap().unwrap().path()).unwrap()
+        };
+        let before = file(&editor);
+        host.values[ParamId::Push.index()] = 0.9;
+        for k in [Key::Tab, Key::Tab, Key::Enter] {
+            run(&mut editor, &mut host, vec![key(k)]);
+            run(&mut editor, &mut host, vec![]);
+        }
+        assert!(editor.save_box.is_none());
+        assert_eq!(file(&editor), before);
 
         // RENAME, the second button.
         open(&mut run, &mut editor, &mut host);

@@ -272,6 +272,7 @@ impl PresetStore {
 
     /// Whether `name` (surrounding spaces do not count) can be saved.
     pub fn check_name(&self, name: &str) -> NameCheck {
+        let name = clean_name(name);
         let name = name.trim();
         if name.is_empty() {
             return NameCheck::Empty;
@@ -287,13 +288,21 @@ impl PresetStore {
         }
     }
 
-    /// Saves `snapshot` as the user preset `name`, replacing a user preset of that name, and
-    /// returns the name.
-    pub fn save_user(&mut self, name: &str, snapshot: &Snapshot) -> io::Result<String> {
+    /// Saves `snapshot` as the user preset `name` and returns the name. A user preset of that
+    /// name is replaced only if `replace` is set, else the error is
+    /// [`io::ErrorKind::AlreadyExists`]: another plugin window may have saved it meanwhile.
+    pub fn save_user(
+        &mut self,
+        name: &str,
+        snapshot: &Snapshot,
+        replace: bool,
+    ) -> io::Result<String> {
+        self.reload();
         let name = clean_name(name).trim().to_owned();
         let path = match self.check_name(&name) {
             NameCheck::Empty => return Err(invalid("the name is empty")),
             NameCheck::Factory => return Err(invalid("a factory preset has this name")),
+            NameCheck::User(_) if !replace => return Err(taken()),
             NameCheck::User(i) => self.presets[i].path.clone(),
             NameCheck::Free => None,
         };
@@ -308,6 +317,7 @@ impl PresetStore {
 
     /// Renames the user preset `from` and returns its new name. Its settings do not change.
     pub fn rename_user(&mut self, from: &str, to: &str) -> io::Result<String> {
+        self.reload();
         let to = clean_name(to).trim().to_owned();
         let index = self
             .position(from)
@@ -317,7 +327,7 @@ impl PresetStore {
             NameCheck::Empty => return Err(invalid("the name is empty")),
             NameCheck::Factory => return Err(invalid("a factory preset has this name")),
             NameCheck::User(i) if i != index => {
-                return Err(invalid("another preset has this name"));
+                return Err(taken());
             }
             NameCheck::User(_) | NameCheck::Free => {}
         }
@@ -335,11 +345,13 @@ impl PresetStore {
             self.free_path(&to)?
         };
         write_file(&new, &preset.to_json())?;
-        if new != old {
-            fs::remove_file(&old)?;
-        }
+        let removed = if new == old {
+            Ok(())
+        } else {
+            fs::remove_file(&old)
+        };
         self.reload();
-        Ok(to)
+        removed.map(|()| to)
     }
 
     /// A path in the user directory (created if needed) for a preset called `name` that no
@@ -359,6 +371,11 @@ impl PresetStore {
             .find(|p| !p.exists())
             .expect("unbounded range"))
     }
+}
+
+/// Error for a name another user preset has.
+fn taken() -> io::Error {
+    io::Error::new(io::ErrorKind::AlreadyExists, "another preset has this name")
 }
 
 fn invalid(why: &str) -> io::Error {
@@ -605,9 +622,9 @@ mod tests {
 
         let mut s = Snapshot::default();
         s.set(ParamId::SatAmt, 0.9);
-        assert_eq!(store.save_user("User 1", &s).unwrap(), "User 1");
+        assert_eq!(store.save_user("User 1", &s, true).unwrap(), "User 1");
         assert_eq!(store.next_user_name(), "User 2");
-        assert_eq!(store.save_user("User 2", &s).unwrap(), "User 2");
+        assert_eq!(store.save_user("User 2", &s, true).unwrap(), "User 2");
         fs::write(dir.join("broken.json"), "{").unwrap();
 
         let reloaded = PresetStore::new(Some(dir.clone()));
@@ -633,7 +650,7 @@ mod tests {
             s.set(ParamId::SatAmt, v);
             s
         };
-        let drive = |store: &PresetStore, name: &str| {
+        let saved = |store: &PresetStore, name: &str| {
             let p = &store.presets()[store.position(name).unwrap()];
             p.snapshot(&Snapshot::default()).get(ParamId::SatAmt)
         };
@@ -641,21 +658,24 @@ mod tests {
         let near = |a: f32, b: f32| (a - b).abs() < 1e-6;
 
         // Different names, same file name: both survive.
-        store.save_user("Mix+1", &with_drive(0.1)).unwrap();
-        store.save_user("Mix/1", &with_drive(0.2)).unwrap();
-        assert!(near(drive(&store, "Mix+1"), 0.1) && near(drive(&store, "Mix/1"), 0.2));
+        store.save_user("Mix+1", &with_drive(0.1), true).unwrap();
+        store.save_user("Mix/1", &with_drive(0.2), true).unwrap();
+        assert!(near(saved(&store, "Mix+1"), 0.1) && near(saved(&store, "Mix/1"), 0.2));
         assert_eq!(files(), 2);
 
         // The same name replaces, in any case.
         assert!(matches!(store.check_name(" mix+1 "), NameCheck::User(_)));
-        assert_eq!(store.save_user("MIX+1", &with_drive(0.3)).unwrap(), "MIX+1");
-        assert!(near(drive(&store, "MIX+1"), 0.3));
+        assert_eq!(
+            store.save_user("MIX+1", &with_drive(0.3), true).unwrap(),
+            "MIX+1"
+        );
+        assert!(near(saved(&store, "MIX+1"), 0.3));
         assert_eq!(files(), 2);
 
         // Renaming keeps the settings and leaves no old file.
         assert_eq!(store.rename_user("MIX+1", " Bęben ").unwrap(), "Beben");
         assert!(store.position("MIX+1").is_none());
-        assert!(near(drive(&store, "Beben"), 0.3));
+        assert!(near(saved(&store, "Beben"), 0.3));
         assert_eq!(files(), 2);
         assert!(dir.join("Beben.json").exists());
         assert_eq!(store.rename_user("Beben", "BEBEN").unwrap(), "BEBEN");
@@ -666,9 +686,41 @@ mod tests {
         assert!(store.rename_user("BEBEN", "Mix/1").is_err());
         assert!(store.rename_user("BEBEN", &factory).is_err());
         assert!(store.rename_user(&factory, "Mine").is_err());
-        assert!(store.save_user(&factory, &with_drive(0.5)).is_err());
-        assert!(store.save_user("  ", &with_drive(0.5)).is_err());
+        assert!(store.save_user(&factory, &with_drive(0.5), true).is_err());
+        assert!(store.save_user("  ", &with_drive(0.5), true).is_err());
         assert_eq!(files(), 2);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Two plugin windows share the folder: each acts on what is on disk, not on its old list.
+    #[test]
+    fn two_windows_do_not_lose_presets() {
+        let dir = std::env::temp_dir().join(format!("rk-presets-two-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let mix = |v: f32| {
+            let mut s = Snapshot::default();
+            s.set(ParamId::SatMix, v);
+            s
+        };
+        let saved = |store: &PresetStore, name: &str| {
+            let i = store.position(name).expect(name);
+            store.presets()[i]
+                .snapshot(&Snapshot::default())
+                .get(ParamId::SatMix)
+        };
+        let mut a = PresetStore::new(Some(dir.clone()));
+        a.save_user("Mix", &mix(0.1), false).unwrap();
+        let mut b = PresetStore::new(Some(dir.clone()));
+        // Newer settings survive a rename in the other window.
+        a.save_user("Mix", &mix(0.4), true).unwrap();
+        b.rename_user("Mix", "Club").unwrap();
+        assert!((saved(&b, "Club") - 0.4).abs() < 1e-3);
+        // A name taken meanwhile is not doubled or replaced unasked.
+        let err = a.save_user("Club", &mix(0.9), false).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
+        assert!((saved(&a, "Club") - 0.4).abs() < 1e-3);
+        // A preset renamed elsewhere is gone under its old name.
+        assert!(a.rename_user("Mix", "Other").is_err());
         fs::remove_dir_all(dir).unwrap();
     }
 
@@ -682,7 +734,7 @@ mod tests {
     #[test]
     fn saving_without_directory_fails_cleanly() {
         let mut store = PresetStore::new(None);
-        assert!(store.save_user("X", &Snapshot::default()).is_err());
+        assert!(store.save_user("X", &Snapshot::default(), true).is_err());
         assert_eq!(store.presets().len(), 6);
     }
 
