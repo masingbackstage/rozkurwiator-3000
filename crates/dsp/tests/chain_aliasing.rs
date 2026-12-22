@@ -2,11 +2,11 @@
 //!
 //! A 94.2 Hz sine at 0 dBFS (509.55 samples per period, so peaks fall differently on the
 //! sample grid every cycle) pushed into the chain with saturation off. Products that are not
-//! harmonics of the tone come from base-rate stages whose control follows a true-peak reading
-//! that beats against the sample grid: the clipper's trim, or, without it, the limiter and TP
-//! safety catching the same overshoot (with TRUE PEAK off: below -118 dB). #20 measured
-//! -77 dB at every factor at Push +24 dB; most of that was the trim chasing the tilted tops
-//! fixed in #21 with the clipper at the ceiling.
+//! harmonics of the tone came from base-rate stages whose control follows a peak reading that
+//! beats against the sample grid: the clipper's trim and the limiter. #20 measured -77 dB at
+//! every factor at Push +24 dB. The flat tops of #21, the trim's interpolation tolerance and
+//! the limiter's ripple hold keep both still on this tone. What is left rises 1 dB per dB of
+//! Push at every factor, as `f32` rounding of the overdriven signal does.
 
 use std::f64::consts::TAU;
 
@@ -90,15 +90,24 @@ fn tone_params(push_db: f32, os: Oversampling, offline16: bool) -> EngineParams 
     }
 }
 
-/// Default settings (default BALANCE, 8x), saturation off: below -120 dB at Push +12 dB and
-/// below -94 dB at +24 dB (measured -124.2 and -95.0 dB; #20 measured -94 and -77 dB before
-/// #15 and #21).
+/// 8x, default SHAPE, saturation off: below -130 dB at Push +12 dB and below -118 dB at +24 dB,
+/// at the default BALANCE and at 100%, with TRUE PEAK off and on (measured -133 and -121 dB;
+/// -124.2 and -95.0 dB before the trim tolerance and the ripple hold).
 #[test]
 fn clipped_bass_aliasing() {
-    for (push, limit) in [(12.0, -120.0), (24.0, -94.0)] {
-        let a = chain(tone_params(push, Oversampling::X8, false), true);
-        println!("Push +{push} dB, 8x: inharmonic {a:.1} dB");
-        assert!(a < limit, "Push +{push} dB: {a:.1} dB");
+    for (push, limit) in [(12.0, -130.0), (24.0, -118.0)] {
+        for balance in [DEFAULT_BALANCE, 100.0] {
+            for true_peak in [false, true] {
+                let p = EngineParams {
+                    balance,
+                    true_peak,
+                    ..tone_params(push, Oversampling::X8, false)
+                };
+                let a = chain(p, true);
+                println!("+{push} dB, BALANCE {balance}, TP {true_peak}: inharmonic {a:.1} dB");
+                assert!(a < limit, "+{push} dB, {balance}, {true_peak}: {a:.1} dB");
+            }
+        }
     }
 }
 
