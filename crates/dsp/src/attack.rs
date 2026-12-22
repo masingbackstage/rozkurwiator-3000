@@ -1,17 +1,21 @@
 //! ATTACK (#45): a slow gain ride in front of the clipper that keeps hits punchy.
 //!
 //! A clipper shortens the distance between a hit and what follows it: the hit is cut, the rest
-//! is not. The ride turns down what follows instead, for a moment, by up to [`MAX_DUCK_DB`]:
+//! is not. The ride turns down what follows instead, for a moment, by up to about 2.6 dB
+//! ([`MAX_DUCK_DB`] less what has faded by the time the duck is in):
 //!
 //! - **Hit detection** ([`Band`]): in three bands, the current level against a slow average of
 //!   it. A kick is found over a sustained bass or pad that hides it in the full band. The
 //!   filters are only in the detector, the sound itself is never filtered.
-//! - **Depth**: how far the hit goes over the clipper's threshold, up to [`FULL_OVER_DB`]. A hit
-//!   the clipper does not touch sets off nothing, and material that stays below the threshold
-//!   passes bit-exactly. The slope is below 1, so more Push is still louder.
-//! - **Shape**: the hit passes at full level, the duck comes in from [`WAIT_MS`] on and fades
-//!   out by itself. Another hit lets go of it at once. Between hits it does not look at the
-//!   signal, so it cannot follow the wave of a low note, and a steady sound is left alone.
+//! - **Depth**: how far the whole signal goes over the clipper's threshold during the hit, up to
+//!   [`FULL_OVER_DB`]. While it stays below the threshold it passes bit-exactly; a quiet hit over
+//!   a bass that is clipped does set off a duck. The slope is below 1, so more Push is still
+//!   louder.
+//! - **Shape**: the duck comes in from [`WAIT_MS`] on and fades out by itself. Another hit lets
+//!   go of it within a few ms, so in very fast patterns the first 1 to 3 ms of a hit are still
+//!   turned down a little. Between hits it does not look at the signal, so it cannot follow the
+//!   wave of a low note. Steady single notes are left alone, and held chords almost always:
+//!   the notes of a low, bright one can beat hard enough to count as a hit now and then.
 //!
 //! The knob scales the depth and nothing else. The numbers are in PLAN.md §3b and are kept by
 //! `crates/cli/tests/drums.rs`.
@@ -40,7 +44,8 @@ const LOW_HOLD: usize = 34;
 /// Slow average of a band's level in dB: time constants up and down, ms.
 const AVERAGE_MS: [f64; 2] = [16.0, 200.0];
 /// A band this far above its average has a hit, dB. It is ready for the next one at half.
-const HIT_DB: f64 = 4.0;
+/// Lower finds more kicks over loud beds, but then the beating of held chords counts as well.
+const HIT_DB: f64 = 6.0;
 /// Quieter bands are ignored, dB relative to the threshold.
 const HIT_FROM_DB: f64 = -10.0;
 
@@ -48,7 +53,7 @@ const HIT_FROM_DB: f64 = -10.0;
 const PEAK_MS: f64 = 30.0;
 /// Overshoot that gives the full duck, dB.
 const FULL_OVER_DB: f64 = 4.0;
-/// Deepest duck, at 100%, dB.
+/// Scale of the duck at 100%, dB. It fades while it comes in, so about 2.6 dB are reached.
 const MAX_DUCK_DB: f64 = 3.2;
 /// The duck comes in this long after a hit, ms.
 const WAIT_MS: f64 = 50.0;
@@ -404,6 +409,117 @@ mod tests {
             let y = ride(100.0, &x, 512);
             assert_ne!(y, x);
             assert_eq!(y[0][150_000..], x[0][150_000..], "{hz} Hz");
+        }
+    }
+
+    /// The wave of a bass note is no row of hits, at any sample rate. (If it were, every hit
+    /// would let go of the duck, so the output alone does not show it.)
+    #[test]
+    fn bass_waves_are_not_hits() {
+        for fs in [44_100.0, 48_000.0, 96_000.0, 192_000.0] {
+            for hz in [30.0, 41.2, 55.0] {
+                let mut a = AttackRide::new(fs);
+                a.set_amount(100.0, true);
+                let mut l: Vec<f32> = (0..(2.0 * fs) as usize)
+                    .map(|i| 4.0 * (std::f32::consts::TAU * hz * i as f32 / fs).sin())
+                    .collect();
+                let mut r = l.clone();
+                a.process(&mut l, &mut r, 1.0);
+                let since = a.since_hit;
+                assert!(since > 1500.0, "{fs} Hz, {hz} Hz: hit {since} ms ago");
+            }
+        }
+    }
+
+    /// The beating of a held chord hardly ever counts as a hit. At 4 dB instead of [`HIT_DB`]
+    /// these chords set off up to 10 hits per second.
+    #[test]
+    fn held_chords_rarely_count_as_hits() {
+        let chords: [&[f32]; 5] = [
+            &[110.0, 138.59, 164.81],
+            &[220.0, 277.18, 329.63],
+            &[220.0, 261.63, 329.63],
+            &[130.81, 164.81, 196.0, 246.94],
+            &[110.0, 110.7, 109.4],
+        ];
+        for notes in chords {
+            let phase = |hz: f32, i: usize| (f64::from(hz) * i as f64 / f64::from(FS)).fract();
+            let saw = |j: usize, hz: f32, i: usize| {
+                (1..=20)
+                    .map(|k| {
+                        let turns = (phase(hz, i) * f64::from(k)).fract() as f32;
+                        (std::f32::consts::TAU * turns + j as f32 * k as f32).sin() / k as f32
+                    })
+                    .sum::<f32>()
+            };
+            let mut l: Vec<f32> = (0..6 * FS as usize)
+                .map(|i| notes.iter().enumerate().map(|(j, &hz)| saw(j, hz, i)).sum())
+                .collect();
+            let peak = l.iter().fold(0.0f32, |a, x| a.max(x.abs()));
+            l.iter_mut().for_each(|x| *x *= 2.8 / peak);
+            let mut r = l.clone();
+            let mut a = AttackRide::new(FS);
+            a.set_amount(100.0, true);
+            let (mut hits, mut before) = (0, 1e6);
+            for (i, (l, r)) in l.chunks_mut(24).zip(r.chunks_mut(24)).enumerate() {
+                a.process(l, r, 1.0);
+                // The start of the chord is a hit.
+                hits += usize::from(i > 2000 && a.since_hit < before);
+                before = a.since_hit;
+            }
+            assert!(hits <= 10, "{notes:?}: {hits} hits in 5 s");
+        }
+    }
+
+    /// A kick under a louder held tone moves the full band by less than [`HIT_DB`]; only the
+    /// low band shows it (#54).
+    #[test]
+    fn finds_kicks_that_the_full_band_hides() {
+        let x: Vec<f32> = (0..96_000)
+            .map(|i| {
+                let tone = (std::f32::consts::TAU * 440.0 * i as f32 / FS).sin();
+                let t = (i % 24_000) as f32 / FS;
+                1.1 * tone + 0.5 * (-t / 0.07).exp() * (std::f32::consts::TAU * 60.0 * t).sin()
+            })
+            .collect();
+        let mut a = AttackRide::new(FS);
+        a.set_amount(100.0, true);
+        let (mut l, mut r) = (x.clone(), x);
+        for (i, (l, r)) in l.chunks_mut(24_000).zip(r.chunks_mut(24_000)).enumerate() {
+            let ride = a.process(l, r, 1.0);
+            assert!(ride > 0.5, "kick {i}: {ride} dB");
+        }
+    }
+
+    /// The ride takes the same time at every sample rate.
+    #[test]
+    fn does_not_depend_on_the_sample_rate() {
+        let curve = |fs: f32| {
+            let mut a = AttackRide::new(fs);
+            a.set_amount(100.0, true);
+            let mut l: Vec<f32> = (0..fs as usize)
+                .map(|i| {
+                    let t = (i as f32 / fs) % 0.3;
+                    4.0 * (-t / 0.2).exp() * (std::f32::consts::TAU * 90.0 * t).sin()
+                })
+                .collect();
+            let mut r = l.clone();
+            let block = fs as usize / 100;
+            l.chunks_mut(block)
+                .zip(r.chunks_mut(block))
+                .map(|(l, r)| {
+                    a.process(l, r, 1.0);
+                    a.ride_db
+                })
+                .collect::<Vec<_>>()
+        };
+        let want = curve(48_000.0);
+        assert!(want.iter().any(|&x| x > 2.0));
+        for fs in [44_100.0, 96_000.0, 192_000.0] {
+            // The blocks before a new hit's let-go are where rounding of the step shows most.
+            for (i, (a, b)) in curve(fs).iter().zip(&want).enumerate() {
+                assert!((a - b).abs() < 0.2, "{fs} Hz, {} ms: {a} / {b} dB", i * 10);
+            }
         }
     }
 

@@ -1377,6 +1377,47 @@ mod tests {
         assert!(on > off + 0.2, "CLIP GR {off} -> {on} dB");
     }
 
+    /// ATTACK (#45) works against the clipper's threshold, which BALANCE moves: what only the
+    /// limiter turns down sets off nothing.
+    #[test]
+    fn attack_follows_balance() {
+        // Peaks 4 dB over the ceiling after Push.
+        let x = busy_signal(48_000.0, 48_000, 1.0);
+        let gain = 10f32.powf((4.0 - 8.0) / 20.0) / peak(&x);
+        let x: Vec<f32> = x.iter().map(|v| v * gain).collect();
+        let out = |balance, attack| {
+            let p = EngineParams {
+                push_db: 8.0,
+                sat_amount: 0.0,
+                balance,
+                attack,
+                ..quiet_params()
+            };
+            run(&mut Engine::new(), &x, &p)
+        };
+        // At 0% the clipper starts 6 dB over the ceiling, at 100% at the ceiling.
+        assert_eq!(out(0.0, 100.0), out(0.0, 0.0));
+        assert_ne!(out(100.0, 100.0), out(100.0, 0.0));
+    }
+
+    /// An engine reset in the middle of a duck starts ATTACK over.
+    #[test]
+    fn reset_clears_attack() {
+        let x = busy_signal(48_000.0, 24_000, 0.5);
+        let p = EngineParams {
+            push_db: 16.0,
+            attack: 100.0,
+            ..EngineParams::default()
+        };
+        let mut e = Engine::new();
+        e.prepare(48_000.0, 512, false);
+        let fresh = run(&mut e, &x, &p);
+        // Ends 80 ms after a hit, while the duck is down.
+        run(&mut e, &x[..15_840], &p);
+        e.reset();
+        assert_eq!(run(&mut e, &x, &p), fresh);
+    }
+
     /// Changing DELTA SOLO while delta plays crossfades linearly over [`ROUTE_FADE_MS`]: the
     /// output is exactly the blend of the two solo renders, with no step at the switch.
     #[test]

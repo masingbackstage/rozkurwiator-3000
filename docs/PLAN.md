@@ -151,35 +151,36 @@ Measured (`crates/dsp/tests/clipper.rs`; the full matrices and the sweep run wit
 
 A clipper cuts the hit and leaves what follows it, so loud drums lose punch. ATTACK is a gain ride between the saturation tap and the clipper (`crates/dsp/src/attack.rs`) that turns down what follows a clipped hit for a moment. One promise, one direction: more is more punch. One gain for both channels, computed every 0.5 ms on its own sample counter (independent of the block size) and interpolated. No lookahead, so the latency is unchanged; it only turns down, so it cannot break the ceiling. All levels are relative to the clipper's threshold.
 
-- **Hits** are found in three bands (borders 150 Hz and 2 kHz, detector only): the level against a slow average of it in dB (16 ms up, 200 ms down), 4 dB apart. So a kick is found over a bass or pad that hides it in the full band. The low band holds its level for 17 ms, half a cycle of 30 Hz, so bass notes do not count as hits.
-- **Depth**: the hit's overshoot over the threshold in its first 30 ms, 0.8 dB per dB up to 3.2 dB at 100%. The slope is below 1, so more Push is still louder and Learn works as before. A hit that is not clipped sets off nothing: material below the threshold passes bit-exactly.
-- **Shape**: from 50 ms after the hit the duck comes in with 15 ms and fades with 200 ms; the next hit lets go of it with 2 ms. Between hits it does not look at the signal, so it cannot follow the wave of a low note, and steady notes are left alone (30 and 55 Hz sines at +9 dB: THD the same at OFF, 50 and 100%).
+- **Hits** are found in three bands (borders 150 Hz and 2 kHz, detector only): the level against a slow average of it in dB (16 ms up, 200 ms down), 6 dB apart. So a kick is found over a bass or pad that hides it in the full band. The low band holds its level for 17 ms, half a cycle of 30 Hz, so bass notes do not count as hits.
+- **Depth**: the hit's overshoot over the threshold in its first 30 ms, 0.8 dB per dB up to 3.2 dB at 100%. The duck already fades while it comes in, so 2.6 dB are reached (1.3 dB at 50%). The slope is below 1, so more Push is still louder and Learn works as before. The overshoot is that of the whole signal: while all of it stays below the threshold it passes bit-exactly, but quiet hats over a clipped bass do set off a duck (no audible harm found, up to 0.45 LU at 100%).
+- **Shape**: from 50 ms after the hit the duck comes in with 15 ms and fades with 200 ms; the next hit lets go of it with 2 ms (16th kicks at 180 BPM lose 0.5 dB in their first 2 ms at 100%, nothing over 12 ms). Between hits it does not look at the signal, so it cannot follow the wave of a low note, and steady single notes are left alone (30 and 55 Hz sines at +9 dB: THD the same at OFF, 50 and 100%).
+- **Held chords.** Notes that beat against each other can move a band like a hit does. With a hit threshold of 4 dB, held saw chords 9 dB over the clipper's threshold set off up to 10 hits per second without any drums; at 6 dB most set off none and the worst (a low A major triad) 1.6 per second. The price is kick punch over loud pads: +0.10 instead of +0.31 dB on kit A over pad + bass at 50%. A sound nobody hit should not move, so 6 dB it is. Separate thresholds per band were no better.
 - The knob scales the depth only, smoothed with 20 ms. At 0 and settled the stage is skipped (32 corpus renders are bit-identical to the build without it).
 
-Measured by `crates/cli/tests/drums.rs`: synthetic kits (kick, snare, floor toms) alone and over sustained beds, every row at −6.3 LUFS, 8x, DETAIL 50%. Punch is the level of the first 12 ms against 90–200 ms, output minus input, dB, higher is better. Distortion is the energy above 350 Hz relative to below, dB, of the toms alone at the mix's Push. The OFF columns are values, the others changes against OFF. Kit C and the groove bed (moving sub, chords, noise) were held out while ATTACK was designed; only the overall depth was touched after they were measured (3.0 to 3.2 dB, because of kit A).
+Measured by `crates/cli/tests/drums.rs`: synthetic kits (kick, snare, floor toms) alone and over sustained beds, every row at −6.3 LUFS, 8x, DETAIL 50%. Punch is the level of the first 12 ms against 90–200 ms, output minus input, dB, higher is better. Distortion is the energy above 350 Hz relative to below, dB, of the toms alone at the mix's Push. The OFF columns are values, the others changes against OFF. Kit C and the groove bed (moving sub, chords, noise) were held out while ATTACK was designed; after they were measured only the overall depth (3.0 to 3.2 dB, because of kit A) and the hit threshold (4 to 6 dB, because of held chords, below) were changed.
 
 | Kit, bed | OFF: punch K / S / T | OFF: toms >350 Hz | 50%: punch | 50%: toms | 100%: punch | 100%: toms |
 |---|---|---|---|---|---|---|
-| A, dry | −1.61 / −2.13 / −2.02 | −24.7 | +0.45 / +0.38 / +0.31 | +1.2 | +1.17 / +1.07 / +0.71 | +2.4 |
-| A, bass | −1.56 / −2.22 / −1.16 | −28.8 | +0.28 / +0.67 / +0.48 | +1.5 | +0.79 / +1.47 / +0.93 | +3.1 |
-| A, pad | −2.04 / −2.20 / −1.92 | −24.7 | +0.61 / +0.55 / +0.38 | +1.2 | +1.51 / +1.35 / +0.71 | +2.4 |
-| A, pad + bass | −1.59 / −2.04 / −1.05 | −29.5 | +0.31 / +0.61 / +0.49 | +1.5 | +0.86 / +1.37 / +0.94 | +3.1 |
-| A, groove (held out) | −2.12 / −2.36 / −1.59 | −25.5 | +0.60 / +0.66 / +0.39 | +1.3 | +1.33 / +1.34 / +0.76 | +2.5 |
-| B, dry | −2.17 / −2.33 / −2.27 | −25.3 | +0.53 / +0.38 / +0.63 | +1.9 | +1.20 / +0.76 / +1.26 | +3.7 |
-| B, bass | −1.71 / −2.00 / −2.42 | −27.5 | +0.47 / +0.29 / +0.54 | +1.5 | +1.04 / +0.72 / +1.10 | +3.1 |
-| B, pad | −2.28 / −2.38 / −2.41 | −24.8 | +0.54 / +0.65 / +0.56 | +1.8 | +0.97 / +1.27 / +0.96 | +3.8 |
-| B, pad + bass | −1.59 / −1.92 / −2.32 | −28.1 | +0.52 / +0.46 / +0.54 | +1.4 | +1.09 / +1.08 / +1.09 | +3.0 |
-| B, groove (held out) | −2.20 / −2.60 / −2.55 | −24.7 | +0.44 / +0.59 / +0.42 | +1.7 | +0.87 / +1.24 / +0.83 | +3.3 |
-| C (held out), dry | −1.07 / −0.70 / −0.64 | −33.4 | +0.34 / +0.02 / +0.33 | +0.8 | +0.71 / +0.19 / +0.66 | +2.4 |
-| C (held out), bass | −1.16 / −0.94 / −0.75 | −34.6 | +0.40 / +0.25 / +0.43 | +1.1 | +0.96 / +0.73 / +0.98 | +2.6 |
-| C (held out), pad | −1.14 / −0.77 / −0.67 | −33.5 | +0.32 / +0.06 / +0.37 | +1.1 | +0.79 / +0.34 / +0.79 | +2.4 |
-| C (held out), pad + bass | −1.11 / −0.92 / −0.80 | −35.0 | +0.21 / +0.27 / +0.36 | +0.9 | +0.59 / +0.73 / +0.82 | +2.3 |
-| C (held out), groove (held out) | −1.54 / −0.99 / −0.58 | −33.5 | +0.37 / +0.24 / +0.40 | +1.2 | +0.86 / +0.70 / +0.85 | +2.7 |
+| A, dry | −1.61 / −2.13 / −2.02 | −24.7 | +0.36 / +0.40 / +0.33 | +1.1 | +1.18 / +1.07 / +0.71 | +2.3 |
+| A, bass | −1.56 / −2.22 / −1.16 | −28.8 | +0.27 / +0.67 / +0.47 | +1.4 | +0.79 / +1.48 / +0.91 | +3.1 |
+| A, pad | −2.04 / −2.20 / −1.92 | −24.7 | +0.47 / +0.54 / +0.37 | +1.2 | +1.48 / +1.32 / +0.67 | +2.4 |
+| A, pad + bass | −1.59 / −2.04 / −1.05 | −29.5 | +0.10 / +0.60 / +0.47 | +1.5 | +0.35 / +1.32 / +0.88 | +3.0 |
+| A, groove (held out) | −2.12 / −2.36 / −1.59 | −25.5 | +0.28 / +0.63 / +0.36 | +1.3 | +0.93 / +1.25 / +0.70 | +2.6 |
+| B, dry | −2.17 / −2.33 / −2.27 | −25.3 | +0.53 / +0.62 / +0.61 | +1.9 | +1.18 / +1.33 / +1.21 | +3.8 |
+| B, bass | −1.71 / −2.00 / −2.42 | −27.5 | +0.42 / +0.41 / +0.51 | +1.5 | +1.00 / +0.93 / +1.05 | +3.3 |
+| B, pad | −2.28 / −2.38 / −2.41 | −24.8 | +0.49 / +0.64 / +0.55 | +1.8 | +0.92 / +1.24 / +0.95 | +3.8 |
+| B, pad + bass | −1.59 / −1.92 / −2.32 | −28.1 | +0.52 / +0.44 / +0.49 | +1.5 | +1.06 / +1.03 / +1.00 | +3.1 |
+| B, groove (held out) | −2.20 / −2.60 / −2.55 | −24.7 | +0.40 / +0.54 / +0.38 | +1.7 | +0.84 / +1.17 / +0.78 | +3.4 |
+| C (held out), dry | −1.07 / −0.70 / −0.64 | −33.4 | +0.36 / +0.07 / +0.11 | +0.4 | +0.73 / +0.20 / +0.21 | +1.2 |
+| C (held out), bass | −1.16 / −0.94 / −0.75 | −34.6 | +0.27 / +0.27 / +0.24 | +0.7 | +0.70 / +0.70 / +0.57 | +1.7 |
+| C (held out), pad | −1.14 / −0.77 / −0.67 | −33.5 | +0.08 / +0.15 / +0.19 | +0.5 | +0.24 / +0.40 / +0.41 | +1.1 |
+| C (held out), pad + bass | −1.11 / −0.92 / −0.80 | −35.0 | +0.16 / +0.28 / +0.24 | +0.8 | +0.41 / +0.72 / +0.56 | +1.7 |
+| C (held out), groove (held out) | −1.54 / −0.99 / −0.58 | −33.5 | +0.28 / +0.30 / +0.22 | +0.7 | +0.69 / +0.76 / +0.51 | +1.6 |
 
-- Recommended: **50%**. Kick and toms gain 0.3–0.6 dB dry and 0.2–0.6 dB over beds, on the held-out material too. The snare gains 0.3–0.7 dB on kits A and B, but next to nothing on kit C dry and over the pad. At −6.3 LUFS no drum loses more than 0.1 dB at any setting. DETAIL 100% gives the same within 0.15 dB.
-- **It does not solve #46.** Toms alone get dirtier: 0.8–1.9 dB at 50%, 2.3–3.8 dB at 100%. The duck costs loudness, Push pays it back (0.3–0.7 dB at 50%) and the hits are clipped harder. In a search over the ride's parameters distortion rose by 2.5–3 dB per dB of punch; keeping it within 0.5 dB left 0.1–0.3 dB of punch. An additional ride on the sustained lows, which cleaned the toms in the first version, cost kick punch in mixes and was dropped.
-- It needs clipping to work on. At −5 LUFS the gains hold (kick 0.2–0.7, toms 0.2–0.4 dB at 50%). At −9 LUFS drums lose little punch to begin with, only the toms gain, and kick or snare can lose up to 0.2 dB on kit A at 75–100%.
-- Kick + bass of the corpus, Learn to −6 LUFS: Push 8.5 / 9.0 / 9.5 dB at OFF / 50 / 100%. Loud-to-quiet contrast (50 ms) against the input: −3.5 / −3.1 / −2.9 dB.
+- Recommended: **50%**. On average kick, snare and toms gain 0.33 / 0.44 / 0.37 dB. The kick gains 0.1–0.5 dB, the snare 0.1–0.7 dB, the toms 0.1–0.6 dB; least on kit C, which is clipped least, and for kicks over a loud pad. At −6.3 LUFS no drum loses punch at any setting. DETAIL 100% gives the same within 0.15 dB.
+- **It does not solve #46.** Toms alone get dirtier: 0.4–1.9 dB at 50%, 1.1–3.8 dB at 100%. The duck costs loudness, Push pays it back (0.2–0.7 dB at 50%) and the hits are clipped harder. In a search over the ride's parameters distortion rose by 2.5–3 dB per dB of punch; keeping it within 0.5 dB left 0.1–0.3 dB of punch. An additional ride on the sustained lows, which cleaned the toms in the first version, cost kick punch in mixes and was dropped.
+- It needs clipping to work on. At −5 LUFS the gains hold (kick 0.2–0.7, toms 0.2–0.4 dB at 50%). At −9 LUFS (measured with the 4 dB hit threshold) drums lose little punch to begin with, only the toms gain, and kick or snare can lose up to 0.2 dB on kit A at 75–100%.
+- Kick + bass of the corpus, Learn to −6 LUFS: Push 8.5 / 9.0 / 9.5 dB at OFF / 50 / 100%.
 
 The ride belongs to the clipper module. The SAT tap is before it, so DELTA SOLO plays it in CLIP and the three deltas still add up to ALL (tested at 100%). The CLIP GR meter and history show ride plus clipping, added in 32-sample pieces because the two are not deepest at the same time (the ride's few ms of lead over the clipper's latency are ignored). Learn, COMPARE and the CLI (`--attack`) run the whole engine and need nothing extra. `clip_on = false` (diagnostic) also turns it off.
 
