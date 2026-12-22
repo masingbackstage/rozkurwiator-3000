@@ -871,28 +871,8 @@ impl TruePeakDetector {
     pub fn process_block_split(&mut self, x: &[f32], sample: &mut [f32], interpolated: &mut [f32]) {
         let n = x.len();
         let (sample, interpolated) = (&mut sample[..n], &mut interpolated[..n]);
-        if let Some(lin) = &mut self.lanes {
-            let phases = &BS1770_PHASES;
-            let mut start = 0;
-            while start < n {
-                let m = LANE_PIECE.min(n - start);
-                lin[BS1770_HIST..BS1770_HIST + m].copy_from_slice(&x[start..start + m]);
-                let (s, ip) = (
-                    &mut sample[start..start + m],
-                    &mut interpolated[start..start + m],
-                );
-                #[cfg(target_arch = "x86_64")]
-                if self.avx2 {
-                    // SAFETY: `avx2` is only set when the CPU reports AVX2.
-                    unsafe { bs1770_block_avx2(phases, &lin[..BS1770_HIST + m], s, ip) };
-                } else {
-                    bs1770_block(phases, &lin[..BS1770_HIST + m], s, ip);
-                }
-                #[cfg(not(target_arch = "x86_64"))]
-                bs1770_block(phases, &lin[..BS1770_HIST + m], s, ip);
-                lin.copy_within(m..m + BS1770_HIST, 0);
-                start += m;
-            }
+        if self.lanes.is_some() {
+            self.lanes_block::<false>(x, sample, interpolated, &mut []);
             return;
         }
         let mut i = 0;
@@ -906,6 +886,72 @@ impl TruePeakDetector {
         }
         if i < n {
             (sample[i], interpolated[i]) = self.process_sample_split(x[i]);
+        }
+    }
+
+    /// Like [`TruePeakDetector::process_block_split`], with signs: `sample[i]` is `x[t]`
+    /// itself, `upper[i]` the largest interpolated value in `(t − 1, t)` and `lower[i]` the
+    /// largest negated one, both at least 0 (so `upper.max(lower)` is the interpolated
+    /// magnitude, bit for bit). An interval whose samples share a sign can still cross zero
+    /// between them; this tells by how much, which a magnitude cannot.
+    ///
+    /// Signed values come from the BS.1770 detector only. The other detectors give the
+    /// interpolated magnitude on both sides, a bound that holds regardless of the sign.
+    pub fn process_block_signed(
+        &mut self,
+        x: &[f32],
+        sample: &mut [f32],
+        upper: &mut [f32],
+        lower: &mut [f32],
+    ) {
+        let n = x.len();
+        if self.lanes.is_some() {
+            self.lanes_block::<true>(x, &mut sample[..n], &mut upper[..n], &mut lower[..n]);
+            return;
+        }
+        for (i, &v) in x.iter().enumerate() {
+            let (_, ip) = self.process_sample_split(v);
+            sample[i] = self.hist[self.pos + self.sample_tap];
+            (upper[i], lower[i]) = (ip, ip);
+        }
+    }
+
+    /// The lane path of the BS.1770 detector over `x` (see [`bs1770_lanes`]).
+    fn lanes_block<const SIGNED: bool>(
+        &mut self,
+        x: &[f32],
+        sample: &mut [f32],
+        upper: &mut [f32],
+        lower: &mut [f32],
+    ) {
+        let n = x.len();
+        let Some(lin) = &mut self.lanes else {
+            unreachable!("lane path without lane history");
+        };
+        let phases = &BS1770_PHASES;
+        let mut start = 0;
+        while start < n {
+            let m = LANE_PIECE.min(n - start);
+            lin[BS1770_HIST..BS1770_HIST + m].copy_from_slice(&x[start..start + m]);
+            let lin_m = &lin[..BS1770_HIST + m];
+            let s = &mut sample[start..start + m];
+            let up = &mut upper[start..start + m];
+            let lo = if SIGNED {
+                &mut lower[start..start + m]
+            } else {
+                &mut lower[..0]
+            };
+            #[cfg(target_arch = "x86_64")]
+            if self.avx2 {
+                // SAFETY: `avx2` is only set when the CPU reports AVX2.
+                unsafe { bs1770_block_avx2::<SIGNED>(phases, lin_m, s, up, lo) };
+            } else {
+                bs1770_block::<SIGNED>(phases, lin_m, s, up, lo);
+            }
+            #[cfg(not(target_arch = "x86_64"))]
+            bs1770_block::<SIGNED>(phases, lin_m, s, up, lo);
+            lin.copy_within(m..m + BS1770_HIST, 0);
+            start += m;
         }
     }
 
@@ -935,22 +981,29 @@ const LANE_PIECE: usize = 64;
 /// then the `n` new ones; the outputs are those of [`TruePeakDetector::process_sample_split`]
 /// bit for bit: each phase sums tap `k` into accumulator `k mod 4` from 0 upwards, adds them
 /// as `(a0 + a1) + (a2 + a3)`, and the peak is `fmax` over the phases in order, from 0.
+///
+/// With `SIGNED` the outputs are those of [`TruePeakDetector::process_block_signed`]: `upper`
+/// takes `fmax` of the phases themselves and `lower` of their negations (both from 0), and
+/// `sample` the signed `x[t]`. Without it `lower` is not touched.
 #[inline(always)]
-fn bs1770_lanes<V: Lanes>(
+#[allow(clippy::too_many_arguments)]
+fn bs1770_lanes<V: Lanes, const SIGNED: bool>(
     phases: &[[f32; BS1770_TAPS]; 4],
     lin: &[f32],
     sample: &mut [f32],
-    interpolated: &mut [f32],
+    upper: &mut [f32],
+    lower: &mut [f32],
     abs: impl Fn(V) -> V,
+    neg: impl Fn(V) -> V,
     max: impl Fn(V, V) -> V,
 ) -> usize {
     let n = lin.len() - BS1770_HIST;
-    assert!(sample.len() >= n && interpolated.len() >= n);
+    assert!(sample.len() >= n && upper.len() >= n && (!SIGNED || lower.len() >= n));
     let mut i = 0;
     while i + V::N <= n {
         // Sample `i` is `lin[BS1770_HIST + i]`; tap `k` reads `lin[BS1770_HIST + i − k]`.
         let base = lin[i..].as_ptr();
-        let mut peak = V::zero();
+        let (mut hi, mut lo) = (V::zero(), V::zero());
         for phase in phases {
             let mut acc = [V::zero(); 4];
             for (k, &c) in phase.iter().enumerate() {
@@ -959,12 +1012,23 @@ fn bs1770_lanes<V: Lanes>(
                 acc[k % 4] = acc[k % 4].mul_add(V::splat(c), xv);
             }
             let y = acc[0].add(acc[1]).add(acc[2].add(acc[3]));
-            peak = max(peak, abs(y));
+            if SIGNED {
+                hi = max(hi, y);
+                lo = max(lo, neg(y));
+            } else {
+                hi = max(hi, abs(y));
+            }
         }
-        // SAFETY: `i + N ≤ n` for both outputs; the input read is as above.
+        // SAFETY: `i + N ≤ n` for every output; the input read is as above.
         unsafe {
-            peak.store(interpolated.as_mut_ptr().add(i));
-            abs(V::load(base.add(BS1770_HIST - BS1770_LATENCY))).store(sample.as_mut_ptr().add(i));
+            hi.store(upper.as_mut_ptr().add(i));
+            let xt = V::load(base.add(BS1770_HIST - BS1770_LATENCY));
+            if SIGNED {
+                lo.store(lower.as_mut_ptr().add(i));
+                xt.store(sample.as_mut_ptr().add(i));
+            } else {
+                abs(xt).store(sample.as_mut_ptr().add(i));
+            }
         }
         i += V::N;
     }
@@ -973,64 +1037,80 @@ fn bs1770_lanes<V: Lanes>(
 
 /// [`bs1770_lanes`] in scalar code for the samples from `start` on.
 #[inline(always)]
-fn bs1770_tail(
+fn bs1770_tail<const SIGNED: bool>(
     phases: &[[f32; BS1770_TAPS]; 4],
     lin: &[f32],
     sample: &mut [f32],
-    interpolated: &mut [f32],
+    upper: &mut [f32],
+    lower: &mut [f32],
     start: usize,
 ) {
     let n = lin.len() - BS1770_HIST;
     for i in start..n {
         let t = BS1770_HIST + i;
-        let mut peak = 0.0f32;
+        let (mut hi, mut lo) = (0.0f32, 0.0f32);
         for phase in phases {
             let mut acc = [0.0f32; 4];
             for (k, &c) in phase.iter().enumerate() {
                 acc[k % 4] += c * lin[t - k];
             }
             let y = (acc[0] + acc[1]) + (acc[2] + acc[3]);
-            peak = fmax(peak, y.abs());
+            if SIGNED {
+                hi = fmax(hi, y);
+                lo = fmax(lo, -y);
+            } else {
+                hi = fmax(hi, y.abs());
+            }
         }
-        interpolated[i] = peak;
-        sample[i] = lin[t - BS1770_LATENCY].abs();
+        upper[i] = hi;
+        let xt = lin[t - BS1770_LATENCY];
+        if SIGNED {
+            lower[i] = lo;
+            sample[i] = xt;
+        } else {
+            sample[i] = xt.abs();
+        }
     }
 }
 
 #[inline(always)]
-fn bs1770_block(
+fn bs1770_block<const SIGNED: bool>(
     phases: &[[f32; BS1770_TAPS]; 4],
     lin: &[f32],
     sample: &mut [f32],
-    interpolated: &mut [f32],
+    upper: &mut [f32],
+    lower: &mut [f32],
 ) {
     #[cfg(target_arch = "x86_64")]
     let done = {
         use std::arch::x86_64::*;
         // SAFETY: SSE is always available on x86-64.
         let abs = |v: x86::Sse4| x86::Sse4(unsafe { _mm_andnot_ps(_mm_set1_ps(-0.0), v.0) });
+        let neg = |v: x86::Sse4| x86::Sse4(unsafe { _mm_xor_ps(_mm_set1_ps(-0.0), v.0) });
         // `maxps(a, b)` is `if a > b { a } else { b }`, i.e. `fmax`.
         let max = |a: x86::Sse4, b: x86::Sse4| x86::Sse4(unsafe { _mm_max_ps(a.0, b.0) });
-        bs1770_lanes::<x86::Sse4>(phases, lin, sample, interpolated, abs, max)
+        bs1770_lanes::<x86::Sse4, SIGNED>(phases, lin, sample, upper, lower, abs, neg, max)
     };
     #[cfg(not(target_arch = "x86_64"))]
     let done = 0;
-    bs1770_tail(phases, lin, sample, interpolated, done);
+    bs1770_tail::<SIGNED>(phases, lin, sample, upper, lower, done);
 }
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
-fn bs1770_block_avx2(
+fn bs1770_block_avx2<const SIGNED: bool>(
     phases: &[[f32; BS1770_TAPS]; 4],
     lin: &[f32],
     sample: &mut [f32],
-    interpolated: &mut [f32],
+    upper: &mut [f32],
+    lower: &mut [f32],
 ) {
     use std::arch::x86_64::*;
     let abs = |v: x86::Avx8| x86::Avx8(_mm256_andnot_ps(_mm256_set1_ps(-0.0), v.0));
+    let neg = |v: x86::Avx8| x86::Avx8(_mm256_xor_ps(_mm256_set1_ps(-0.0), v.0));
     let max = |a: x86::Avx8, b: x86::Avx8| x86::Avx8(_mm256_max_ps(a.0, b.0));
-    let done = bs1770_lanes::<x86::Avx8>(phases, lin, sample, interpolated, abs, max);
-    bs1770_tail(phases, lin, sample, interpolated, done);
+    let done = bs1770_lanes::<x86::Avx8, SIGNED>(phases, lin, sample, upper, lower, abs, neg, max);
+    bs1770_tail::<SIGNED>(phases, lin, sample, upper, lower, done);
 }
 
 fn detect_avx2() -> bool {
@@ -1244,6 +1324,53 @@ mod tests {
                 assert_eq!(a.process_sample(v).to_bits(), b.process_sample(v).to_bits());
             }
         }
+    }
+
+    /// The signed outputs are the phases' own extremes, agree with the magnitude outputs bit
+    /// for bit, and do not depend on the kernel (SSE, AVX2, scalar tail).
+    #[test]
+    fn signed_block_matches_phases_and_magnitude() {
+        // Noise on a negative offset: many intervals with two negative samples whose
+        // reconstruction still crosses zero.
+        let x: Vec<f32> = noise(3001).iter().map(|v| v - 0.4).collect();
+        let mut mag = TruePeakDetector::bs1770();
+        let (mut ms, mut mi) = (vec![0.0; 3001], vec![0.0; 3001]);
+        mag.process_block_split(&x, &mut ms, &mut mi);
+        let mut crossings = 0;
+        for avx2 in [false, detect_avx2()] {
+            let mut d = TruePeakDetector::bs1770();
+            d.avx2 = avx2;
+            let (mut s, mut hi, mut lo) = (vec![0.0; 3001], vec![0.0; 3001], vec![0.0; 3001]);
+            // Odd block lengths, so the scalar tail runs too.
+            for (start, block) in (0..x.len()).step_by(333).zip(x.chunks(333)) {
+                let r = start..start + block.len();
+                d.process_block_signed(block, &mut s[r.clone()], &mut hi[r.clone()], &mut lo[r]);
+            }
+            for i in 0..x.len() {
+                assert_eq!(s[i].abs().to_bits(), ms[i].to_bits(), "sample {i}");
+                assert_eq!(hi[i].max(lo[i]).to_bits(), mi[i].to_bits(), "magnitude {i}");
+                if i < BS1770_TAPS {
+                    continue;
+                }
+                assert_eq!(s[i], x[i - BS1770_LATENCY]);
+                let (mut want_hi, mut want_lo) = (0.0f32, 0.0f32);
+                for phase in &BS1770_PHASES {
+                    let mut acc = [0.0f32; 4];
+                    for (k, &c) in phase.iter().enumerate() {
+                        acc[k % 4] += c * x[i - k];
+                    }
+                    let y = (acc[0] + acc[1]) + (acc[2] + acc[3]);
+                    want_hi = fmax(want_hi, y);
+                    want_lo = fmax(want_lo, -y);
+                }
+                assert_eq!((hi[i], lo[i]), (want_hi, want_lo), "phases {i}");
+                let (a, b) = (x[i - BS1770_LATENCY], x[i - BS1770_LATENCY - 1]);
+                if a < 0.0 && b < 0.0 && hi[i] > 0.0 {
+                    crossings += 1;
+                }
+            }
+        }
+        assert!(crossings > 0, "no hidden zero crossing in the test signal");
     }
 
     /// The portable path (used off x86-64) agrees bit for bit with the SIMD paths.
