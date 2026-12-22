@@ -908,6 +908,13 @@ fn main() {
             params: &[(ParamId::Delta, 1.0), (ParamId::Compare, 1.0)],
             ..Shot::DEFAULT
         },
+        // The name box under SAVE (#49).
+        Shot {
+            name: "save-box",
+            hover: Some((974.0, 18.0)),
+            click: Some((974.0, 18.0)),
+            ..Shot::DEFAULT
+        },
         Shot {
             name: "preset-menu",
             hover: Some((860.0, 18.0)),

@@ -39,6 +39,58 @@ pub struct Preset {
     /// True for presets loaded from the user directory. Not stored in the file.
     #[serde(skip)]
     pub user: bool,
+    /// The file a user preset was loaded from.
+    #[serde(skip)]
+    path: Option<PathBuf>,
+}
+
+/// Longest name a user can give a preset, characters (the header has room for it).
+pub const MAX_NAME_LEN: usize = 24;
+
+/// Reduces typed text to what a preset name can hold: the characters of the pixel font that
+/// are safe everywhere (printable ASCII; accented Polish letters lose the accent), at most
+/// [`MAX_NAME_LEN`] of them, no leading spaces.
+pub fn clean_name(text: &str) -> String {
+    text.chars()
+        .filter_map(|c| {
+            Some(match c {
+                ' '..='~' => c,
+                'ą' => 'a',
+                'ć' => 'c',
+                'ę' => 'e',
+                'ł' => 'l',
+                'ń' => 'n',
+                'ó' => 'o',
+                'ś' => 's',
+                'ź' | 'ż' => 'z',
+                'Ą' => 'A',
+                'Ć' => 'C',
+                'Ę' => 'E',
+                'Ł' => 'L',
+                'Ń' => 'N',
+                'Ó' => 'O',
+                'Ś' => 'S',
+                'Ź' | 'Ż' => 'Z',
+                _ => return None,
+            })
+        })
+        .skip_while(|c| *c == ' ')
+        .take(MAX_NAME_LEN)
+        .collect()
+}
+
+/// What saving under a name would do.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NameCheck {
+    /// Nothing typed.
+    Empty,
+    /// A factory preset has this name.
+    Factory,
+    /// The user preset at this index has this name (upper and lower case count as equal,
+    /// because the pixel font shows them alike).
+    User(usize),
+    /// The name is free.
+    Free,
 }
 
 fn format_version() -> u32 {
@@ -61,6 +113,7 @@ impl Preset {
                 .map(|&(key, plain)| (key.to_owned(), plain))
                 .collect(),
             user: false,
+            path: None,
         }
     }
 
@@ -76,6 +129,7 @@ impl Preset {
                 .map(|id| (id.key().to_owned(), id.unnormalize(snapshot.get(id))))
                 .collect(),
             user: true,
+            path: None,
         }
     }
 
@@ -182,11 +236,11 @@ impl PresetStore {
             .filter_map(Result::ok)
             .map(|e| e.path())
             .filter(|p| p.extension().is_some_and(|e| e == "json"))
-            .filter_map(|p| fs::read_to_string(p).ok())
-            .filter_map(|json| Preset::from_json(&json).ok())
-            .map(|mut p| {
+            .filter_map(|path| {
+                let mut p = Preset::from_json(&fs::read_to_string(&path).ok()?).ok()?;
                 p.user = true;
-                p
+                p.path = Some(path);
+                Some(p)
             })
             .collect();
         user.sort_by_key(|a| natural_key(&a.name));
@@ -216,22 +270,130 @@ impl PresetStore {
             .expect("unbounded range")
     }
 
-    /// Saves `snapshot` as a new user preset and returns its name.
-    pub fn save_user(&mut self, snapshot: &Snapshot) -> io::Result<String> {
-        let dir = self
-            .dir
-            .clone()
-            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no user data directory"))?;
-        fs::create_dir_all(&dir)?;
-        let name = self.next_user_name();
-        let preset = Preset::from_snapshot(&name, snapshot);
-        fs::write(dir.join(file_name(&name)), preset.to_json())?;
+    /// Whether `name` (surrounding spaces do not count) can be saved.
+    pub fn check_name(&self, name: &str) -> NameCheck {
+        let name = clean_name(name);
+        let name = name.trim();
+        if name.is_empty() {
+            return NameCheck::Empty;
+        }
+        match self
+            .presets
+            .iter()
+            .position(|p| p.name.eq_ignore_ascii_case(name))
+        {
+            Some(i) if self.presets[i].user => NameCheck::User(i),
+            Some(_) => NameCheck::Factory,
+            None => NameCheck::Free,
+        }
+    }
+
+    /// Saves `snapshot` as the user preset `name` and returns the name. A user preset of that
+    /// name is replaced only if `replace` is set, else the error is
+    /// [`io::ErrorKind::AlreadyExists`]: another plugin window may have saved it meanwhile.
+    pub fn save_user(
+        &mut self,
+        name: &str,
+        snapshot: &Snapshot,
+        replace: bool,
+    ) -> io::Result<String> {
+        self.reload();
+        let name = clean_name(name).trim().to_owned();
+        let path = match self.check_name(&name) {
+            NameCheck::Empty => return Err(invalid("the name is empty")),
+            NameCheck::Factory => return Err(invalid("a factory preset has this name")),
+            NameCheck::User(_) if !replace => return Err(taken()),
+            NameCheck::User(i) => self.presets[i].path.clone(),
+            NameCheck::Free => None,
+        };
+        let path = match path {
+            Some(path) => path,
+            None => self.free_path(&name)?,
+        };
+        write_file(&path, &Preset::from_snapshot(&name, snapshot).to_json())?;
         self.reload();
         Ok(name)
     }
+
+    /// Renames the user preset `from` and returns its new name. Its settings do not change.
+    pub fn rename_user(&mut self, from: &str, to: &str) -> io::Result<String> {
+        self.reload();
+        let to = clean_name(to).trim().to_owned();
+        let index = self
+            .position(from)
+            .filter(|&i| self.presets[i].user)
+            .ok_or_else(|| invalid("not a user preset"))?;
+        match self.check_name(&to) {
+            NameCheck::Empty => return Err(invalid("the name is empty")),
+            NameCheck::Factory => return Err(invalid("a factory preset has this name")),
+            NameCheck::User(i) if i != index => {
+                return Err(taken());
+            }
+            NameCheck::User(_) | NameCheck::Free => {}
+        }
+        let mut preset = self.presets[index].clone();
+        let old = preset
+            .path
+            .clone()
+            .ok_or_else(|| invalid("the preset has no file"))?;
+        preset.name.clone_from(&to);
+        // The file name follows, unless it would stay the same. Write first, delete after:
+        // a failure in between leaves a copy, never nothing.
+        let new = if old.file_name() == Some(file_name(&to).as_ref()) {
+            old.clone()
+        } else {
+            self.free_path(&to)?
+        };
+        write_file(&new, &preset.to_json())?;
+        let removed = if new == old {
+            Ok(())
+        } else {
+            fs::remove_file(&old)
+        };
+        self.reload();
+        removed.map(|()| to)
+    }
+
+    /// A path in the user directory (created if needed) for a preset called `name` that no
+    /// file has yet: different names can map to the same file name.
+    fn free_path(&self, name: &str) -> io::Result<PathBuf> {
+        let dir = self
+            .dir
+            .as_ref()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no user data directory"))?;
+        fs::create_dir_all(dir)?;
+        let first = dir.join(file_name(name));
+        if !first.exists() {
+            return Ok(first);
+        }
+        Ok((2..)
+            .map(|n| dir.join(file_name(&format!("{name}-{n}"))))
+            .find(|p| !p.exists())
+            .expect("unbounded range"))
+    }
 }
 
-/// File name for a preset name: ASCII letters, digits, `-` and `_`, spaces become `_`.
+/// Error for a name another user preset has.
+fn taken() -> io::Error {
+    io::Error::new(io::ErrorKind::AlreadyExists, "another preset has this name")
+}
+
+fn invalid(why: &str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, why)
+}
+
+/// Replaces `path` in one step, so a full disk or a crash cannot leave half a preset.
+fn write_file(path: &Path, text: &str) -> io::Result<()> {
+    let tmp = path.with_extension("tmp");
+    fs::write(&tmp, text)
+        .and_then(|()| fs::rename(&tmp, path))
+        .inspect_err(|_| {
+            let _ = fs::remove_file(&tmp);
+        })
+}
+
+/// File name for a preset name: ASCII letters, digits, `-` and `_`, everything else becomes
+/// `_`. Names Windows reserves for devices (`CON`, `COM1`) get a `_` in front.
 pub fn file_name(name: &str) -> String {
     let stem: String = name
         .chars()
@@ -240,7 +402,12 @@ pub fn file_name(name: &str) -> String {
             _ => '_',
         })
         .collect();
-    format!("{stem}.json")
+    let upper = stem.to_ascii_uppercase();
+    let reserved = matches!(upper.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || (upper.len() == 4
+            && (upper.starts_with("COM") || upper.starts_with("LPT"))
+            && upper.ends_with(|c: char| c.is_ascii_digit()));
+    format!("{}{stem}.json", if reserved { "_" } else { "" })
 }
 
 /// Sort key that orders `User 2` before `User 10`.
@@ -455,8 +622,9 @@ mod tests {
 
         let mut s = Snapshot::default();
         s.set(ParamId::SatAmt, 0.9);
-        assert_eq!(store.save_user(&s).unwrap(), "User 1");
-        assert_eq!(store.save_user(&s).unwrap(), "User 2");
+        assert_eq!(store.save_user("User 1", &s, true).unwrap(), "User 1");
+        assert_eq!(store.next_user_name(), "User 2");
+        assert_eq!(store.save_user("User 2", &s, true).unwrap(), "User 2");
         fs::write(dir.join("broken.json"), "{").unwrap();
 
         let reloaded = PresetStore::new(Some(dir.clone()));
@@ -471,10 +639,102 @@ mod tests {
         fs::remove_dir_all(dir).unwrap();
     }
 
+    /// Names the user typed (#49): saving, replacing, renaming, and names that map to the
+    /// same file.
+    #[test]
+    fn user_presets_have_names() {
+        let dir = temp_dir("names");
+        let mut store = PresetStore::new(Some(dir.clone()));
+        let with_drive = |v: f32| {
+            let mut s = Snapshot::default();
+            s.set(ParamId::SatAmt, v);
+            s
+        };
+        let saved = |store: &PresetStore, name: &str| {
+            let p = &store.presets()[store.position(name).unwrap()];
+            p.snapshot(&Snapshot::default()).get(ParamId::SatAmt)
+        };
+        let files = || fs::read_dir(&dir).unwrap().count();
+        let near = |a: f32, b: f32| (a - b).abs() < 1e-6;
+
+        // Different names, same file name: both survive.
+        store.save_user("Mix+1", &with_drive(0.1), true).unwrap();
+        store.save_user("Mix/1", &with_drive(0.2), true).unwrap();
+        assert!(near(saved(&store, "Mix+1"), 0.1) && near(saved(&store, "Mix/1"), 0.2));
+        assert_eq!(files(), 2);
+
+        // The same name replaces, in any case.
+        assert!(matches!(store.check_name(" mix+1 "), NameCheck::User(_)));
+        assert_eq!(
+            store.save_user("MIX+1", &with_drive(0.3), true).unwrap(),
+            "MIX+1"
+        );
+        assert!(near(saved(&store, "MIX+1"), 0.3));
+        assert_eq!(files(), 2);
+
+        // Renaming keeps the settings and leaves no old file.
+        assert_eq!(store.rename_user("MIX+1", " Bęben ").unwrap(), "Beben");
+        assert!(store.position("MIX+1").is_none());
+        assert!(near(saved(&store, "Beben"), 0.3));
+        assert_eq!(files(), 2);
+        assert!(dir.join("Beben.json").exists());
+        assert_eq!(store.rename_user("Beben", "BEBEN").unwrap(), "BEBEN");
+        assert_eq!(files(), 2);
+
+        // Refused: taken, factory, empty, not a user preset. Nothing changes on disk.
+        let factory = store.presets()[0].name.clone();
+        assert!(store.rename_user("BEBEN", "Mix/1").is_err());
+        assert!(store.rename_user("BEBEN", &factory).is_err());
+        assert!(store.rename_user(&factory, "Mine").is_err());
+        assert!(store.save_user(&factory, &with_drive(0.5), true).is_err());
+        assert!(store.save_user("  ", &with_drive(0.5), true).is_err());
+        assert_eq!(files(), 2);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Two plugin windows share the folder: each acts on what is on disk, not on its old list.
+    #[test]
+    fn two_windows_do_not_lose_presets() {
+        let dir = std::env::temp_dir().join(format!("rk-presets-two-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let mix = |v: f32| {
+            let mut s = Snapshot::default();
+            s.set(ParamId::SatMix, v);
+            s
+        };
+        let saved = |store: &PresetStore, name: &str| {
+            let i = store.position(name).expect(name);
+            store.presets()[i]
+                .snapshot(&Snapshot::default())
+                .get(ParamId::SatMix)
+        };
+        let mut a = PresetStore::new(Some(dir.clone()));
+        a.save_user("Mix", &mix(0.1), false).unwrap();
+        let mut b = PresetStore::new(Some(dir.clone()));
+        // Newer settings survive a rename in the other window.
+        a.save_user("Mix", &mix(0.4), true).unwrap();
+        b.rename_user("Mix", "Club").unwrap();
+        assert!((saved(&b, "Club") - 0.4).abs() < 1e-3);
+        // A name taken meanwhile is not doubled or replaced unasked.
+        let err = a.save_user("Club", &mix(0.9), false).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
+        assert!((saved(&a, "Club") - 0.4).abs() < 1e-3);
+        // A preset renamed elsewhere is gone under its old name.
+        assert!(a.rename_user("Mix", "Other").is_err());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn names_are_cleaned() {
+        assert_eq!(clean_name("  Zażółć gęślą JAŹŃ"), "Zazolc gesla JAZN");
+        assert_eq!(clean_name("a\n\tb 日本"), "ab ");
+        assert_eq!(clean_name(&"x".repeat(99)).len(), MAX_NAME_LEN);
+    }
+
     #[test]
     fn saving_without_directory_fails_cleanly() {
         let mut store = PresetStore::new(None);
-        assert!(store.save_user(&Snapshot::default()).is_err());
+        assert!(store.save_user("X", &Snapshot::default(), true).is_err());
         assert_eq!(store.presets().len(), 6);
     }
 
@@ -482,6 +742,8 @@ mod tests {
     fn file_names_and_sorting() {
         assert_eq!(file_name("User 1"), "User_1.json");
         assert_eq!(file_name("../evil"), "___evil.json");
+        assert_eq!(file_name("con"), "_con.json");
+        assert_eq!(file_name("LPT1"), "_LPT1.json");
         assert!(natural_key("User 2") < natural_key("User 10"));
     }
 }

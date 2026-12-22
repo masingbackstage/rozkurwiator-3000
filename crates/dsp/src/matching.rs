@@ -6,7 +6,11 @@
 //! at most 1, so the dry path is always heard at unity and the monitoring path cannot clip.
 //!
 //! - Energy is summed in [`BLOCK_S`] blocks (BS.1770 channel sum, `f64`). A block counts only
-//!   when the dry block reads at least [`GATE_LUFS`], so pauses do not pull the estimate.
+//!   when the dry block reads at least [`GATE_LUFS`], so pauses do not pull the estimate, and
+//!   within [`RELATIVE_GATE_LU`] of the loudest block, so quiet passages, where the limiter
+//!   rests, do not either.
+//! - A block more than [`RESTART_LU`] above everything measured so far (a quiet intro ends)
+//!   starts the measurement again: a gain found on the intro is far too low for what follows.
 //! - The estimate is the ratio of the sums over the window (not an average of per-block
 //!   ratios), `gain = sqrt(ΣE_dry / ΣE_wet)`, limited to `MIN_GAIN_DB..=0` dB.
 //! - The applied gain follows the estimate through a one-pole with a [`SMOOTH_S`] time
@@ -24,6 +28,10 @@ pub const WINDOW_S: f64 = 10.0;
 pub const BLOCK_S: f64 = 0.1;
 /// Blocks whose dry loudness is below this are ignored, LUFS.
 pub const GATE_LUFS: f64 = -50.0;
+/// Blocks this far below the loudest one of the window are ignored, LU.
+pub const RELATIVE_GATE_LU: f64 = 10.0;
+/// A block this much above the loudest one measured restarts the measurement, LU.
+pub const RESTART_LU: f64 = 6.0;
 /// Time constant of the applied gain, seconds.
 pub const SMOOTH_S: f64 = 1.5;
 /// Largest attenuation, dB.
@@ -31,7 +39,13 @@ pub const MIN_GAIN_DB: f32 = -40.0;
 /// Gated audio the estimate must have measured before COMPARE may freeze it, seconds.
 pub const SETTLE_S: f64 = 3.0;
 
+/// Gated audio after which the estimate is good enough to be heard, seconds. Until then the
+/// gain follows the measurement without smoothing.
+pub const READY_S: f64 = 0.4;
+
 const BLOCKS: usize = 100;
+const READY_BLOCKS: usize = 4;
+const _: () = assert!((READY_S / BLOCK_S) as usize == READY_BLOCKS);
 const _: () = assert!((WINDOW_S / BLOCK_S) as usize == BLOCKS);
 const SETTLE_BLOCKS: usize = 30;
 const _: () = assert!((SETTLE_S / BLOCK_S) as usize == SETTLE_BLOCKS);
@@ -54,6 +68,8 @@ pub struct LoudnessMatch {
     valid: bool,
     /// Blocks that passed the gate since the last reset, up to [`SETTLE_BLOCKS`].
     gated: usize,
+    /// Loudest dry block (mean square) behind a gain held by [`LoudnessMatch::hold`].
+    held: Option<f64>,
 }
 
 impl LoudnessMatch {
@@ -74,6 +90,7 @@ impl LoudnessMatch {
             coef: 1.0 - (-1.0 / (SMOOTH_S * fs)).exp(),
             valid: false,
             gated: 0,
+            held: None,
         }
     }
 
@@ -84,12 +101,35 @@ impl LoudnessMatch {
         self.pos = 0;
         self.acc_wet = 0.0;
         self.acc_dry = 0.0;
-        self.ring = [(0.0, 0.0); BLOCKS];
-        self.ring_pos = 0;
         self.target = 1.0;
         self.gain = 1.0;
+        self.restart();
+    }
+
+    /// Forgets the measured blocks.
+    fn restart(&mut self) {
+        self.ring = [(0.0, 0.0); BLOCKS];
+        self.ring_pos = 0;
         self.valid = false;
         self.gated = 0;
+        self.held = None;
+    }
+
+    /// Tells the matcher that its current gain is being held: until [`LoudnessMatch::release`],
+    /// new material is compared with the loudest block behind that gain, not with what has come
+    /// since, so a slow rise also restarts the measurement in the end.
+    pub fn hold(&mut self) {
+        self.held = Some(self.loudest());
+    }
+
+    /// Ends [`LoudnessMatch::hold`].
+    pub fn release(&mut self) {
+        self.held = None;
+    }
+
+    /// The loudest dry block of the window, mean square.
+    fn loudest(&self) -> f64 {
+        self.ring.iter().fold(0.0, |m, b| m.max(b.1))
     }
 
     /// Measures one stereo frame of the processed output (`wet`) and the aligned dry input,
@@ -120,12 +160,18 @@ impl LoudnessMatch {
         if dry_lufs < GATE_LUFS {
             return;
         }
+        let reference = self.held.unwrap_or_else(|| self.loudest());
+        if self.valid && dry > reference * 10f64.powf(RESTART_LU / 10.0) {
+            self.restart();
+        }
         self.gated = (self.gated + 1).min(SETTLE_BLOCKS);
         self.ring[self.ring_pos] = (wet, dry);
         self.ring_pos = (self.ring_pos + 1) % BLOCKS;
+        let gate = self.loudest() * 10f64.powf(-RELATIVE_GATE_LU / 10.0);
         let (sum_wet, sum_dry) = self
             .ring
             .iter()
+            .filter(|b| b.1 >= gate)
             .fold((0.0, 0.0), |(w, d), &(bw, bd)| (w + bw, d + bd));
         let min_gain = f64::from(db_to_lin(MIN_GAIN_DB));
         self.target = if sum_wet > 0.0 {
@@ -133,8 +179,8 @@ impl LoudnessMatch {
         } else {
             1.0
         };
-        if !self.valid {
-            self.valid = true;
+        self.valid = true;
+        if self.gated <= READY_BLOCKS {
             self.gain = self.target;
         }
     }
@@ -147,6 +193,12 @@ impl LoudnessMatch {
     /// Whether at least one block passed the gate since the last reset.
     pub fn is_valid(&self) -> bool {
         self.valid
+    }
+
+    /// Whether at least [`READY_S`] of gated audio have been measured since the last reset or
+    /// restart.
+    pub fn is_ready(&self) -> bool {
+        self.gated >= READY_BLOCKS
     }
 
     /// Whether at least [`SETTLE_S`] of gated audio have been measured since the last reset,
@@ -194,16 +246,39 @@ mod tests {
     }
 
     #[test]
+    fn a_much_louder_passage_restarts_the_measurement() {
+        for held in [false, true] {
+            let mut m = LoudnessMatch::new(48_000.0);
+            run(&mut m, 0.5, 0.05, 4.0);
+            if held {
+                m.hold();
+            }
+            // 5 dB up is ordinary dynamics.
+            run(&mut m, 0.7, 0.088, 0.5);
+            assert!(m.is_settled());
+            run(&mut m, 0.8, 0.4, 0.15);
+            assert!(!m.is_ready());
+            let g = run(&mut m, 0.8, 0.4, 0.4);
+            assert!(m.is_ready() && (g - 0.5).abs() < 0.01, "{g}");
+        }
+        // Quiet passages below the relative gate do not move the estimate.
+        let mut m = LoudnessMatch::new(48_000.0);
+        run(&mut m, 0.8, 0.4, 3.0);
+        let g = run(&mut m, 0.5, 0.05, 6.0);
+        assert!((g - 0.5).abs() < 0.01, "{g}");
+    }
+
+    #[test]
     fn follows_changes_slowly_and_ignores_silence() {
         let mut m = LoudnessMatch::new(48_000.0);
         run(&mut m, 0.8, 0.2, 10.0);
         // Dry silent: blocks are gated, the estimate holds.
         let g = run(&mut m, 0.8, 0.0, 5.0);
         assert!((g - 0.25).abs() < 1e-3, "{g}");
-        // A new ratio takes over within the window, smoothed over 1.5 s.
-        let g1 = run(&mut m, 0.8, 0.4, 0.5);
+        // A new ratio (under 6 LU louder) takes over within the window, smoothed over 1.5 s.
+        let g1 = run(&mut m, 0.8, 0.39, 0.5);
         assert!(g1 > 0.25 && g1 < 0.4, "{g1}");
-        let g2 = run(&mut m, 0.8, 0.4, 20.0);
-        assert!((g2 - 0.5).abs() < 2e-3, "{g2}");
+        let g2 = run(&mut m, 0.8, 0.39, 20.0);
+        assert!((g2 - 0.4875).abs() < 2e-3, "{g2}");
     }
 }
