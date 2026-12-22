@@ -54,7 +54,7 @@ pub const FACTORY: &[FactoryPreset] = &[
         target_lufs: -6.0,
         values: &[
             ("push", 10.0),
-            ("balance", 80.0),
+            ("balance", 66.67),
             ("sat_amt", 7.0),
             ("sat_char", 60.0),
             ("clip_shape", 55.0),
@@ -67,6 +67,7 @@ pub const FACTORY: &[FactoryPreset] = &[
         target_lufs: -5.0,
         values: &[
             ("push", 12.0),
+            ("balance", 86.0),
             ("sat_amt", 60.0),
             ("sat_char", 80.0),
             ("clip_shape", 50.0),
@@ -166,6 +167,17 @@ impl EngineParams {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every factory preset keeps the clipper offset it had before #29.
+    #[test]
+    fn presets_keep_their_clipper_offset() {
+        let offsets = [0.98, 0.0, 2.0, 0.84, 0.9, 0.0];
+        for (preset, want) in FACTORY.iter().zip(offsets) {
+            let p = preset.params();
+            let offset = crate::params::clip_offset_db(p.push_db, p.balance);
+            assert!((offset - want).abs() < 1e-3, "{}: {offset}", preset.name);
+        }
+    }
 
     #[test]
     fn presets_apply() {

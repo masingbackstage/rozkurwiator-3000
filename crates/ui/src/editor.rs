@@ -1134,7 +1134,7 @@ impl EditorUi {
             self.hint = Some((
                 "CLIP THRESHOLD".to_owned(),
                 format!(
-                    "The clipper starts {offset:.1} dB above the ceiling: (100% - BALANCE) of Push, at most {MAX_CLIP_OFFSET_DB:.0} dB. The limiter brings the rest down."
+                    "The clipper starts {offset:.1} dB above the ceiling: (100% - BALANCE) of {MAX_CLIP_OFFSET_DB:.0} dB, or of Push while that is lower. The limiter brings the rest down."
                 ),
             ));
         }

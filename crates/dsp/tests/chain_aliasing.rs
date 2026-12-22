@@ -10,7 +10,7 @@
 
 use std::f64::consts::TAU;
 
-use rozkurwiator_dsp::{Engine, EngineParams, Oversampling};
+use rozkurwiator_dsp::{DEFAULT_BALANCE, Engine, EngineParams, Oversampling};
 use rustfft::FftPlanner;
 use rustfft::num_complex::Complex;
 
@@ -90,8 +90,8 @@ fn tone_params(push_db: f32, os: Oversampling, offline16: bool) -> EngineParams 
     }
 }
 
-/// Default settings (BALANCE 93%, 8x), saturation off: below -120 dB at Push +12 dB and
-/// below -94 dB at +24 dB (measured -124.2 and -96.1 dB; #20 measured -94 and -77 dB before
+/// Default settings (default BALANCE, 8x), saturation off: below -120 dB at Push +12 dB and
+/// below -94 dB at +24 dB (measured -124.2 and -95.0 dB; #20 measured -94 and -77 dB before
 /// #15 and #21).
 #[test]
 fn clipped_bass_aliasing() {
@@ -102,12 +102,12 @@ fn clipped_bass_aliasing() {
     }
 }
 
-/// Inharmonic level per oversampling factor, Push +12/+18/+24 dB, BALANCE 100% and 93%,
+/// Inharmonic level per oversampling factor, Push +12/+18/+24 dB, BALANCE 100% and default,
 /// with the trim (as the chain runs) and without it.
 #[test]
 #[ignore = "report: run in release with --ignored --nocapture"]
 fn chain_aliasing_report() {
-    for balance in [100.0, 93.0] {
+    for balance in [100.0, DEFAULT_BALANCE] {
         for push in [12.0, 18.0, 24.0] {
             for (os, off, name) in [
                 (Oversampling::X1, false, "1x"),

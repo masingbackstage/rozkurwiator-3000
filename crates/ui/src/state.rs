@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 
 use rozkurwiator_dsp::LEGACY_BALANCE;
-use rozkurwiator_dsp::params::legacy_drive;
+use rozkurwiator_dsp::params::{legacy_balance, legacy_drive};
 use serde::{Deserialize, Serialize};
 
 use crate::host::ParamHost;
@@ -187,37 +187,54 @@ impl Snapshot {
                 self.set(id, id.default_normalized());
             }
         }
-        if !map.contains_key(ParamId::SatFreq.key()) {
-            // Saved before FREQ (#34): the whole band was saturated.
+        let before_freq = !map.contains_key(ParamId::SatFreq.key());
+        if before_freq {
+            // The whole band was saturated.
             self.set(ParamId::SatFreq, ParamId::SatFreq.default_normalized());
         }
-        self.apply_legacy(
-            !map.contains_key(ParamId::Balance.key()),
-            map.get("sat_on").is_some_and(|&on| on < 0.5),
-            !map.contains_key(ParamId::ClipMode.key()) && map.contains_key(ParamId::SatAmt.key()),
-        );
+        self.apply_legacy(Legacy {
+            before_balance: !map.contains_key(ParamId::Balance.key()),
+            sat_off: map.get("sat_on").is_some_and(|&on| on < 0.5),
+            old_drive: !map.contains_key(ParamId::ClipMode.key())
+                && map.contains_key(ParamId::SatAmt.key()),
+            before_freq,
+        });
     }
 
-    /// Settings saved by earlier versions, with the same rules as the plugin's saved state
-    /// (`rozkurwiator::params::migrate_state`): saved before BALANCE (#15) means BALANCE
-    /// [`LEGACY_BALANCE`] (the clipper sat at the ceiling); saturation switched off (#9) means
-    /// drive 0, which is exactly transparent; a DRIVE saved in the smaller range
-    /// (`old_drive`, before #30) is rescaled to sound the same.
-    pub fn apply_legacy(&mut self, before_balance: bool, sat_off: bool, old_drive: bool) {
-        if before_balance {
-            self.set(ParamId::Balance, ParamId::Balance.normalize(LEGACY_BALANCE));
+    /// Brings settings saved by an earlier version up to date, with the same rules as the
+    /// plugin's saved state (`rozkurwiator::params::migrate_state`), so they sound the same.
+    pub fn apply_legacy(&mut self, legacy: Legacy) {
+        let plain = |s: &Self, id: ParamId| id.unnormalize(s.get(id));
+        let set = |s: &mut Self, id: ParamId, value: f32| s.set(id, id.normalize(value));
+        if legacy.before_balance {
+            set(self, ParamId::Balance, LEGACY_BALANCE);
         }
-        if old_drive {
-            let drive = ParamId::SatAmt.unnormalize(self.get(ParamId::SatAmt));
-            self.set(
-                ParamId::SatAmt,
-                ParamId::SatAmt.normalize(legacy_drive(drive)),
-            );
+        if legacy.old_drive {
+            let drive = legacy_drive(plain(self, ParamId::SatAmt));
+            set(self, ParamId::SatAmt, drive);
         }
-        if sat_off {
-            self.set(ParamId::SatAmt, ParamId::SatAmt.normalize(0.0));
+        if legacy.before_freq {
+            let balance = legacy_balance(plain(self, ParamId::Push), plain(self, ParamId::Balance));
+            set(self, ParamId::Balance, balance);
+        }
+        if legacy.sat_off {
+            set(self, ParamId::SatAmt, 0.0);
         }
     }
+}
+
+/// What an old A/B slot or user preset needs to load as it sounded
+/// ([`Snapshot::apply_legacy`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Legacy {
+    /// Saved before BALANCE (#15): the clipper sat at the ceiling ([`LEGACY_BALANCE`]).
+    pub before_balance: bool,
+    /// Saturation was switched off (#9): drive 0, which is exactly transparent.
+    pub sat_off: bool,
+    /// DRIVE was saved in the smaller range before #30.
+    pub old_drive: bool,
+    /// Saved before FREQ (#34), and so on the BALANCE scale before #29.
+    pub before_freq: bool,
 }
 
 #[cfg(test)]
@@ -303,5 +320,36 @@ mod tests {
         t.apply_param_map(&live.to_param_map());
         assert_eq!(ParamId::Balance.unnormalize(t.get(ParamId::Balance)), 40.0);
         assert_eq!(ParamId::SatAmt.unnormalize(t.get(ParamId::SatAmt)), 55.0);
+    }
+
+    /// A slot saved before #29 keeps the clipper offset it had at its Push.
+    #[test]
+    fn old_ab_slot_keeps_its_clipper_offset() {
+        for clip_mode in [false, true] {
+            for (push, old, new) in [
+                (0.0, 40.0, 40.0),
+                (6.0, 40.0, 40.0),
+                (14.0, 93.0, 83.67),
+                (14.0, 20.0, 0.0),
+                (24.0, 100.0, 100.0),
+            ] {
+                let mut s = Snapshot::default();
+                s.set(ParamId::Push, ParamId::Push.normalize(push));
+                s.set(ParamId::Balance, ParamId::Balance.normalize(old));
+                let mut map = s.to_param_map();
+                map.remove("sat_freq");
+                if !clip_mode {
+                    map.remove("clip_mode");
+                }
+                let mut t = Snapshot::default();
+                t.apply_param_map(&map);
+                let got = ParamId::Balance.unnormalize(t.get(ParamId::Balance));
+                assert!((got - new).abs() < 0.01, "Push {push}, {old}%: {got}%");
+                // Saved again, it is a current slot.
+                let mut again = Snapshot::default();
+                again.apply_param_map(&t.to_param_map());
+                assert_eq!(again.get(ParamId::Balance), t.get(ParamId::Balance));
+            }
+        }
     }
 }

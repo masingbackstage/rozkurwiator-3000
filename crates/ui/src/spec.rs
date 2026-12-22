@@ -164,7 +164,7 @@ static SPECS: [ParamSpec; PARAM_COUNT] = [
         kind: float(0.0, 100.0, "%", 0, false, false),
         default: rozkurwiator_dsp::params::DEFAULT_BALANCE,
         color: theme::CLIP,
-        hint: "How Push is shared: towards CLIP the clipper takes more (denser, edgier), towards LIM the limiter does (cleaner, may pump). Both work harder as Push rises.",
+        hint: "How gain reduction is shared: towards CLIP the clipper takes more (denser, edgier), towards LIM the limiter does (cleaner, may pump). 50% is about even. Both work harder as Push rises.",
     },
     ParamSpec {
         key: "sat_amt",

@@ -166,7 +166,7 @@ struct ParamArgs {
     /// Clipper symmetry, %, -100 to 100.
     #[arg(long, allow_negative_numbers = true)]
     clip_sym: Option<f32>,
-    /// BALANCE, %, 0 (limiter takes Push) to 100 (clipper takes Push).
+    /// BALANCE, %, 0 (more limiter) to 100 (the clipper does it all), about even at 50.
     #[arg(long)]
     balance: Option<f32>,
     /// Diagnostic: limiter stage on or off (not a plugin parameter; TP safety still holds the

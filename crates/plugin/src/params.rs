@@ -13,8 +13,8 @@ use std::collections::BTreeMap;
 
 use nice_plug::plugin::ParamValue;
 use rozkurwiator_dsp::params::{
-    DEFAULT_CLIP_SPEED, SAT_FREQ_OCTAVES, format_sat_freq, legacy_drive, parse_sat_freq,
-    sat_freq_from_octaves, sat_freq_to_octaves,
+    DEFAULT_CLIP_SPEED, SAT_FREQ_OCTAVES, format_sat_freq, legacy_balance, legacy_drive,
+    parse_sat_freq, sat_freq_from_octaves, sat_freq_to_octaves,
 };
 use rozkurwiator_dsp::{
     ClipMode, Compare, DEFAULT_BALANCE, DeltaSolo, DitherMode, EngineParams, LEGACY_BALANCE,
@@ -218,7 +218,11 @@ pub const RETIRED_IDS: &[&str] = &[
 /// - `clip_mode` (#27): the detail clipper. States without it also predate the larger DRIVE
 ///   range (#30), so `sat_amt` is rescaled ([`legacy_drive`]) to sound as it did.
 ///
-/// - `sat_freq` (#34): OFF, the whole band is saturated.
+/// - `sat_freq` (#34): OFF, the whole band is saturated. States without it also predate the
+///   BALANCE scale of #29, so `balance` is converted to the same clipper offset at the saved
+///   `push` ([`legacy_balance`]).
+///
+/// Every rule adds the ID it looks for, so migrating twice changes nothing.
 ///
 /// Retired IDs ([`RETIRED_IDS`]) are removed. The missing-ID rule applies only to a state
 /// that holds parameters at all (`push` exists in every version).
@@ -243,9 +247,14 @@ pub fn migrate_state(params: &mut BTreeMap<String, ParamValue>) {
                 *drive = legacy_drive(*drive);
             }
         }
-        params
-            .entry("sat_freq".to_owned())
-            .or_insert(ParamValue::F32(0.0));
+        if !params.contains_key("sat_freq") {
+            params.insert("sat_freq".to_owned(), ParamValue::F32(0.0));
+            if let Some(&ParamValue::F32(push)) = params.get("push")
+                && let Some(ParamValue::F32(balance)) = params.get_mut("balance")
+            {
+                *balance = legacy_balance(push, *balance);
+            }
+        }
     }
     if matches!(params.get("sat_on"), Some(ParamValue::Bool(false))) {
         params.insert("sat_amt".to_owned(), ParamValue::F32(0.0));
@@ -269,7 +278,7 @@ pub struct RkParams {
     /// Output trim after the limiter.
     #[id = "out_trim"]
     pub out_trim: FloatParam,
-    /// BALANCE: the share of Push the clipper takes (100%) versus the limiter (0%).
+    /// BALANCE: how gain reduction is shared between the limiter (0%) and the clipper (100%).
     #[id = "balance"]
     pub balance: FloatParam,
 

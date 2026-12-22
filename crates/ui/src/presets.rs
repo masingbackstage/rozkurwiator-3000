@@ -10,13 +10,15 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
+use rozkurwiator_dsp::params::LEGACY_DEFAULT_BALANCE;
 use serde::{Deserialize, Serialize};
 
 use crate::spec::ParamId;
-use crate::state::{DEFAULT_TARGET_LUFS, Snapshot};
+use crate::state::{DEFAULT_TARGET_LUFS, Legacy, Snapshot};
 
 /// Version written into preset files. 2 added BALANCE (#15) and dropped the module switches
-/// (#9). 3 has the larger DRIVE range (#30) and the clip mode (#27). 4 added FREQ (#34).
+/// (#9). 3 has the larger DRIVE range (#30) and the clip mode (#27). 4 added FREQ (#34)
+/// and has the BALANCE scale of #29.
 /// Older files are brought up to date when they load.
 pub const PRESET_FORMAT: u32 = 4;
 
@@ -85,6 +87,13 @@ impl Preset {
         for id in ParamId::ALL.into_iter().filter(|id| id.in_snapshot()) {
             snapshot.set(id, defaults.get(id));
         }
+        if self.format < 4 {
+            // A value missing from an old file meant the default of its time.
+            snapshot.set(
+                ParamId::Balance,
+                ParamId::Balance.normalize(LEGACY_DEFAULT_BALANCE),
+            );
+        }
         for (key, &plain) in &self.params {
             if let Some(id) = ParamId::from_key(key).filter(|id| id.in_snapshot())
                 && plain.is_finite()
@@ -92,14 +101,13 @@ impl Preset {
                 snapshot.set(id, id.normalize(plain));
             }
         }
-        if self.format < 3 {
-            // A DRIVE missing from an old file meant the old default, 30%: rescaled as well.
-            snapshot.apply_legacy(
-                self.format < 2 && !self.params.contains_key(ParamId::Balance.key()),
-                self.format < 2 && self.params.get("sat_on") == Some(&0.0),
-                true,
-            );
-        }
+        // A DRIVE missing from a file before format 3 meant the old default, 30%: rescaled too.
+        snapshot.apply_legacy(Legacy {
+            before_balance: self.format < 2 && !self.params.contains_key(ParamId::Balance.key()),
+            sat_off: self.format < 2 && self.params.get("sat_on") == Some(&0.0),
+            old_drive: self.format < 3,
+            before_freq: self.format < 4,
+        });
         snapshot.target_lufs = if self.target_lufs.is_finite() {
             self.target_lufs
         } else {
@@ -339,16 +347,41 @@ mod tests {
 
         let new = Preset::from_json(r#"{"name":"new","format":2,"params":{"push":12}}"#).unwrap();
         let s = new.snapshot(&live);
-        assert_eq!(
-            ParamId::Balance.unnormalize(s.get(ParamId::Balance)),
-            rozkurwiator_dsp::DEFAULT_BALANCE
-        );
+        // 0.84 dB, the offset of the old default 93% at Push 12.
+        let balance = ParamId::Balance.unnormalize(s.get(ParamId::Balance));
+        assert!((balance - 86.0).abs() < 1e-3, "{balance}");
         assert!((ParamId::SatAmt.unnormalize(s.get(ParamId::SatAmt)) - 13.444).abs() < 1e-2);
 
         let new =
             Preset::from_json(r#"{"name":"new","format":3,"params":{"sat_amt":30}}"#).unwrap();
         let s = new.snapshot(&live);
         assert!((ParamId::SatAmt.unnormalize(s.get(ParamId::SatAmt)) - 30.0).abs() < 1e-3);
+    }
+
+    /// A user preset saved before #29 keeps the clipper offset it had at its Push; saved
+    /// again, it is a current preset.
+    #[test]
+    fn old_user_preset_keeps_its_clipper_offset() {
+        for format in [1, 2, 3] {
+            for (params, new) in [
+                (r#""push":0,"balance":40"#, 40.0),
+                (r#""push":14,"balance":93"#, 83.67),
+                (r#""push":10,"balance":80"#, 66.67),
+                (r#""push":24,"balance":50"#, 0.0),
+                (r#""push":24"#, if format == 1 { 100.0 } else { 72.0 }),
+                (r#""push":0"#, if format == 1 { 100.0 } else { 93.0 }),
+                ("", if format == 1 { 100.0 } else { 83.67 }),
+            ] {
+                let json = format!(r#"{{"name":"x","format":{format},"params":{{{params}}}}}"#);
+                let s = Preset::from_json(&json)
+                    .unwrap()
+                    .snapshot(&Snapshot::default());
+                let got = ParamId::Balance.unnormalize(s.get(ParamId::Balance));
+                assert!((got - new).abs() < 0.01, "{json}: {got}%");
+                let again = Preset::from_snapshot("y", &s).snapshot(&Snapshot::default());
+                assert!((again.get(ParamId::Balance) - s.get(ParamId::Balance)).abs() < 1e-6);
+            }
+        }
     }
 
     #[test]

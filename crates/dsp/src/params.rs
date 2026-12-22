@@ -152,11 +152,12 @@ pub const DEFAULT_CLIP_SPEED: f32 = 50.0;
 /// Largest clipper threshold offset above the ceiling that BALANCE can set, dB.
 pub const MAX_CLIP_OFFSET_DB: f32 = 6.0;
 
-/// The clipper threshold's offset above the ceiling, dB, for a Push and BALANCE (#15).
+/// The clipper threshold's offset above the ceiling, dB, for a Push and BALANCE (#15, #29).
 ///
-/// `o = min((1 − balance) · Push, MAX_CLIP_OFFSET_DB)`: BALANCE is the share of Push the
-/// clipper takes. At 100% the clipper sits at the ceiling and does all the work; lower, it
-/// sits higher and the limiter brings the rest down, and both work harder as Push rises.
+/// `o = (1 − balance) · min(Push, MAX_CLIP_OFFSET_DB)`: at 100% the clipper sits at the
+/// ceiling and does all the work; lower, it sits higher and the limiter brings the rest down.
+/// The whole travel is live at every Push, and 50% is about an even split of the gain
+/// reduction. Both work harder as Push rises.
 pub fn clip_offset_db(push_db: f32, balance: f32) -> f32 {
     let share = 1.0 - (balance / 100.0).clamp(0.0, 1.0);
     let push = if push_db.is_finite() {
@@ -164,13 +165,28 @@ pub fn clip_offset_db(push_db: f32, balance: f32) -> f32 {
     } else {
         0.0
     };
-    (share * push).min(MAX_CLIP_OFFSET_DB)
+    share * push.min(MAX_CLIP_OFFSET_DB)
 }
 
-/// Default BALANCE, percent. Tuned so that, with the Default preset learned to −4 LUFS, the
-/// limiter averages about 1–2 dB of gain reduction on dense material (pink noise 1.3 dB,
-/// drum and bass 2.0 dB, kick and bass 1.0 dB) while the clipper does the rest.
-pub const DEFAULT_BALANCE: f32 = 93.0;
+/// Default BALANCE, percent: a clipper offset of 0.98 dB. With the Default preset learned to
+/// −4 LUFS the limiter averages about 1–2 dB of gain reduction on dense material while the
+/// clipper does the rest. It is the 93% of before #29 at the default Push of 14 dB
+/// ([`legacy_balance`]).
+pub const DEFAULT_BALANCE: f32 = 83.67;
+
+/// The default BALANCE before #29, on the scale of that time.
+pub const LEGACY_DEFAULT_BALANCE: f32 = 93.0;
+
+/// Converts a BALANCE saved before #29, when the offset was
+/// `min((1 − balance) · Push, MAX_CLIP_OFFSET_DB)`, to the one that gives the same offset at
+/// the saved Push. Up to 6 dB of Push (0 included) the two scales are the same.
+pub fn legacy_balance(push_db: f32, balance: f32) -> f32 {
+    if !(push_db > MAX_CLIP_OFFSET_DB && balance.is_finite()) {
+        return balance;
+    }
+    let share = 1.0 - (balance / 100.0).clamp(0.0, 1.0);
+    100.0 * (1.0 - (share * push_db / MAX_CLIP_OFFSET_DB).min(1.0))
+}
 
 /// BALANCE for settings saved before BALANCE existed (host state, A/B slots, user presets):
 /// the clipper sat at the ceiling, which is BALANCE 100 %.
@@ -288,7 +304,7 @@ pub struct EngineParams {
     /// SPEED of the transparent clip, percent: 0 keeps the wave's shape, 100 is closest to a
     /// clipper ([`crate::clipper::transparent::release_ms`]).
     pub clip_speed: f32,
-    /// BALANCE (CLIP ↔ LIM), percent, `0..=100`: the share of Push the clipper takes. See
+    /// BALANCE (LIM ↔ CLIP), percent, `0..=100`: how the gain reduction is shared. See
     /// [`clip_offset_db`].
     pub balance: f32,
 
@@ -409,10 +425,47 @@ mod tests {
     #[test]
     fn clip_offset_follows_push_and_balance() {
         assert_eq!(clip_offset_db(14.0, 100.0), 0.0);
-        assert!((clip_offset_db(14.0, 70.0) - 4.2).abs() < 1e-5);
+        assert!((clip_offset_db(14.0, 50.0) - 3.0).abs() < 1e-5);
+        assert!((clip_offset_db(4.0, 50.0) - 2.0).abs() < 1e-5);
         assert_eq!(clip_offset_db(30.0, 0.0), MAX_CLIP_OFFSET_DB);
+        assert_eq!(clip_offset_db(0.0, 0.0), 0.0);
         assert_eq!(clip_offset_db(-3.0, 50.0), 0.0);
         assert_eq!(clip_offset_db(f32::NAN, 50.0), 0.0);
         assert_eq!(clip_offset_db(10.0, 150.0), 0.0);
+    }
+
+    /// The offset before #29.
+    fn old_offset(push_db: f32, balance: f32) -> f32 {
+        ((1.0 - balance / 100.0) * push_db).min(MAX_CLIP_OFFSET_DB)
+    }
+
+    /// No dead zone (#29): at Push 6, 14 and 24 dB every step of BALANCE moves the threshold
+    /// by the same amount, over the full 6 dB.
+    #[test]
+    fn balance_has_no_dead_zone() {
+        for push in [6.0, 14.0, 24.0] {
+            assert_eq!(clip_offset_db(push, 0.0), MAX_CLIP_OFFSET_DB);
+            for b in (0..100).step_by(5) {
+                let b = b as f32;
+                let step = clip_offset_db(push, b) - clip_offset_db(push, b + 5.0);
+                assert!((step - 0.3).abs() < 1e-4, "Push {push}, {b}%: {step} dB");
+            }
+        }
+    }
+
+    #[test]
+    fn legacy_balance_keeps_the_offset() {
+        for push in [0.0, 0.1, 3.0, 6.0, 6.1, 10.0, 14.0, 20.0, 24.0] {
+            for b in 0..=100 {
+                let old = b as f32;
+                let new = legacy_balance(push, old);
+                assert!((0.0..=100.0).contains(&new), "Push {push}, {old}%: {new}");
+                let (was, is) = (old_offset(push, old), clip_offset_db(push, new));
+                assert!((was - is).abs() < 1e-4, "Push {push}, {old}%: {was} {is}");
+            }
+        }
+        // The defaults and factory presets keep their offsets.
+        let old = legacy_balance(14.0, LEGACY_DEFAULT_BALANCE);
+        assert!((old - DEFAULT_BALANCE).abs() < 0.01, "{old}");
     }
 }

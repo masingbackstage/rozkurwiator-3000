@@ -354,6 +354,54 @@ mod tests {
         assert!(p.sat_on && p.clip_on && p.lim_on);
     }
 
+    /// BALANCE saved before #29 loads with the clipper offset it had at the saved Push, from
+    /// both earlier generations (alpha.2 without `clip_mode`, test builds with it), and
+    /// migrating again changes nothing.
+    #[test]
+    fn old_balance_keeps_its_clipper_offset() {
+        for clip_mode in [None, Some("clip")] {
+            for push in [0.0_f32, 4.0, 6.0, 10.0, 14.0, 24.0] {
+                for old in [
+                    None,
+                    Some(100.0_f32),
+                    Some(93.0),
+                    Some(70.0),
+                    Some(50.0),
+                    Some(0.0),
+                ] {
+                    let mut map = BTreeMap::from([
+                        ("push".to_owned(), ParamValue::F32(push)),
+                        ("sat_amt".to_owned(), ParamValue::F32(20.0)),
+                    ]);
+                    if let Some(mode) = clip_mode {
+                        map.insert("clip_mode".to_owned(), ParamValue::String(mode.into()));
+                    }
+                    if let Some(old) = old {
+                        map.insert("balance".to_owned(), ParamValue::F32(old));
+                    }
+                    let mut state = PluginState {
+                        version: "0.1.0".into(),
+                        params: map,
+                        fields: BTreeMap::new(),
+                    };
+                    let params = busy_instance();
+                    load(&params, &mut state);
+                    let once = format!("{:?}", state.params);
+                    params::migrate_state(&mut state.params);
+                    assert_eq!(once, format!("{:?}", state.params), "not idempotent");
+
+                    let p = params.engine_params();
+                    let was = ((1.0 - old.unwrap_or(100.0) / 100.0) * push).min(6.0);
+                    let is = rozkurwiator_dsp::params::clip_offset_db(p.push_db, p.balance);
+                    assert!(
+                        (was - is).abs() < 1e-3,
+                        "Push {push}, {old:?}: {was} {is} dB"
+                    );
+                }
+            }
+        }
+    }
+
     /// Saturation that was on keeps its drive; current state is left alone.
     #[test]
     fn current_state_is_not_migrated() {
