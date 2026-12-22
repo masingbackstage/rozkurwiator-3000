@@ -1,0 +1,4 @@
+# Third-party code: left out of language statistics and collapsed in diffs.
+vendor/** linguist-vendored
+# The patch must stay byte-exact, or it no longer applies on Windows checkouts.
+*.patch -text

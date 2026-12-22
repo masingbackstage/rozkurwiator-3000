@@ -347,6 +347,10 @@ impl ParamHost for PluginHost<'_> {
         with_param!(self.params, id, |p| self.setter.end_set_parameter(p));
     }
 
+    fn open_host_menu(&mut self, id: ParamId, x: i32, y: i32) {
+        with_param!(self.params, id, |p| self.setter.open_context_menu(p, x, y));
+    }
+
     fn target_lufs(&self) -> f32 {
         self.params.target_lufs.load(Ordering::Relaxed)
     }

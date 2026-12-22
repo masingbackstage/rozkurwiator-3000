@@ -10,8 +10,8 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 
 use egui::{
-    Color32, Context, CursorIcon, Event, FontId, Id, Key, Modifiers, Painter, Pos2, Rect, Response,
-    Sense, Ui, ViewportCommand, pos2, vec2,
+    Color32, Context, CursorIcon, Event, FontId, Id, Key, Modifiers, Painter, PointerButton, Pos2,
+    Rect, Response, Sense, Ui, ViewportCommand, pos2, vec2,
 };
 
 use rozkurwiator_dsp::params::{MAX_CLIP_OFFSET_DB, clip_offset_db};
@@ -338,6 +338,8 @@ pub struct EditorUi {
     zoom: Option<f32>,
     grip_start: Option<(f32, f32)>,
     drag_value: Option<(ParamId, f32)>,
+    /// A parameter that was right-clicked in this frame, and where, in physical pixels.
+    host_menu: Option<(ParamId, i32, i32)>,
     /// The dragged knob was drawn and is still held this frame.
     drag_alive: bool,
     menu_anchors: [Option<Rect>; 3],
@@ -376,6 +378,7 @@ impl EditorUi {
             zoom: None,
             grip_start: None,
             drag_value: None,
+            host_menu: None,
             drag_alive: false,
             menu_anchors: [None; 3],
             learn: LearnStatus::Idle,
@@ -532,6 +535,9 @@ impl EditorUi {
         }
         self.menus(ui, px, host, now);
         self.save_dialog(ui, px, host);
+        if let Some((id, x, y)) = self.host_menu.take() {
+            host.open_host_menu(id, x, y);
+        }
 
         // Meters move continuously.
         ui.ctx().request_repaint();
@@ -558,6 +564,22 @@ impl EditorUi {
     ) -> Response {
         let r = draw.px.rect(rect.0, rect.1, rect.2, rect.3);
         ui.interact(r, Id::unique(("rk", id)), sense)
+    }
+
+    /// Asks for the host's own menu of `id` (#47) when its control `resp` is right-clicked. The
+    /// request goes out once, at the end of the frame. Works on locked controls, too.
+    fn host_menu_on_right_click(&mut self, ui: &Ui, resp: &Response, id: ParamId) {
+        let clicked_at = ui.input(|i| {
+            let clicked = i.pointer.secondary_clicked() && !i.pointer.primary_down();
+            i.pointer.interact_pos().filter(|_| clicked)
+        });
+        if let Some(p) = clicked_at
+            && self.drag_value.is_none()
+            && resp.contains_pointer()
+        {
+            let px = |v: f32| (v * ui.ctx().pixels_per_point()).round() as i32;
+            self.host_menu = Some((id, px(p.x), px(p.y)));
+        }
     }
 
     /// A `.btn`: 2-px outline, 4/6 padding, upper-case 8-px label.
@@ -683,6 +705,7 @@ impl EditorUi {
             spec.label,
             Look::lit(on, spec.color),
         );
+        self.host_menu_on_right_click(ui, &resp, id);
         if resp.hovered() {
             self.param_hint(id, spec.label);
         }
@@ -727,6 +750,7 @@ impl EditorUi {
                 label,
                 Look::lit(current == i, color),
             );
+            self.host_menu_on_right_click(ui, &r, id);
             hovered |= r.hovered();
             if r.clicked() {
                 self.set_param(host, id, id.normalize(i as f32), now);
@@ -791,6 +815,7 @@ impl EditorUi {
         );
 
         // Interaction.
+        self.host_menu_on_right_click(ui, &resp, id);
         let z = draw.px.z;
         if locked && resp.hovered() {
             self.set_hint(
@@ -806,7 +831,7 @@ impl EditorUi {
         if reset {
             self.set_param(host, id, id.default_normalized(), now);
             value = host.normalized(id);
-        } else if resp.drag_started() {
+        } else if resp.drag_started_by(PointerButton::Primary) {
             self.undo.begin(id, value);
             host.begin_edit(id);
             self.drag_value = Some((id, value));
@@ -1749,6 +1774,7 @@ impl EditorUi {
                 label,
                 Look::lit(os_index == i, theme::NEUTRAL),
             );
+            self.host_menu_on_right_click(ui, &r, ParamId::Oversampling);
             if r.hovered() {
                 self.param_hint(ParamId::Oversampling, "OVERSAMPLING");
             }
@@ -1775,6 +1801,7 @@ impl EditorUi {
             .fold(0.0, f32::max)
             + 28.0;
         let r = self.select(ui, draw, "dither", (x, y, sel_w, h), 2.0, 6.0, &dither);
+        self.host_menu_on_right_click(ui, &r, ParamId::Dither);
         if r.hovered() {
             self.param_hint(ParamId::Dither, "DITHER");
         }
@@ -1927,7 +1954,7 @@ impl EditorUi {
             self.apply_zoom(ui, host, 1.0);
             return;
         }
-        if r.drag_started()
+        if r.drag_started_by(PointerButton::Primary)
             && let Some(p) = r.interact_pointer_pos()
         {
             self.grip_start = Some((z, p.x));
@@ -2526,6 +2553,7 @@ mod tests {
         values: Vec<f32>,
         log: Vec<(&'static str, ParamId)>,
         preset: String,
+        menus: Vec<(ParamId, i32, i32)>,
     }
 
     impl ParamHost for LogHost {
@@ -2540,6 +2568,9 @@ mod tests {
         }
         fn end_edit(&mut self, id: ParamId) {
             self.log.push(("end", id));
+        }
+        fn open_host_menu(&mut self, id: ParamId, x: i32, y: i32) {
+            self.menus.push((id, x, y));
         }
         fn target_lufs(&self) -> f32 {
             -4.0
@@ -2599,6 +2630,7 @@ mod tests {
                 values: ParamId::ALL.map(ParamId::default_normalized).to_vec(),
                 log: Vec::new(),
                 preset: String::new(),
+                menus: Vec::new(),
             };
             let mut frame = 0;
             let mut run = |editor: &mut EditorUi, host: &mut LogHost, events: Vec<Event>| {
@@ -2644,6 +2676,119 @@ mod tests {
         }
     }
 
+    /// A right click on a host parameter asks for the host's menu of that parameter (#47), at
+    /// the pointer in physical pixels. It never starts a gesture or changes a value, and
+    /// controls that are not host parameters ignore it.
+    #[test]
+    fn right_click_opens_the_host_menu() {
+        const SCALE: f32 = 1.25;
+        let ctx = Context::default();
+        let mut editor = EditorUi::new(None);
+        editor.setup(&ctx);
+        let mut host = LogHost {
+            values: ParamId::ALL.map(ParamId::default_normalized).to_vec(),
+            log: Vec::new(),
+            preset: String::new(),
+            menus: Vec::new(),
+        };
+        // The release knob is locked, but still has a menu.
+        host.values[ParamId::AutoRel.index()] = 1.0;
+        let mut frame = 0;
+        let mut run = |editor: &mut EditorUi, host: &mut LogHost, events: Vec<Event>| {
+            frame += 1;
+            let mut input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(
+                    pos2(0.0, 0.0),
+                    vec2(EditorUi::BASE_SIZE.0, EditorUi::BASE_SIZE.1),
+                )),
+                time: Some(f64::from(frame) / 60.0),
+                events,
+                ..Default::default()
+            };
+            let viewport = input.viewports.entry(egui::ViewportId::ROOT).or_default();
+            viewport.native_pixels_per_point = Some(SCALE);
+            let mut output = ctx.run_ui(input, |ui| editor.ui(ui, host, &mut NoTelemetry));
+            output.textures_delta.clear();
+        };
+        let button = |pos, button, pressed| Event::PointerButton {
+            pos,
+            button,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        let right = |pos, pressed| button(pos, PointerButton::Secondary, pressed);
+        let center = |key: &str| {
+            let response = ctx.read_response(Id::unique(("rk", key)))?;
+            Some(response.rect.center())
+        };
+        let mut seen = Vec::new();
+        // TRANSPARENT CLIP shows other knobs than the other clip modes.
+        for clip_mode in [0.0, 1.0] {
+            host.values[ParamId::ClipMode.index()] = clip_mode;
+            run(&mut editor, &mut host, vec![]);
+            run(&mut editor, &mut host, vec![]);
+            let values = host.values.clone();
+            for id in ParamId::ALL {
+                let key = id.key();
+                let choice = if id == ParamId::Oversampling {
+                    "os1".to_owned()
+                } else {
+                    format!("{key}1")
+                };
+                let Some(p) = center(key).or_else(|| center(&choice)) else {
+                    continue;
+                };
+                seen.push(id);
+                run(&mut editor, &mut host, vec![Event::PointerMoved(p)]);
+                run(&mut editor, &mut host, vec![right(p, true)]);
+                assert_eq!(host.menus, [], "{key}: opens on release");
+                run(&mut editor, &mut host, vec![right(p, false)]);
+                let px = |v: f32| (v * SCALE).round() as i32;
+                assert_eq!(host.menus, [(id, px(p.x), px(p.y))], "{key}");
+                host.menus.clear();
+
+                // A right drag does nothing at all.
+                run(&mut editor, &mut host, vec![right(p, true)]);
+                for dy in [10.0, 20.0, 30.0] {
+                    let moved = Event::PointerMoved(p - vec2(0.0, dy));
+                    run(&mut editor, &mut host, vec![moved]);
+                }
+                let end = p - vec2(0.0, 30.0);
+                run(&mut editor, &mut host, vec![right(end, false)]);
+                assert_eq!(host.menus, [], "{key}: drag");
+                assert_eq!(host.log, [], "{key}: gesture");
+                assert_eq!(host.values, values, "{key}: value");
+            }
+        }
+        // BYPASS has no control in the editor.
+        let mut unseen = ParamId::ALL.to_vec();
+        unseen.retain(|id| !seen.contains(id));
+        assert_eq!(unseen, [ParamId::Bypass]);
+
+        for key in ["undo", "preset", "save", "ab-b", "copy", "learn", "grip"] {
+            let p = center(key).unwrap();
+            run(&mut editor, &mut host, vec![Event::PointerMoved(p)]);
+            run(&mut editor, &mut host, vec![right(p, true)]);
+            run(&mut editor, &mut host, vec![right(p, false)]);
+            assert_eq!(host.menus, [], "{key}");
+        }
+        assert_eq!(host.log, []);
+
+        // A right click during a drag does not open a menu.
+        let p = center(ParamId::Push.key()).unwrap();
+        let left = |pos, pressed| button(pos, PointerButton::Primary, pressed);
+        run(&mut editor, &mut host, vec![Event::PointerMoved(p)]);
+        run(&mut editor, &mut host, vec![left(p, true)]);
+        let p = p - vec2(0.0, 10.0);
+        run(&mut editor, &mut host, vec![Event::PointerMoved(p)]);
+        run(&mut editor, &mut host, vec![right(p, true)]);
+        run(&mut editor, &mut host, vec![right(p, false)]);
+        run(&mut editor, &mut host, vec![left(p, false)]);
+        assert_eq!(host.menus, []);
+        let push = ParamId::Push;
+        assert_eq!(host.log, [("begin", push), ("end", push)]);
+    }
+
     /// SAVE asks for a name (#49): typing replaces the suggestion, Enter saves, RENAME renames
     /// the loaded preset, Escape changes nothing, and Space over the scope is only text.
     #[test]
@@ -2658,6 +2803,7 @@ mod tests {
             values: ParamId::ALL.map(ParamId::default_normalized).to_vec(),
             log: Vec::new(),
             preset: String::new(),
+            menus: Vec::new(),
         };
         let mut frame = 0;
         let mut run = |editor: &mut EditorUi, host: &mut LogHost, events: Vec<Event>| {

@@ -198,6 +198,7 @@ Implemented in M4: `dsp::dither`.
 ### Framework
 
 - [nice-plug](https://codeberg.org/RustAudio/nice-plug) 0.4.2 from crates.io, the maintained fork of nih-plug. nih-plug has been in maintenance mode since May 2026. nice-plug uses the MIT-licensed `vst3` bindings, so GPL is no longer forced on VST3 builds.
+- `nice-plug` and `nice-plug-core` are vendored in `vendor/` with one small patch (#47, `[patch.crates-io]`; see `vendor/README.md`): `ParamSetter::open_context_menu` opens the host's own parameter menu through `IComponentHandler3` (VST3) or `clap.context-menu` (CLAP).
 - Features: `vst3`, `editor`, `assert_process_allocs`, `unsafe_flush_denormals`.
 - GUI: `nice-plug-egui` 0.6 with egui 0.37 pinned. The pixel-art look is drawn into small RGBA buffers at art resolution and shown as nearest-neighbour textures. Text uses Silkscreen at multiples of 8 px. A software-rendered GUI is the fallback if text isn't crisp.
 - Toolchain pinned to 1.98.0 with `rust-toolchain.toml`. A weekly CI job builds on current stable.
@@ -211,6 +212,7 @@ crates/ui       rozkurwiator-ui    egui widgets, pixel buffers, hint line, undo 
 crates/plugin   rozkurwiator       nice-plug glue, params, persisted state, telemetry, CLAP/VST3 export
 crates/cli      rozkurwiator-cli   `rk3k process|analyze|gen|bench` on WAV files (hound, clap); `ebur128` is a test reference in `dsp`
 xtask                              nice_plug_xtask bundling
+vendor                             patched nice-plug and nice-plug-core, not workspace members
 tools/filters                      offline filter design scripts and generated coefficients
 ```
 
@@ -220,6 +222,7 @@ tools/filters                      offline filter design scripts and generated c
 - Host bypass is a separate parameter from Matched Bypass.
 - `#[persist]` holds A/B slots, target, zoom, window size and last preset name. The audio thread never locks these.
 - User presets are JSON files in the user data dir (`directories` crate), loaded with `ParamSetter` gestures. SAVE opens a box with a name field (#49): it saves under that name, replaces a user preset that already has it, or renames the loaded one. Names are printable ASCII, at most 24 characters (the pixel font has no Polish letters, so they lose their accents); factory names are reserved. Factory presets are compiled in.
+- Right click on a knob, switch or choice that is a host parameter opens the host's menu for it (#47; FL Studio: "Create automation clip"), and never edits the value. Nothing happens in hosts without such a menu. The host may run a nested event loop while the menu is open, so the request leaves the egui frame first: editor → background thread → host's main thread. The position is in physical pixels from the top left of the editor window.
 - Undo/redo lives in the GUI: begin/end gestures record `{id, before, after}`, merging consecutive tweaks. Preset loads and A/B switches record one snapshot.
 - Real-time safety: `assert_no_alloc` in debug builds and in `dsp` tests; denormal guards in feedback paths; f32 audio path, f64 for loudness sums, K-weighting and slow envelopes; SIMD through the `wide` crate with runtime AVX2 dispatch.
 

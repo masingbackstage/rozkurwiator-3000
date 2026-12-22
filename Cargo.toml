@@ -1,6 +1,7 @@
 [workspace]
 resolver = "3"
 members = ["crates/dsp", "crates/ui", "crates/plugin", "crates/cli", "xtask"]
+exclude = ["vendor"]
 
 [workspace.package]
 version = "0.1.0"
@@ -45,6 +46,11 @@ assert_no_alloc = { version = "=1.1.2", default-features = false, features = [
 # Test references: spectra of filter responses, and the libebur128 port for meter conformance.
 rustfft = "=6.4.1"
 ebur128 = "=0.1.11"
+
+# nice-plug 0.4.2 plus the host's parameter context menu, see vendor/README.md.
+[patch.crates-io]
+nice-plug = { path = "vendor/nice-plug" }
+nice-plug-core = { path = "vendor/nice-plug-core" }
 
 [profile.release]
 lto = "thin"
