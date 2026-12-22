@@ -233,7 +233,7 @@ impl Default for EngineParams {
             sat_on: true,
             sat_amount: 30.0,
             sat_tilt_db: 2.0,
-            sat_character: 20.0,
+            sat_character: 50.0,
             sat_mix: 100.0,
             sat_side_db: 0.0,
             mid_side: false,

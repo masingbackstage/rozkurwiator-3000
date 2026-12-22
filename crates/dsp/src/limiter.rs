@@ -11,7 +11,7 @@
 //!                                                             │   (two lanes, crossfaded)   │
 //!                                                             └─► guard T/p (delay Lmax−1) ─┤
 //! x ─► audio delay D = Lmax + detector latency ─────────────────────────────────► × gain ◄─┘
-//! lane: r = min(1, T/p) ─► min-hold over L ─► release (F/S, LF hold) ─► 3 boxes, total L
+//! lane: r = min(1, T/p) ─► min-hold over L ─► release (auto/manual, LF hold) ─► 3 boxes, total L
 //! ```
 //!
 //! - **Detector.** Sample peak, or with `true_peak` the sample plus the interpolated peak of
@@ -36,14 +36,20 @@
 //!   (`Lmax − L`), so the gain still lands on the right sample. A change pre-rolls a second
 //!   lane from the stored peak history and crossfades to it over [`LOOKAHEAD_XFADE_MS`]; a
 //!   convex mix of two safe gains is safe.
-//! - **Release.** Manual: one-pole in the log domain with the user's time τ. Auto:
-//!   `G = min(h, F, S)`; F has instant attack and releases in `max(0.75·τ, 5 ms)`; S attacks
-//!   in 80 ms and releases in `min(4τ, 2 s)`. After a short transient S has barely moved, so
-//!   the gain recovers with F (a little faster than manual); on sustained limiting S has come
-//!   down to the program's reduction and holds the gain there, so recovery slows to S's
-//!   release. Recovery therefore follows the hit rather than snapping back, which keeps the
-//!   transient-to-sustain ratio of drums (an earlier `max(F, S)` returned to S right after
-//!   each hit and cost 1.2–1.4 dB of it at 2 dB average reduction).
+//! - **Release.** One envelope in the log domain with instant attack. Manual: a one-pole
+//!   release with the user's time τ. Auto (program-dependent, #14): the release time follows
+//!   the *gain-reduction density* `d`, a one-pole average ([`DENSITY_MS`]) of the duty cycle
+//!   of the demand: the deepest required reduction of the last [`DENSITY_HOLD_MS`] (so the
+//!   gaps between bass peaks do not count as silence), weighted by depth up to 1 at
+//!   [`DENSITY_FULL_DB`]. The release time goes geometrically from `τ_fast = 0.75τ` (at least
+//!   5 ms) at `d ≤ 0.35` to `τ_slow = 4τ` (at most 1 s) at `d ≥ 0.85` (smoothstep in between):
+//!   isolated hits and shallow limiting recover fast, deep sustained limiting recovers slowly
+//!   and does not pump. Every bit of held reduction costs loudness that Learn buys back with
+//!   Push, so the slow end is reserved for deep, continuous limiting (PLAN §4).
+//!   The Release knob therefore scales both ends (60 ms / 320 ms at the default 80 ms). The
+//!   density decays during idle stretches too (applied lazily when the envelope wakes up).
+//!   The slow release on dense material keeps the reduction on the sustain as well as the
+//!   transient, which is what preserves the transient-to-sustain ratio of drums.
 //! - **LF hold.** An onset is the first sample at which the hold constrains the gain (within
 //!   [`CONTACT_TOLERANCE_DB`]) after at least one sample where it did not. If the interval
 //!   since the previous onset is below 30 ms, the gain may not rise for `1.25 · interval`
@@ -80,13 +86,32 @@ pub const TP_MARGIN_DB: f32 = 0.03;
 pub const TP_SAFETY_MARGIN_DB: f32 = 0.005;
 /// Release of the TP safety stage, ms (manual release, LF hold on).
 pub const TP_SAFETY_RELEASE_MS: f32 = 20.0;
-/// Release of the fast envelope F in auto release, as a multiple of the release time τ
-/// (at least 5 ms).
-pub const FAST_RELEASE_FACTOR: f32 = 0.75;
-/// Attack of the slow envelope S in auto release, ms.
-pub const SLOW_ATTACK_MS: f32 = 80.0;
-/// Release of S in auto release, as a multiple of τ (at most 2 s).
-pub const SLOW_RELEASE_FACTOR: f32 = 4.0;
+/// Auto release after isolated peaks and under light limiting (density 0), as a multiple of
+/// the Release knob τ. Faster than manual, but not so fast that a hit's reduction is gone
+/// before its sustain (punch, PLAN §4).
+pub const AUTO_FAST_FACTOR: f32 = 0.75;
+/// Shortest auto release, ms.
+pub const AUTO_FAST_MIN_MS: f32 = 5.0;
+/// Auto release under dense limiting (density 1), as a multiple of τ.
+pub const AUTO_SLOW_FACTOR: f32 = 4.0;
+/// Longest auto release, ms. Held reduction costs loudness that Learn then buys back with
+/// Push (and so with clipping), so the slow end stays short.
+pub const AUTO_SLOW_MAX_MS: f32 = 1000.0;
+/// Time constant of the gain-reduction density (a one-pole average of the duty cycle), ms.
+pub const DENSITY_MS: f32 = 400.0;
+/// Gain-reduction demand counts for this long after it happened, ms (bridges the gaps
+/// between bass peaks, so a sustained low note reads as continuous limiting).
+pub const DENSITY_HOLD_MS: f32 = 30.0;
+/// Demand of this much gain reduction or more counts fully towards the density, dB; less
+/// counts proportionally. Limiting of a few dB (what the limiter does next to the clipper,
+/// up to about 3 dB on average with BALANCE handing it work) therefore stays near the fast
+/// end: it barely distorts with a fast release, and a slow one would only cost loudness.
+pub const DENSITY_FULL_DB: f32 = 7.0;
+/// Density up to which auto release stays at its fast time (smoothstep up to
+/// [`DENSITY_HIGH`], geometric in time).
+pub const DENSITY_LOW: f32 = 0.35;
+/// Density from which auto release is at its slow time.
+pub const DENSITY_HIGH: f32 = 0.85;
 /// LF hold engages when gain-reduction onsets are closer than this, ms.
 pub const LF_HOLD_MAX_INTERVAL_MS: f32 = 30.0;
 /// LF hold length as a multiple of the onset interval.
@@ -152,33 +177,55 @@ impl LimiterParams {
 #[derive(Debug, Clone, Copy)]
 struct Coefs {
     auto: bool,
-    /// Release of F (auto) or of the single envelope (manual), per-sample pole.
-    fast_rel: f32,
-    slow_att: f32,
-    slow_rel: f32,
+    /// Manual release, per-sample pole.
+    release: f32,
+    /// Auto: release rate at density 0, `1 / (τ_fast · fs)`.
+    rate_fast: f32,
+    /// Auto: release rate at density 1, `1 / (τ_slow · fs)`.
+    rate_slow: f32,
+    /// Auto: `ln(τ_slow / τ_fast)`.
+    ln_ratio: f32,
+    /// Density one-pole: `1 − pole` and `ln(pole)` (for the decay over idle stretches).
+    density_coef: f32,
+    density_ln_pole: f32,
+    /// Density hold, samples.
+    density_hold: u32,
+    /// Maps a demand in ln gain to its duty weight.
+    density_scale: f32,
+    /// Density range of the fast-to-slow transition: start and `1 / width`.
+    density_low: f32,
+    density_inv_span: f32,
     lf_hold: bool,
     hold_max_interval: u32,
     hold_cap: u32,
     contact_tol: f32,
 }
 
-/// Log-domain release envelope with LF hold, for one lane and channel.
+/// Log-domain release envelope with LF hold and program-dependent auto release, for one
+/// lane and channel.
 #[derive(Debug, Clone, Copy)]
 struct Env {
     /// Output of the release stage, ln gain (≤ 0).
     g_ln: f32,
     /// Same, linear.
     g: f32,
-    /// Fast envelope (manual: the only one), ln gain.
+    /// Release envelope, ln gain.
     f_ln: f32,
-    /// Slow envelope, ln gain.
-    s_ln: f32,
     /// Samples left in the LF hold.
     hold_left: u32,
     /// Samples since the last onset.
     age: u32,
     /// The hold constrained the gain on the previous sample.
     contact: bool,
+    /// Auto release: gain-reduction density, `0..=1`.
+    density: f32,
+    /// Auto release: deepest demand (ln gain) of the last [`DENSITY_HOLD_MS`], and samples
+    /// left before it expires.
+    demand_ln: f32,
+    demand_left: u32,
+    /// Samples spent on the idle path (density decay applied lazily on the next active
+    /// sample).
+    idle: u32,
 }
 
 impl Env {
@@ -186,10 +233,13 @@ impl Env {
         g_ln: 0.0,
         g: 1.0,
         f_ln: 0.0,
-        s_ln: 0.0,
         hold_left: 0,
         age: u32::MAX,
         contact: false,
+        density: 0.0,
+        demand_ln: 0.0,
+        demand_left: 0,
+        idle: 0,
     };
 
     /// One sample: `h` is the min-held required gain. Returns a gain `≤ h`.
@@ -210,35 +260,78 @@ impl Env {
         let holding = self.hold_left > 0;
         self.hold_left = self.hold_left.saturating_sub(1);
 
-        if h >= 1.0 && self.g_ln == 0.0 && self.f_ln == 0.0 && self.s_ln == 0.0 {
+        if h >= 1.0 && self.g_ln == 0.0 && self.f_ln == 0.0 {
             // Idle: nothing to release, nothing to limit.
+            self.idle = self.idle.saturating_add(1);
             return 1.0;
         }
         let h_ln = if h >= 1.0 { 0.0 } else { h.ln() };
-        // Fast envelope: instant attack, release toward h unless held.
         if h_ln <= self.f_ln {
+            // Instant attack.
             self.f_ln = h_ln;
-        } else if !holding {
-            self.f_ln = snap(h_ln + (self.f_ln - h_ln) * k.fast_rel);
         }
-        let mut g_ln = if k.auto {
-            let a = if h_ln < self.s_ln {
-                k.slow_att
+        if k.auto {
+            self.track_density(h_ln, k);
+        }
+        if h_ln > self.f_ln && !holding {
+            let release = if k.auto {
+                self.auto_release(k)
             } else {
-                k.slow_rel
+                k.release
             };
-            self.s_ln = snap(h_ln + (self.s_ln - h_ln) * a);
-            self.f_ln.min(self.s_ln)
-        } else {
-            self.f_ln
-        };
-        g_ln = g_ln.min(h_ln);
+            self.f_ln = snap(h_ln + (self.f_ln - h_ln) * release);
+        }
+        let mut g_ln = self.f_ln.min(h_ln);
         if holding {
             g_ln = g_ln.min(self.g_ln);
         }
         self.g_ln = g_ln;
         self.g = if g_ln == 0.0 { 1.0 } else { g_ln.exp().min(h) };
         self.g
+    }
+
+    /// Auto release: updates the gain-reduction density with demand `h_ln`.
+    #[inline]
+    fn track_density(&mut self, h_ln: f32, k: &Coefs) {
+        if self.idle > 0 {
+            // Catch up on the decay of the idle stretch (demand was 0 throughout).
+            self.density *= (self.idle as f32 * k.density_ln_pole).exp();
+            self.demand_left = self.demand_left.saturating_sub(self.idle);
+            if self.demand_left == 0 {
+                self.demand_ln = 0.0;
+            }
+            self.idle = 0;
+        }
+        // Deepest demand over the hold, as a peak hold that drops to the current demand when
+        // it expires.
+        if h_ln <= self.demand_ln {
+            self.demand_ln = h_ln;
+            self.demand_left = k.density_hold;
+        } else if self.demand_left > 0 {
+            self.demand_left -= 1;
+        } else {
+            self.demand_ln = h_ln;
+        }
+        let duty = (self.demand_ln * k.density_scale).min(1.0);
+        self.density += (duty - self.density) * k.density_coef;
+    }
+
+    /// Auto release: the release pole for the current density.
+    #[inline]
+    fn auto_release(&self, k: &Coefs) -> f32 {
+        // Release time from fast (τ_fast) to slow (τ_slow) as the density goes from
+        // DENSITY_LOW to DENSITY_HIGH: smoothstep, geometric in time.
+        let x = (self.density - k.density_low) * k.density_inv_span;
+        let rate = if x <= 0.0 {
+            k.rate_fast
+        } else if x >= 1.0 {
+            k.rate_slow
+        } else {
+            let m = x * x * (3.0 - 2.0 * x);
+            k.rate_fast * (-m * k.ln_ratio).exp()
+        };
+        // e^(−rate) to second order: rate ≤ 1/240 at 48 kHz, so the error is below 1.2e-8.
+        1.0 - rate * (1.0 - 0.5 * rate)
     }
 }
 
@@ -532,9 +625,16 @@ impl Limiter {
             params,
             coefs: Coefs {
                 auto: false,
-                fast_rel: 0.0,
-                slow_att: 0.0,
-                slow_rel: 0.0,
+                release: 0.0,
+                rate_fast: 0.0,
+                rate_slow: 0.0,
+                ln_ratio: 0.0,
+                density_coef: 0.0,
+                density_ln_pole: 0.0,
+                density_hold: 0,
+                density_scale: 0.0,
+                density_low: 0.0,
+                density_inv_span: 0.0,
                 lf_hold: true,
                 hold_max_interval: 0,
                 hold_cap: 0,
@@ -569,16 +669,22 @@ impl Limiter {
         } else {
             (p.release_ms.max(1.0), p.auto_release)
         };
-        let fast_ms = if auto {
-            (FAST_RELEASE_FACTOR * release_ms).max(5.0)
-        } else {
-            release_ms
-        };
+        let fast_ms = (AUTO_FAST_FACTOR * release_ms).max(AUTO_FAST_MIN_MS);
+        let slow_ms = (AUTO_SLOW_FACTOR * release_ms)
+            .min(AUTO_SLOW_MAX_MS)
+            .max(fast_ms);
         self.coefs = Coefs {
             auto,
-            fast_rel: pole(fast_ms, sr),
-            slow_att: pole(SLOW_ATTACK_MS, sr),
-            slow_rel: pole((SLOW_RELEASE_FACTOR * release_ms).min(2000.0), sr),
+            release: pole(release_ms, sr),
+            rate_fast: 1.0 / (fast_ms * 0.001 * sr),
+            rate_slow: 1.0 / (slow_ms * 0.001 * sr),
+            ln_ratio: (slow_ms / fast_ms).ln(),
+            density_coef: 1.0 - pole(DENSITY_MS, sr),
+            density_ln_pole: -1.0 / (DENSITY_MS * 0.001 * sr),
+            density_hold: (DENSITY_HOLD_MS * 0.001 * sr) as u32,
+            density_scale: -20.0 / (DENSITY_FULL_DB * std::f32::consts::LN_10),
+            density_low: DENSITY_LOW,
+            density_inv_span: 1.0 / (DENSITY_HIGH - DENSITY_LOW),
             lf_hold: p.lf_hold,
             hold_max_interval: (LF_HOLD_MAX_INTERVAL_MS * 0.001 * sr) as u32,
             hold_cap: (LF_HOLD_CAP_MS * 0.001 * sr) as u32,
@@ -860,9 +966,16 @@ mod tests {
             lane.configure(len);
             let k = Coefs {
                 auto: false,
-                fast_rel: 0.0,
-                slow_att: 0.0,
-                slow_rel: 0.0,
+                release: 0.0,
+                rate_fast: 0.0,
+                rate_slow: 0.0,
+                ln_ratio: 0.0,
+                density_coef: 0.0,
+                density_ln_pole: 0.0,
+                density_hold: 0,
+                density_scale: 0.0,
+                density_low: 0.0,
+                density_inv_span: 0.0,
                 lf_hold: false,
                 hold_max_interval: 0,
                 hold_cap: 0,
