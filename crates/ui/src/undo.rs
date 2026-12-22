@@ -239,8 +239,8 @@ mod tests {
     fn monitoring_switches_are_not_recorded() {
         let mut h = UndoHistory::new();
         h.record_param(ParamId::Delta, 0.0, 1.0, 1.0);
-        h.begin(ParamId::MatchedBypass, 0.0);
-        h.end(ParamId::MatchedBypass, 1.0, 1.0);
+        h.begin(ParamId::Compare, 0.0);
+        h.end(ParamId::Compare, 1.0, 1.0);
         assert!(!h.can_undo());
     }
 

@@ -11,7 +11,7 @@
 //! env± = hold + box lookahead envelope of ±ride (1 ms)                      │
 //! c±   = clamp(min(T − 1.06·env±, c±_sym), T/4, T)                          │
 //! e    = c·g(b / c)     (g = f − identity: the clip's residual, ADAA1)      ┘
-//! y1   = x_aligned + HP5Hz(↓e)  ─►  trim  ─►  out
+//! y1   = x_aligned + ↓e − DC(↓e)  ─►  trim  ─►  out
 //! ```
 //!
 //! Quiet highs `H` ride over the clipper inside a budget `r`; the body `b` is clipped at a
@@ -32,8 +32,12 @@
 //! - The envelope runs at the oversampled rate, so it covers the ride exactly at every
 //!   oversampled sample. Ride, body and thresholds share one delay of [`ENV_MS`].
 //! - SYMMETRY gives separate positive and negative thresholds; the curve is
-//!   `c₊·f(b/c₊)` for `b ≥ 0` and `c₋·f(b/c₋)` below. DC is removed from the error only
-//!   (first-order high-pass at [`DC_BLOCK_HZ`]).
+//!   `c₊·f(b/c₊)` for `b ≥ 0` and `c₋·f(b/c₋)` below. Asymmetric clipping puts DC into the
+//!   error; it is removed from the error only, and only while SYMMETRY ≠ 0 (#21): the DC
+//!   estimate is the error through two one-pole low-passes at [`DC_BLOCK_HZ`] (≈ 0.6 s
+//!   average), faded in and out over [`DC_FADE_MS`]. Symmetric clipping is never
+//!   high-passed, so a clipped bass note keeps flat tops. (A 5 Hz high-pass used to let
+//!   the error decay within each half-wave and tilt the plateau.)
 //! - SHAPE selects σ ([`shape::sigma_for_shape`]) and a set of [`ShapeTables`]. A change
 //!   rebuilds the tables into a spare slot and crossfades the error over [`SHAPE_FADE_MS`].
 //!   By default `set_params` rebuilds on the calling thread when σ moves by more than
@@ -83,8 +87,12 @@ pub const ENV_MARGIN: f64 = 1.06;
 pub const MIN_THRESHOLD: f64 = 0.25;
 /// SYMMETRY ±100% lowers one side's threshold by this much, dB.
 pub const SYMMETRY_DB: f64 = 6.0;
-/// Corner of the high-pass that removes DC from the clip error, Hz.
-pub const DC_BLOCK_HZ: f64 = 5.0;
+/// Corner of each of the two one-pole low-passes that estimate the clip error's DC, Hz. Low
+/// enough that a 20 Hz half-wave's plateau moves by < 0.01 dB, high enough that the DC of
+/// asymmetric clipping is below -60 dBFS after 2 s.
+pub const DC_BLOCK_HZ: f64 = 0.5;
+/// Fade of the DC removal when SYMMETRY leaves or reaches 0, ms.
+pub const DC_FADE_MS: f64 = 50.0;
 /// The trim's target sits this far below the ceiling, dB.
 pub const TRIM_MARGIN_DB: f32 = 0.0001;
 /// Crossfade between shape tables, ms.
@@ -562,6 +570,17 @@ impl OsPath {
     }
 }
 
+/// DC removal settings for [`Channel::process`].
+#[derive(Debug, Clone, Copy)]
+struct DcBlock {
+    /// One-pole coefficient of the DC estimate.
+    a: f64,
+    /// Weight the estimate is subtracted with: 1 while SYMMETRY ≠ 0, else 0.
+    target: f64,
+    /// Weight change per sample.
+    step: f64,
+}
+
 /// One channel of the clipper (without the trim).
 #[derive(Debug, Clone)]
 struct Channel {
@@ -576,9 +595,10 @@ struct Channel {
     high: Vec<f32>,
     err: Vec<f32>,
     os: OsPath,
-    /// DC blocker on the decimated error.
-    hp_x1: f64,
-    hp_y1: f64,
+    /// DC estimate of the decimated error (two one-pole low-passes) and the weight it is
+    /// subtracted with.
+    dc: [f64; 2],
+    dc_w: f64,
     ride_on: bool,
 }
 
@@ -600,8 +620,8 @@ impl Channel {
             high: vec![0.0; max_block],
             err: vec![0.0; max_block],
             os: OsPath::new(max_os),
-            hp_x1: 0.0,
-            hp_y1: 0.0,
+            dc: [0.0; 2],
+            dc_w: 0.0,
             ride_on: false,
         }
     }
@@ -623,8 +643,7 @@ impl Channel {
         self.os_x.reset();
         self.os_h.reset();
         self.os.reset();
-        self.hp_x1 = 0.0;
-        self.hp_y1 = 0.0;
+        self.dc = [0.0; 2];
     }
 
     fn reset(&mut self) {
@@ -649,7 +668,7 @@ impl Channel {
         factor: u32,
         d: &Derived,
         fade: Fade,
-        hp_r: f64,
+        dc: DcBlock,
         rt: &RideTable,
         weights: &[f32],
     ) {
@@ -679,9 +698,16 @@ impl Channel {
 
         for ((s, &e), &w) in x.iter_mut().zip(&self.err[..n]).zip(weights) {
             let e = f64::from(e);
-            let y = hp_r * (self.hp_y1 + e - self.hp_x1);
-            self.hp_x1 = e;
-            self.hp_y1 = flush_denormal_f64(y);
+            self.dc[0] = flush_denormal_f64(self.dc[0] + dc.a * (e - self.dc[0]));
+            self.dc[1] = flush_denormal_f64(self.dc[1] + dc.a * (self.dc[0] - self.dc[1]));
+            if self.dc_w != dc.target {
+                self.dc_w = if self.dc_w < dc.target {
+                    (self.dc_w + dc.step).min(dc.target)
+                } else {
+                    (self.dc_w - dc.step).max(dc.target)
+                };
+            }
+            let y = e - self.dc_w * self.dc[1];
             let d = self.dry.process(*s);
             *s = if w == 1.0 {
                 d + y as f32
@@ -735,7 +761,9 @@ pub struct DetailClipper {
     /// Tables are built by the caller ([`DetailClipper::set_external_tables`]).
     external_tables: bool,
     wanted_sigma: f64,
-    hp_r: f64,
+    /// One-pole coefficient of the DC estimate and the DC weight's change per sample.
+    dc_a: f64,
+    dc_step: f64,
     latency: usize,
     gr_db: f32,
 }
@@ -789,7 +817,8 @@ impl DetailClipper {
             weights: vec![0.0; max_block],
             external_tables: false,
             wanted_sigma: sigma,
-            hp_r: (-2.0 * std::f64::consts::PI * DC_BLOCK_HZ / f64::from(sample_rate)).exp(),
+            dc_a: 1.0 - (-2.0 * std::f64::consts::PI * DC_BLOCK_HZ / f64::from(sample_rate)).exp(),
+            dc_step: 1.0 / (DC_FADE_MS * 1e-3 * f64::from(sample_rate)),
             latency,
             gr_db: 0.0,
         };
@@ -1038,6 +1067,20 @@ impl DetailClipper {
         // inside it) or while warming up.
         let on = self.running || self.weights[..n].iter().any(|&w| w > 0.0);
         self.start_pending_fade();
+        let dc = DcBlock {
+            a: self.dc_a,
+            target: if self.params.symmetry != 0.0 {
+                1.0
+            } else {
+                0.0
+            },
+            step: self.dc_step,
+        };
+        if self.fresh {
+            for ch in &mut self.channels {
+                ch.dc_w = dc.target;
+            }
+        }
         self.fresh = false;
 
         let os_len = (n * self.factor as usize) as f64;
@@ -1068,7 +1111,7 @@ impl DetailClipper {
                     self.factor,
                     &self.derived,
                     fade,
-                    self.hp_r,
+                    dc,
                     &self.ride_table,
                     weights,
                 );

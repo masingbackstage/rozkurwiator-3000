@@ -15,6 +15,11 @@ pub struct Rendered {
     pub clip_gr_max_db: f32,
     /// Largest limiter gain reduction of any block, dB.
     pub lim_gr_max_db: f32,
+    /// Clipper gain reduction averaged over the render (each block's maximum, weighted by
+    /// its length), dB.
+    pub clip_gr_mean_db: f32,
+    /// Limiter gain reduction averaged like [`Rendered::clip_gr_mean_db`], dB.
+    pub lim_gr_mean_db: f32,
     /// Largest TP-safety gain reduction of any block, dB.
     pub safety_gr_max_db: f32,
     /// Samples the final clamp changed (should be 0).
@@ -54,14 +59,18 @@ pub fn render_with(
     l.resize(frames + latency, 0.0);
     r.resize(frames + latency, 0.0);
     let (mut clip, mut lim, mut safety, mut clamps) = (0.0f32, 0.0f32, 0.0f32, 0u64);
+    let (mut clip_sum, mut lim_sum) = (0.0f64, 0.0f64);
     for (cl, cr) in l.chunks_mut(block.max(1)).zip(r.chunks_mut(block.max(1))) {
         engine.process(cl, cr, params);
         let m = engine.meter();
+        clip_sum += f64::from(m.clip_gr_db) * cl.len() as f64;
+        lim_sum += f64::from(m.lim_gr_db) * cl.len() as f64;
         clip = clip.max(m.clip_gr_db);
         lim = lim.max(m.lim_gr_db);
         safety = safety.max(m.safety_gr_db);
         clamps += u64::from(m.clamp_count);
     }
+    let total = l.len().max(1) as f64;
     l.drain(..latency);
     r.drain(..latency);
     Rendered {
@@ -71,6 +80,8 @@ pub fn render_with(
         oversampling: engine.effective_oversampling(params),
         clip_gr_max_db: clip,
         lim_gr_max_db: lim,
+        clip_gr_mean_db: (clip_sum / total) as f32,
+        lim_gr_mean_db: (lim_sum / total) as f32,
         safety_gr_max_db: safety,
         clamp_count: clamps,
     }

@@ -14,7 +14,7 @@
 
 use crate::engine::Engine;
 use crate::loudness::LoudnessMeter;
-use crate::params::{DitherMode, EngineParams};
+use crate::params::{Compare, DeltaSolo, DitherMode, EngineParams};
 
 /// Lowest Push Learn sets, dB.
 pub const PUSH_MIN_DB: f32 = 0.0;
@@ -117,7 +117,8 @@ pub fn learn_push(
     let target = f64::from(target_lufs);
     let base = EngineParams {
         delta: false,
-        matched_bypass: false,
+        delta_solo: DeltaSolo::All,
+        compare: Compare::Off,
         bypass: false,
         dither: DitherMode::Off,
         ..*params

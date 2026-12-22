@@ -75,6 +75,83 @@ pub enum DitherMode {
     Shaped16,
 }
 
+/// COMPARE (#11): a loudness-fair A/B against the dry input.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Compare {
+    /// Normal operation: the full wet signal.
+    #[default]
+    Off,
+    /// The wet signal turned down to the dry loudness (never boosted). The match gain is
+    /// frozen when the comparison starts.
+    Wet,
+    /// The latency-aligned dry input at unity.
+    Dry,
+}
+
+impl Compare {
+    /// From a choice index (0 Off, 1 Wet, 2 Dry); anything else is Off.
+    pub fn from_index(index: usize) -> Self {
+        match index {
+            1 => Compare::Wet,
+            2 => Compare::Dry,
+            _ => Compare::Off,
+        }
+    }
+}
+
+/// DELTA SOLO (#13): which module's work delta plays.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DeltaSolo {
+    /// Everything the modules do (saturation, clipper and limiter together).
+    #[default]
+    All,
+    /// Saturation only: its output minus its time-aligned input.
+    Sat,
+    /// The detail clipper (with its trim) only.
+    Clip,
+    /// The limiter only.
+    Lim,
+}
+
+impl DeltaSolo {
+    /// From a choice index (0 All, 1 Sat, 2 Clip, 3 Lim); anything else is All.
+    pub fn from_index(index: usize) -> Self {
+        match index {
+            1 => DeltaSolo::Sat,
+            2 => DeltaSolo::Clip,
+            3 => DeltaSolo::Lim,
+            _ => DeltaSolo::All,
+        }
+    }
+}
+
+/// Largest clipper threshold offset above the ceiling that BALANCE can set, dB.
+pub const MAX_CLIP_OFFSET_DB: f32 = 6.0;
+
+/// The clipper threshold's offset above the ceiling, dB, for a Push and BALANCE (#15).
+///
+/// `o = min((1 − balance) · Push, MAX_CLIP_OFFSET_DB)`: BALANCE is the share of Push the
+/// clipper takes. At 100% the clipper sits at the ceiling and does all the work; lower, it
+/// sits higher and the limiter brings the rest down, and both work harder as Push rises.
+pub fn clip_offset_db(push_db: f32, balance: f32) -> f32 {
+    let share = 1.0 - (balance / 100.0).clamp(0.0, 1.0);
+    let push = if push_db.is_finite() {
+        push_db.max(0.0)
+    } else {
+        0.0
+    };
+    (share * push).min(MAX_CLIP_OFFSET_DB)
+}
+
+/// Default BALANCE, percent. Tuned so that, with the Default preset learned to −4 LUFS, the
+/// limiter averages about 1–2 dB of gain reduction on dense material (pink noise 1.3 dB,
+/// drum and bass 2.0 dB, kick and bass 1.0 dB) while the clipper does the rest.
+pub const DEFAULT_BALANCE: f32 = 93.0;
+
+/// BALANCE for settings saved before BALANCE existed (host state, A/B slots, user presets):
+/// the clipper sat at the ceiling, which is BALANCE 100 %.
+pub const LEGACY_BALANCE: f32 = 100.0;
+
 /// Every audio-relevant parameter, in plain units.
 ///
 /// `Default` matches the defaults in `design/ui-mockup.html`.
@@ -82,12 +159,14 @@ pub enum DitherMode {
 pub struct EngineParams {
     /// Input gain into the chain, dB, `0..=24`.
     pub push_db: f32,
-    /// Output ceiling, dBFS (dBTP with `true_peak`), `-3..=0`. Also the clipper threshold.
+    /// Output ceiling, dBFS (dBTP with `true_peak`), `-3..=0`. The clipper threshold sits
+    /// [`clip_offset_db`] above it.
     pub ceiling_db: f32,
     /// Output trim after the limiter, dB, `-12..=0`.
     pub out_trim_db: f32,
 
-    /// Saturation module on.
+    /// Saturation stage on. Diagnostic only (CLI `--no-sat`, tests): the plugin has no module
+    /// switches and always runs the whole chain. Off, the stage still delays by its latency.
     pub sat_on: bool,
     /// Saturation drive, percent, `0..=100`.
     pub sat_amount: f32,
@@ -102,7 +181,7 @@ pub struct EngineParams {
     /// Saturate mid and side separately.
     pub mid_side: bool,
 
-    /// Detail clipper module on.
+    /// Detail clipper stage on. Diagnostic only, like [`EngineParams::sat_on`].
     pub clip_on: bool,
     /// Clip curve, percent, `0` smoothest to `100` hard clip.
     pub clip_shape: f32,
@@ -110,8 +189,12 @@ pub struct EngineParams {
     pub clip_detail: f32,
     /// Clip symmetry, percent, `-100..=100`, `0` is symmetric.
     pub clip_symmetry: f32,
+    /// BALANCE (CLIP ↔ LIM), percent, `0..=100`: the share of Push the clipper takes. See
+    /// [`clip_offset_db`].
+    pub balance: f32,
 
-    /// Limiter module on. The ceiling holds either way.
+    /// Limiter stage on. Diagnostic only, like [`EngineParams::sat_on`]; the TP safety stage
+    /// holds the ceiling either way.
     pub lim_on: bool,
     /// Limiter lookahead, ms, `0.5..=5`.
     pub lim_lookahead_ms: f32,
@@ -133,8 +216,10 @@ pub struct EngineParams {
 
     /// Output only the difference the processing makes.
     pub delta: bool,
-    /// Compare against the dry signal at matched loudness (see [`Engine::process`](crate::Engine::process)).
-    pub matched_bypass: bool,
+    /// Which module delta plays (see [`DeltaSolo`]).
+    pub delta_solo: DeltaSolo,
+    /// COMPARE: off, wet at the dry loudness, or dry (see [`Compare`]).
+    pub compare: Compare,
     /// Host bypass: output the dry signal, delayed by the reported latency.
     pub bypass: bool,
 }
@@ -156,6 +241,7 @@ impl Default for EngineParams {
             clip_shape: 75.0,
             clip_detail: 100.0,
             clip_symmetry: 0.0,
+            balance: DEFAULT_BALANCE,
             lim_on: true,
             lim_lookahead_ms: 1.5,
             lim_release_ms: 80.0,
@@ -166,7 +252,8 @@ impl Default for EngineParams {
             offline16: true,
             dither: DitherMode::Off,
             delta: false,
-            matched_bypass: false,
+            delta_solo: DeltaSolo::All,
+            compare: Compare::Off,
             bypass: false,
         }
     }
@@ -190,5 +277,15 @@ mod tests {
         assert_eq!(X1.effective_factor(48_000.0, true), 16);
         assert_eq!(X4.effective_factor(96_000.0, true), 8);
         assert_eq!(X8.effective_factor(384_000.0, false), 1);
+    }
+
+    #[test]
+    fn clip_offset_follows_push_and_balance() {
+        assert_eq!(clip_offset_db(14.0, 100.0), 0.0);
+        assert!((clip_offset_db(14.0, 70.0) - 4.2).abs() < 1e-5);
+        assert_eq!(clip_offset_db(30.0, 0.0), MAX_CLIP_OFFSET_DB);
+        assert_eq!(clip_offset_db(-3.0, 50.0), 0.0);
+        assert_eq!(clip_offset_db(f32::NAN, 50.0), 0.0);
+        assert_eq!(clip_offset_db(10.0, 150.0), 0.0);
     }
 }

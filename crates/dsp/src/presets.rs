@@ -5,7 +5,7 @@
 //! index (oversampling 1x/2x/4x/8x, dither Off/24-bit/16-bit TPDF/16-bit shaped). Parameters a
 //! preset does not list load at their defaults.
 
-use crate::params::{DitherMode, EngineParams, Oversampling};
+use crate::params::{Compare, DeltaSolo, DitherMode, EngineParams, Oversampling};
 
 /// A compiled-in preset.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -41,6 +41,7 @@ pub const FACTORY: &[FactoryPreset] = &[
         target_lufs: -3.0,
         values: &[
             ("push", 17.0),
+            ("balance", 100.0),
             ("sat_amt", 45.0),
             ("clip_shape", 90.0),
             ("clip_detail", 85.0),
@@ -52,6 +53,7 @@ pub const FACTORY: &[FactoryPreset] = &[
         target_lufs: -6.0,
         values: &[
             ("push", 10.0),
+            ("balance", 80.0),
             ("sat_amt", 15.0),
             ("sat_tilt", 3.0),
             ("clip_shape", 55.0),
@@ -87,6 +89,7 @@ pub const FACTORY: &[FactoryPreset] = &[
         target_lufs: -9.0,
         values: &[
             ("push", 6.0),
+            ("balance", 85.0),
             ("sat_amt", 10.0),
             ("clip_shape", 40.0),
             ("clip_detail", 100.0),
@@ -117,8 +120,9 @@ pub fn find(name: &str) -> Option<&'static FactoryPreset> {
 }
 
 impl EngineParams {
-    /// Sets one parameter from its plain value. Returns `false` for an unknown key. Toggles
-    /// are on at `≥ 0.5`; choices take the index.
+    /// Sets one parameter from its plain value. Returns `false` for an unknown key (including
+    /// the retired module switches `sat_on`, `clip_on` and `lim_on`). Toggles are on at
+    /// `≥ 0.5`; choices take the index.
     pub fn set_plain(&mut self, key: &str, value: f32) -> bool {
         let on = value >= 0.5;
         let index = value.round().max(0.0) as usize;
@@ -126,18 +130,16 @@ impl EngineParams {
             "push" => self.push_db = value,
             "ceiling" => self.ceiling_db = value,
             "out_trim" => self.out_trim_db = value,
-            "sat_on" => self.sat_on = on,
             "sat_amt" => self.sat_amount = value,
             "sat_tilt" => self.sat_tilt_db = value,
             "sat_char" => self.sat_character = value,
             "sat_mix" => self.sat_mix = value,
             "sat_side" => self.sat_side_db = value,
             "ms" => self.mid_side = on,
-            "clip_on" => self.clip_on = on,
             "clip_shape" => self.clip_shape = value,
             "clip_detail" => self.clip_detail = value,
             "clip_sym" => self.clip_symmetry = value,
-            "lim_on" => self.lim_on = on,
+            "balance" => self.balance = value,
             "lim_look" => self.lim_lookahead_ms = value,
             "lim_rel" => self.lim_release_ms = value,
             "auto_rel" => self.auto_release = on,
@@ -161,7 +163,8 @@ impl EngineParams {
                 ][index.min(3)]
             }
             "delta" => self.delta = on,
-            "matched_bypass" => self.matched_bypass = on,
+            "delta_solo" => self.delta_solo = DeltaSolo::from_index(index),
+            "compare" => self.compare = Compare::from_index(index),
             "bypass" => self.bypass = on,
             _ => return false,
         }
@@ -188,5 +191,8 @@ mod tests {
         assert!(q.set_plain("dither", 3.0));
         assert_eq!(q.dither, DitherMode::Shaped16);
         assert!(!q.set_plain("nope", 1.0));
+        // Retired module switches (#9) are unknown keys: the chain always runs.
+        assert!(!q.set_plain("lim_on", 0.0));
+        assert!(q.lim_on);
     }
 }

@@ -99,6 +99,11 @@ impl Plugin for Rozkurwiator {
         self.params.clone()
     }
 
+    fn filter_state(state: &mut PluginState) {
+        // Old alpha state: fill in parameters it predates, drop the ones that no longer exist.
+        params::migrate_state(&mut state.params);
+    }
+
     fn task_executor(&mut self) -> TaskExecutor<Self> {
         let worker = self.shape_worker.clone();
         Box::new(move |task| match task {
@@ -246,6 +251,135 @@ impl Vst3Plugin for Rozkurwiator {
         Vst3SubCategory::Dynamics,
         Vst3SubCategory::Mastering,
     ];
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use nice_plug::params::InternalParamMut;
+    use nice_plug::plugin::ParamValue;
+
+    use super::*;
+
+    /// Loads `state` the way nice-plug does (`wrapper/state.rs`, `deserialize_object`):
+    /// `filter_state`, then only the parameters present are set.
+    fn load(params: &RkParams, state: &mut PluginState) {
+        Rozkurwiator::filter_state(state);
+        let map: Vec<(String, ParamPtr)> = params
+            .param_map()
+            .into_iter()
+            .map(|(id, ptr, _)| (id, ptr))
+            .collect();
+        for (id, value) in &state.params {
+            let (_, ptr) = map
+                .iter()
+                .find(|(known, _)| known == id)
+                .unwrap_or_else(|| panic!("unknown parameter {id} reaches nice-plug"));
+            // SAFETY: the pointers come from `params`, which outlives this loop.
+            unsafe {
+                match (*ptr, value) {
+                    (ParamPtr::FloatParam(p), ParamValue::F32(v)) => {
+                        (*p)._internal_set_plain_value(*v);
+                    }
+                    (ParamPtr::BoolParam(p), ParamValue::Bool(v)) => {
+                        (*p)._internal_set_plain_value(*v);
+                    }
+                    (ParamPtr::EnumParam(p), ParamValue::String(v)) => {
+                        assert!((*p).set_from_id(v), "unknown enum ID {v} for {id}");
+                    }
+                    (ptr, value) => panic!("{id}: {value:?} does not fit {ptr:?}"),
+                }
+            }
+        }
+    }
+
+    /// An instance with non-default monitoring and BALANCE settings, as on a running plugin
+    /// before a project or preset is recalled.
+    fn busy_instance() -> RkParams {
+        let params = RkParams::default();
+        let mut state = PluginState {
+            version: env!("CARGO_PKG_VERSION").into(),
+            params: BTreeMap::from([
+                ("push".to_owned(), ParamValue::F32(14.0)),
+                ("balance".to_owned(), ParamValue::F32(40.0)),
+                ("sat_amt".to_owned(), ParamValue::F32(55.0)),
+                ("compare".to_owned(), ParamValue::String("wet".into())),
+                ("delta_solo".to_owned(), ParamValue::String("lim".into())),
+            ]),
+            fields: BTreeMap::new(),
+        };
+        load(&params, &mut state);
+        assert_eq!(params.balance.value(), 40.0);
+        params
+    }
+
+    /// State saved by an alpha build (module switches, before BALANCE, COMPARE and DELTA
+    /// SOLO) loads into a running instance with the old behaviour: BALANCE 100 %, COMPARE
+    /// OFF, DELTA SOLO ALL, and saturation switched off becomes drive 0. Nothing retired
+    /// reaches nice-plug.
+    #[test]
+    fn old_alpha_state_loads() {
+        let params = busy_instance();
+        let mut state = PluginState {
+            version: "0.1.0".into(),
+            params: BTreeMap::from([
+                ("push".to_owned(), ParamValue::F32(12.0)),
+                ("sat_on".to_owned(), ParamValue::Bool(false)),
+                ("sat_amt".to_owned(), ParamValue::F32(30.0)),
+                ("clip_on".to_owned(), ParamValue::Bool(false)),
+                ("lim_on".to_owned(), ParamValue::Bool(false)),
+                ("matched_bypass".to_owned(), ParamValue::Bool(true)),
+                ("true_peak".to_owned(), ParamValue::Bool(true)),
+            ]),
+            fields: BTreeMap::new(),
+        };
+        load(&params, &mut state);
+        for retired in params::RETIRED_IDS {
+            assert!(!state.params.contains_key(*retired), "{retired} kept");
+        }
+        let p = params.engine_params();
+        assert_eq!(p.push_db, 12.0);
+        assert_eq!(p.balance, rozkurwiator_dsp::LEGACY_BALANCE);
+        assert_eq!(p.balance, 100.0);
+        assert_eq!(p.sat_amount, 0.0);
+        assert_eq!(p.compare, rozkurwiator_dsp::Compare::Off);
+        assert_eq!(p.delta_solo, rozkurwiator_dsp::DeltaSolo::All);
+        assert!(p.sat_on && p.clip_on && p.lim_on);
+    }
+
+    /// Saturation that was on keeps its drive; current state is left alone.
+    #[test]
+    fn current_state_is_not_migrated() {
+        let params = busy_instance();
+        let mut state = PluginState {
+            version: "0.1.0".into(),
+            params: BTreeMap::from([
+                ("push".to_owned(), ParamValue::F32(12.0)),
+                ("sat_on".to_owned(), ParamValue::Bool(true)),
+                ("sat_amt".to_owned(), ParamValue::F32(30.0)),
+            ]),
+            fields: BTreeMap::new(),
+        };
+        load(&params, &mut state);
+        assert_eq!(params.sat_amt.value(), 30.0);
+
+        let mut state = PluginState {
+            version: env!("CARGO_PKG_VERSION").into(),
+            params: BTreeMap::from([
+                ("push".to_owned(), ParamValue::F32(10.0)),
+                ("balance".to_owned(), ParamValue::F32(70.0)),
+                ("compare".to_owned(), ParamValue::String("dry".into())),
+                ("delta_solo".to_owned(), ParamValue::String("clip".into())),
+            ]),
+            fields: BTreeMap::new(),
+        };
+        load(&params, &mut state);
+        let p = params.engine_params();
+        assert_eq!(p.balance, 70.0);
+        assert_eq!(p.compare, rozkurwiator_dsp::Compare::Dry);
+        assert_eq!(p.delta_solo, rozkurwiator_dsp::DeltaSolo::Clip);
+    }
 }
 
 nice_export_clap!(Rozkurwiator);

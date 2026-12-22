@@ -55,8 +55,8 @@ macro_rules! with_param {
                 let $p = &params.out_trim;
                 $body
             }
-            ParamId::SatOn => {
-                let $p = &params.sat_on;
+            ParamId::Balance => {
+                let $p = &params.balance;
                 $body
             }
             ParamId::SatAmt => {
@@ -83,10 +83,6 @@ macro_rules! with_param {
                 let $p = &params.ms;
                 $body
             }
-            ParamId::ClipOn => {
-                let $p = &params.clip_on;
-                $body
-            }
             ParamId::ClipShape => {
                 let $p = &params.clip_shape;
                 $body
@@ -97,10 +93,6 @@ macro_rules! with_param {
             }
             ParamId::ClipSym => {
                 let $p = &params.clip_sym;
-                $body
-            }
-            ParamId::LimOn => {
-                let $p = &params.lim_on;
                 $body
             }
             ParamId::LimLook => {
@@ -139,8 +131,12 @@ macro_rules! with_param {
                 let $p = &params.delta;
                 $body
             }
-            ParamId::MatchedBypass => {
-                let $p = &params.matched_bypass;
+            ParamId::DeltaSolo => {
+                let $p = &params.delta_solo;
+                $body
+            }
+            ParamId::Compare => {
+                let $p = &params.compare;
                 $body
             }
             ParamId::Bypass => {

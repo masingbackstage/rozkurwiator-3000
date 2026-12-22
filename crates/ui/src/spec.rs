@@ -17,18 +17,16 @@ pub enum ParamId {
     Push,
     Ceiling,
     OutTrim,
-    SatOn,
+    Balance,
     SatAmt,
     SatTilt,
     SatChar,
     SatMix,
     SatSide,
     Ms,
-    ClipOn,
     ClipShape,
     ClipDetail,
     ClipSym,
-    LimOn,
     LimLook,
     LimRel,
     AutoRel,
@@ -38,12 +36,13 @@ pub enum ParamId {
     Offline16,
     Dither,
     Delta,
-    MatchedBypass,
+    DeltaSolo,
+    Compare,
     Bypass,
 }
 
 /// Number of parameters.
-pub const PARAM_COUNT: usize = 26;
+pub const PARAM_COUNT: usize = 25;
 
 /// How a normalized value maps to the plain value of a float parameter.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -118,6 +117,11 @@ const fn float(
 
 /// Oversampling choices.
 pub const OVERSAMPLING_CHOICES: &[&str] = &["1x", "2x", "4x", "8x"];
+/// COMPARE choices.
+pub const COMPARE_CHOICES: &[&str] = &["OFF", "WET", "DRY"];
+
+/// DELTA SOLO choices (#13), in parameter order.
+pub const DELTA_SOLO_CHOICES: &[&str] = &["ALL", "SAT", "CLIP", "LIM"];
 /// Dither choices.
 pub const DITHER_CHOICES: &[&str] = &["Off", "24-bit", "16-bit TPDF", "16-bit shaped"];
 
@@ -136,7 +140,7 @@ static SPECS: [ParamSpec; PARAM_COUNT] = [
         kind: float(-3.0, 0.0, "dB", 1, false, false),
         default: -0.1,
         color: theme::LIM,
-        hint: "Maximum output level in dBTP. Also the clipper threshold. The limiter catches what Detail lets through.",
+        hint: "Maximum output level in dBTP. The clipper threshold sits up to 6 dB above it (BALANCE); the limiter brings the rest down.",
     },
     ParamSpec {
         key: "out_trim",
@@ -147,12 +151,12 @@ static SPECS: [ParamSpec; PARAM_COUNT] = [
         hint: "Output level after the limiter.",
     },
     ParamSpec {
-        key: "sat_on",
-        label: "SATURATION",
-        kind: Kind::Toggle,
-        default: 1.0,
-        color: theme::SAT,
-        hint: "Turns saturation on or off.",
+        key: "balance",
+        label: "BALANCE",
+        kind: float(0.0, 100.0, "%", 0, false, false),
+        default: rozkurwiator_dsp::params::DEFAULT_BALANCE,
+        color: theme::CLIP,
+        hint: "How Push is shared: towards CLIP the clipper takes more (denser, edgier), towards LIM the limiter does (cleaner, may pump). Both work harder as Push rises.",
     },
     ParamSpec {
         key: "sat_amt",
@@ -160,7 +164,7 @@ static SPECS: [ParamSpec; PARAM_COUNT] = [
         kind: float(0.0, 100.0, "%", 0, false, false),
         default: 30.0,
         color: theme::SAT,
-        hint: "Saturation amount. Rounds off the first 1-2 dB of peaks before the clipper.",
+        hint: "Saturation amount. Rounds off the first 1-2 dB of peaks before the clipper. 0% leaves the signal untouched.",
     },
     ParamSpec {
         key: "sat_tilt",
@@ -203,14 +207,6 @@ static SPECS: [ParamSpec; PARAM_COUNT] = [
         hint: "Saturates mid and side separately.",
     },
     ParamSpec {
-        key: "clip_on",
-        label: "DETAIL CLIPPER",
-        kind: Kind::Toggle,
-        default: 1.0,
-        color: theme::CLIP,
-        hint: "Turns the clipper on or off.",
-    },
-    ParamSpec {
         key: "clip_shape",
         label: "SHAPE",
         kind: float(0.0, 100.0, "%", 0, false, false),
@@ -233,14 +229,6 @@ static SPECS: [ParamSpec; PARAM_COUNT] = [
         default: 0.0,
         color: theme::CLIP,
         hint: "Asymmetric clipping adds even harmonics. 0% is symmetric.",
-    },
-    ParamSpec {
-        key: "lim_on",
-        label: "LIMITER",
-        kind: Kind::Toggle,
-        default: 1.0,
-        color: theme::LIM,
-        hint: "Turns the limiter on or off. The ceiling still holds.",
     },
     ParamSpec {
         key: "lim_look",
@@ -324,12 +312,20 @@ static SPECS: [ParamSpec; PARAM_COUNT] = [
         hint: "Plays only the difference between input and output.",
     },
     ParamSpec {
-        key: "matched_bypass",
-        label: "MATCHED BYPASS",
-        kind: Kind::Toggle,
+        key: "delta_solo",
+        label: "SOLO",
+        kind: Kind::Choice(DELTA_SOLO_CHOICES),
+        default: 0.0,
+        color: theme::DELTA,
+        hint: "Which module DELTA plays: ALL, or only what saturation, the clipper or the limiter adds. The three add up to ALL. TP safety is never in delta.",
+    },
+    ParamSpec {
+        key: "compare",
+        label: "COMPARE",
+        kind: Kind::Choice(COMPARE_CHOICES),
         default: 0.0,
         color: theme::NEUTRAL,
-        hint: "Bypass at matched loudness, for a fair comparison.",
+        hint: "Loudness-fair A/B. WET plays the processed signal turned down to the dry loudness, DRY the input at unity, OFF the full processed signal. The match is frozen while you compare.",
     },
     ParamSpec {
         key: "bypass",
@@ -347,18 +343,16 @@ impl ParamId {
         ParamId::Push,
         ParamId::Ceiling,
         ParamId::OutTrim,
-        ParamId::SatOn,
+        ParamId::Balance,
         ParamId::SatAmt,
         ParamId::SatTilt,
         ParamId::SatChar,
         ParamId::SatMix,
         ParamId::SatSide,
         ParamId::Ms,
-        ParamId::ClipOn,
         ParamId::ClipShape,
         ParamId::ClipDetail,
         ParamId::ClipSym,
-        ParamId::LimOn,
         ParamId::LimLook,
         ParamId::LimRel,
         ParamId::AutoRel,
@@ -368,7 +362,8 @@ impl ParamId {
         ParamId::Offline16,
         ParamId::Dither,
         ParamId::Delta,
-        ParamId::MatchedBypass,
+        ParamId::DeltaSolo,
+        ParamId::Compare,
         ParamId::Bypass,
     ];
 
@@ -393,17 +388,17 @@ impl ParamId {
     }
 
     /// Whether presets, A/B slots and snapshot undo include this parameter. Monitoring switches
-    /// (delta, matched bypass, host bypass) are left alone so loading a preset never changes
+    /// (delta, delta solo, compare, host bypass) are left alone so loading a preset never changes
     /// what the user is listening to.
     pub fn in_snapshot(self) -> bool {
         !matches!(
             self,
-            ParamId::Delta | ParamId::MatchedBypass | ParamId::Bypass
+            ParamId::Delta | ParamId::DeltaSolo | ParamId::Compare | ParamId::Bypass
         )
     }
 
     /// Whether changing this parameter from the editor creates an undo step. As in the mockup,
-    /// delta and matched bypass are monitoring switches and are not undoable.
+    /// delta, delta solo and compare are monitoring switches and are not undoable.
     pub fn undoable(self) -> bool {
         self.in_snapshot()
     }
@@ -550,7 +545,7 @@ mod tests {
         assert_eq!(os.unnormalize(0.34), 1.0);
         assert_eq!(os.format(2.0 / 3.0), "4x");
         assert_eq!(ParamId::Ms.default_normalized(), 0.0);
-        assert_eq!(ParamId::SatOn.default_normalized(), 1.0);
+        assert_eq!(ParamId::TruePeak.default_normalized(), 1.0);
     }
 
     #[test]
@@ -570,7 +565,8 @@ mod tests {
     #[test]
     fn monitoring_switches_are_not_in_snapshots() {
         assert!(!ParamId::Delta.in_snapshot());
-        assert!(!ParamId::MatchedBypass.in_snapshot());
+        assert!(!ParamId::Compare.in_snapshot());
+        assert!(!ParamId::DeltaSolo.in_snapshot());
         assert!(!ParamId::Bypass.in_snapshot());
         assert!(ParamId::Oversampling.in_snapshot());
         assert!(ParamId::Push.undoable());

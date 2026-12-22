@@ -15,7 +15,7 @@ use std::process::ExitCode;
 use clap::{Parser, Subcommand, ValueEnum};
 use rozkurwiator_cli::analyze::{self, Analysis};
 use rozkurwiator_cli::{bench, corpus, render, wav};
-use rozkurwiator_dsp::{DitherMode, EngineParams, Oversampling, presets};
+use rozkurwiator_dsp::{DeltaSolo, DitherMode, EngineParams, Oversampling, presets};
 
 #[derive(Parser)]
 #[command(name = "rk3k", version, about = "Rozkurwiator 3000 command-line tool")]
@@ -131,7 +131,8 @@ struct ParamArgs {
     /// Output trim, dB, -12 to 0.
     #[arg(long, allow_negative_numbers = true)]
     out_trim: Option<f32>,
-    /// Saturation on or off.
+    /// Diagnostic: saturation stage on or off. The plugin has no module switches; this is for
+    /// measurements (the stage keeps its latency).
     #[arg(long)]
     sat: Option<Switch>,
     /// Saturation drive, %, 0 to 100.
@@ -152,7 +153,7 @@ struct ParamArgs {
     /// Saturate mid and side separately.
     #[arg(long)]
     ms: Option<Switch>,
-    /// Clipper on or off.
+    /// Diagnostic: clipper stage on or off (not a plugin parameter).
     #[arg(long)]
     clip: Option<Switch>,
     /// Clipper shape (0 soft to 100 hard), %.
@@ -164,7 +165,11 @@ struct ParamArgs {
     /// Clipper symmetry, %, -100 to 100.
     #[arg(long, allow_negative_numbers = true)]
     clip_sym: Option<f32>,
-    /// Limiter on or off (the ceiling holds either way).
+    /// BALANCE, %, 0 (limiter takes Push) to 100 (clipper takes Push).
+    #[arg(long)]
+    balance: Option<f32>,
+    /// Diagnostic: limiter stage on or off (not a plugin parameter; TP safety still holds the
+    /// ceiling).
     #[arg(long)]
     lim: Option<Switch>,
     /// Limiter lookahead, ms, 0.5 to 5.
@@ -194,13 +199,16 @@ struct ParamArgs {
     /// Output only the difference the processing makes.
     #[arg(long)]
     delta: bool,
-    /// Disable saturation (same as --sat off).
+    /// With --delta: play only one module's work (the three add up to all).
+    #[arg(long, value_enum, default_value = "all")]
+    delta_solo: DeltaSoloArg,
+    /// Diagnostic: disable saturation (same as --sat off).
     #[arg(long)]
     no_sat: bool,
-    /// Disable the clipper (same as --clip off).
+    /// Diagnostic: disable the clipper (same as --clip off).
     #[arg(long)]
     no_clip: bool,
-    /// Disable the limiter (same as --lim off).
+    /// Diagnostic: disable the limiter (same as --lim off).
     #[arg(long)]
     no_lim: bool,
 }
@@ -240,6 +248,14 @@ enum DitherArg {
     Shaped16,
 }
 
+#[derive(Clone, Copy, Debug, ValueEnum)]
+enum DeltaSoloArg {
+    All,
+    Sat,
+    Clip,
+    Lim,
+}
+
 impl ParamArgs {
     /// The parameters and the Learn target (from --target, else none).
     fn to_engine_params(&self) -> Result<EngineParams, String> {
@@ -268,6 +284,7 @@ impl ParamArgs {
         float(self.clip_shape, 0.0, 100.0, &mut p.clip_shape);
         float(self.clip_detail, 0.0, 100.0, &mut p.clip_detail);
         float(self.clip_sym, -100.0, 100.0, &mut p.clip_symmetry);
+        float(self.balance, 0.0, 100.0, &mut p.balance);
         float(self.lim_look, 0.5, 5.0, &mut p.lim_lookahead_ms);
         float(self.lim_rel, 10.0, 500.0, &mut p.lim_release_ms);
         float(self.lim_link, 0.0, 100.0, &mut p.lim_link);
@@ -303,6 +320,12 @@ impl ParamArgs {
         p.clip_on &= !self.no_clip;
         p.lim_on &= !self.no_lim;
         p.delta = self.delta;
+        p.delta_solo = match self.delta_solo {
+            DeltaSoloArg::All => DeltaSolo::All,
+            DeltaSoloArg::Sat => DeltaSolo::Sat,
+            DeltaSoloArg::Clip => DeltaSolo::Clip,
+            DeltaSoloArg::Lim => DeltaSolo::Lim,
+        };
         Ok(p)
     }
 }
@@ -422,6 +445,10 @@ fn process(
         "  gain reduction max: clipper {:.2} dB, limiter {:.2} dB, TP safety {:.3} dB; clamp {} samples",
         out.clip_gr_max_db, out.lim_gr_max_db, out.safety_gr_max_db, out.clamp_count
     );
+    eprintln!(
+        "  gain reduction mean: clipper {:.2} dB, limiter {:.2} dB",
+        out.clip_gr_mean_db, out.lim_gr_mean_db
+    );
     Ok(())
 }
 
@@ -451,7 +478,7 @@ fn render_corpus(
         if offline { "offline" } else { "real-time" }
     );
     println!(
-        "{:<28} {:>8} {:>8} {:>8} {:>8} {:>8} {:>8} {:>8} {:>8} {:>6}",
+        "{:<28} {:>8} {:>8} {:>8} {:>8} {:>8} {:>8} {:>8} {:>8} {:>8} {:>8} {:>6}",
         "file",
         "push dB",
         "in LUFS",
@@ -461,6 +488,8 @@ fn render_corpus(
         "out pk",
         "clip GR",
         "lim GR",
+        "clip avg",
+        "lim avg",
         "clamp"
     );
     for input in &inputs {
@@ -484,7 +513,7 @@ fn render_corpus(
         )?;
         let after = Analysis::measure(audio.sample_rate, &[&out.left, &out.right])?;
         println!(
-            "{:<28} {:>8.2} {:>8} {:>8} {:>8} {:>8} {:>8} {:>8.2} {:>8.2} {:>6}",
+            "{:<28} {:>8.2} {:>8} {:>8} {:>8} {:>8} {:>8} {:>8.2} {:>8.2} {:>8.2} {:>8.2} {:>6}",
             name,
             p.push_db,
             analyze::fmt(before.integrated, 2),
@@ -494,6 +523,8 @@ fn render_corpus(
             analyze::fmt(after.sample_peak(), 2),
             out.clip_gr_max_db,
             out.lim_gr_max_db,
+            out.clip_gr_mean_db,
+            out.lim_gr_mean_db,
             out.clamp_count,
         );
     }

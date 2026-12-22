@@ -1,14 +1,20 @@
 //! Host parameters and persisted editor state.
 //!
 //! Parameter IDs are stable forever: renaming one breaks every saved project and automation
-//! lane. Add new parameters with new IDs; never reuse or change existing ones.
+//! lane. Add new parameters with new IDs; never reuse or change existing ones. Retired IDs are
+//! listed in [`RETIRED_IDS`] and dropped from saved state before it loads.
 //!
 //! Ranges, defaults and units follow `design/ui-mockup.html`.
 
 use std::sync::{Arc, RwLock};
 
 use nice_plug::prelude::*;
-use rozkurwiator_dsp::{DitherMode, EngineParams, Oversampling};
+use std::collections::BTreeMap;
+
+use nice_plug::plugin::ParamValue;
+use rozkurwiator_dsp::{
+    Compare, DEFAULT_BALANCE, DeltaSolo, DitherMode, EngineParams, LEGACY_BALANCE, Oversampling,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::format::{s2v, v2s};
@@ -81,6 +87,65 @@ impl From<DitherChoice> for DitherMode {
     }
 }
 
+/// COMPARE choice shown to the user (#11).
+#[derive(Enum, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CompareChoice {
+    /// Full wet signal.
+    #[id = "off"]
+    #[name = "Off"]
+    Off,
+    /// Wet signal at the dry loudness.
+    #[id = "wet"]
+    #[name = "Wet"]
+    Wet,
+    /// Dry input at unity.
+    #[id = "dry"]
+    #[name = "Dry"]
+    Dry,
+}
+
+impl From<CompareChoice> for Compare {
+    fn from(value: CompareChoice) -> Self {
+        match value {
+            CompareChoice::Off => Compare::Off,
+            CompareChoice::Wet => Compare::Wet,
+            CompareChoice::Dry => Compare::Dry,
+        }
+    }
+}
+
+/// DELTA SOLO choice shown to the user (#13).
+#[derive(Enum, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeltaSoloChoice {
+    /// Everything the modules do.
+    #[id = "all"]
+    #[name = "All"]
+    All,
+    /// Saturation only.
+    #[id = "sat"]
+    #[name = "Sat"]
+    Sat,
+    /// Clipper only.
+    #[id = "clip"]
+    #[name = "Clip"]
+    Clip,
+    /// Limiter only.
+    #[id = "lim"]
+    #[name = "Lim"]
+    Lim,
+}
+
+impl From<DeltaSoloChoice> for DeltaSolo {
+    fn from(value: DeltaSoloChoice) -> Self {
+        match value {
+            DeltaSoloChoice::All => DeltaSolo::All,
+            DeltaSoloChoice::Sat => DeltaSolo::Sat,
+            DeltaSoloChoice::Clip => DeltaSolo::Clip,
+            DeltaSoloChoice::Lim => DeltaSolo::Lim,
+        }
+    }
+}
+
 // A/B slots are edited by the editor, so their types live in the ui crate.
 pub use rozkurwiator_ui::{AbSlot, AbState, ParamSnapshot};
 
@@ -91,6 +156,47 @@ pub struct EditorSize {
     pub width: u32,
     /// Height in logical pixels.
     pub height: u32,
+}
+
+/// Parameter IDs of earlier versions that no longer exist. Never reuse them.
+///
+/// - `sat_on`, `clip_on`, `lim_on`: module switches, removed in #9 (the chain always runs).
+/// - `matched_bypass`: replaced by the three-way `compare` in #11.
+///
+/// nice-plug skips unknown IDs in saved state anyway (with a warning in debug builds);
+/// `Plugin::filter_state` removes these first so old alpha projects load silently.
+pub const RETIRED_IDS: &[&str] = &["sat_on", "clip_on", "lim_on", "matched_bypass"];
+
+/// Brings saved parameter values from earlier versions up to date, before nice-plug loads
+/// them.
+///
+/// nice-plug saves every parameter and, on load, sets only the ones present: a missing one
+/// keeps whatever value the instance had. So a missing ID means the state predates it, and it
+/// gets the value that reproduces the old behaviour, not the current value:
+///
+/// - `balance` (#15): [`LEGACY_BALANCE`] (the clipper sat at the ceiling).
+/// - `compare` (#11) and `delta_solo` (#13): OFF and ALL.
+/// - `sat_on = false` (#9): `sat_amt = 0`, which makes saturation exactly transparent.
+///   `clip_on` and `lim_on` are dropped: the clipper and limiter always run now.
+///
+/// Retired IDs ([`RETIRED_IDS`]) are removed. The missing-ID rule applies only to a state
+/// that holds parameters at all (`push` exists in every version).
+pub fn migrate_state(params: &mut BTreeMap<String, ParamValue>) {
+    if params.contains_key("push") {
+        params
+            .entry("balance".to_owned())
+            .or_insert(ParamValue::F32(LEGACY_BALANCE));
+        params
+            .entry("compare".to_owned())
+            .or_insert(ParamValue::String("off".to_owned()));
+        params
+            .entry("delta_solo".to_owned())
+            .or_insert(ParamValue::String("all".to_owned()));
+    }
+    if matches!(params.get("sat_on"), Some(ParamValue::Bool(false))) {
+        params.insert("sat_amt".to_owned(), ParamValue::F32(0.0));
+    }
+    params.retain(|id, _| !RETIRED_IDS.contains(&id.as_str()));
 }
 
 /// All host parameters plus persisted non-parameter state.
@@ -109,11 +215,11 @@ pub struct RkParams {
     /// Output trim after the limiter.
     #[id = "out_trim"]
     pub out_trim: FloatParam,
+    /// BALANCE: the share of Push the clipper takes (100%) versus the limiter (0%).
+    #[id = "balance"]
+    pub balance: FloatParam,
 
     // Saturation
-    /// Saturation on/off.
-    #[id = "sat_on"]
-    pub sat_on: BoolParam,
     /// Saturation drive.
     #[id = "sat_amt"]
     pub sat_amt: FloatParam,
@@ -134,9 +240,6 @@ pub struct RkParams {
     pub ms: BoolParam,
 
     // Detail clipper
-    /// Clipper on/off.
-    #[id = "clip_on"]
-    pub clip_on: BoolParam,
     /// Clip shape.
     #[id = "clip_shape"]
     pub clip_shape: FloatParam,
@@ -148,9 +251,6 @@ pub struct RkParams {
     pub clip_sym: FloatParam,
 
     // Limiter
-    /// Limiter on/off.
-    #[id = "lim_on"]
-    pub lim_on: BoolParam,
     /// Limiter lookahead.
     #[id = "lim_look"]
     pub lim_look: FloatParam,
@@ -180,9 +280,12 @@ pub struct RkParams {
     /// Delta listening.
     #[id = "delta"]
     pub delta: BoolParam,
-    /// Loudness-matched bypass.
-    #[id = "matched_bypass"]
-    pub matched_bypass: BoolParam,
+    /// Which module delta plays.
+    #[id = "delta_solo"]
+    pub delta_solo: EnumParam<DeltaSoloChoice>,
+    /// COMPARE: off, wet at the dry loudness, or dry.
+    #[id = "compare"]
+    pub compare: EnumParam<CompareChoice>,
     /// Host bypass.
     #[id = "bypass"]
     pub bypass: BoolParam,
@@ -242,8 +345,15 @@ impl Default for RkParams {
             push: float("Push", 14.0, linear(0.0, 24.0), DB, 1, true),
             ceiling: float("Ceiling", -0.1, linear(-3.0, 0.0), DB, 1, false),
             out_trim: float("Out Trim", 0.0, linear(-12.0, 0.0), DB, 1, false),
+            balance: float(
+                "Balance",
+                DEFAULT_BALANCE,
+                linear(0.0, 100.0),
+                PCT,
+                0,
+                false,
+            ),
 
-            sat_on: BoolParam::new("Saturation", true),
             sat_amt: float("Sat Drive", 30.0, linear(0.0, 100.0), PCT, 0, false),
             sat_tilt: float("Sat Tilt", 2.0, linear(0.0, 6.0), DB, 1, false),
             sat_char: float("Sat Even/Odd", 20.0, linear(0.0, 100.0), PCT, 0, false),
@@ -251,12 +361,10 @@ impl Default for RkParams {
             sat_side: float("Sat Side Drive", 0.0, linear(-12.0, 12.0), DB, 1, true),
             ms: BoolParam::new("Sat M/S", false),
 
-            clip_on: BoolParam::new("Clipper", true),
             clip_shape: float("Clip Shape", 75.0, linear(0.0, 100.0), PCT, 0, false),
             clip_detail: float("Clip Detail", 100.0, linear(0.0, 100.0), PCT, 0, false),
             clip_sym: float("Clip Symmetry", 0.0, linear(-100.0, 100.0), PCT, 0, true),
 
-            lim_on: BoolParam::new("Limiter", true),
             lim_look: float("Lim Lookahead", 1.5, linear(0.5, 5.0), MS, 1, false),
             lim_rel: float("Lim Release", 80.0, release_range(), MS, 0, false),
             auto_rel: BoolParam::new("Lim Auto Release", true),
@@ -267,7 +375,8 @@ impl Default for RkParams {
             offline16: BoolParam::new("16x Render", true),
             dither: EnumParam::new("Dither", DitherChoice::Off),
             delta: BoolParam::new("Delta", false),
-            matched_bypass: BoolParam::new("Matched Bypass", false),
+            delta_solo: EnumParam::new("Delta Solo", DeltaSoloChoice::All),
+            compare: EnumParam::new("Compare", CompareChoice::Off),
             bypass: BoolParam::new("Bypass", false).make_bypass(),
 
             target_lufs: Arc::new(AtomicF32::new(DEFAULT_TARGET_LUFS)),
@@ -287,28 +396,30 @@ impl RkParams {
             push_db: self.push.value(),
             ceiling_db: self.ceiling.value(),
             out_trim_db: self.out_trim.value(),
-            sat_on: self.sat_on.value(),
+            balance: self.balance.value(),
             sat_amount: self.sat_amt.value(),
             sat_tilt_db: self.sat_tilt.value(),
             sat_character: self.sat_char.value(),
             sat_mix: self.sat_mix.value(),
             sat_side_db: self.sat_side.value(),
             mid_side: self.ms.value(),
-            clip_on: self.clip_on.value(),
+            sat_on: true,
             clip_shape: self.clip_shape.value(),
             clip_detail: self.clip_detail.value(),
             clip_symmetry: self.clip_sym.value(),
-            lim_on: self.lim_on.value(),
+            clip_on: true,
             lim_lookahead_ms: self.lim_look.value(),
             lim_release_ms: self.lim_rel.value(),
             auto_release: self.auto_rel.value(),
             lim_link: self.lim_link.value(),
             true_peak: self.true_peak.value(),
+            lim_on: true,
             oversampling: self.oversampling.value().into(),
             offline16: self.offline16.value(),
             dither: self.dither.value().into(),
             delta: self.delta.value(),
-            matched_bypass: self.matched_bypass.value(),
+            delta_solo: self.delta_solo.value().into(),
+            compare: self.compare.value().into(),
             bypass: self.bypass.value(),
         }
     }
@@ -323,18 +434,16 @@ mod tests {
         "push",
         "ceiling",
         "out_trim",
-        "sat_on",
+        "balance",
         "sat_amt",
         "sat_tilt",
         "sat_char",
         "sat_mix",
         "sat_side",
         "ms",
-        "clip_on",
         "clip_shape",
         "clip_detail",
         "clip_sym",
-        "lim_on",
         "lim_look",
         "lim_rel",
         "auto_rel",
@@ -344,7 +453,8 @@ mod tests {
         "offline16",
         "dither",
         "delta",
-        "matched_bypass",
+        "delta_solo",
+        "compare",
         "bypass",
     ];
 

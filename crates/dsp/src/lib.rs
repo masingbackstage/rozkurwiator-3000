@@ -7,7 +7,7 @@
 //!
 //! ```text
 //! in ─► Push ─► SATURATION ─► DETAIL CLIPPER ─► TRIM ─► LIMITER ─► TP SAFETY ─► clamp ─► out trim ─► dither ─► out
-//!  └─ dry path (delayed by total latency) ─► matched bypass, delta
+//!  └─ dry path (delayed by total latency) ─► COMPARE, delta
 //! ```
 //!
 //! # Real-time rules
@@ -45,5 +45,7 @@ pub mod true_peak;
 pub mod util;
 
 pub use engine::Engine;
-pub use params::{DitherMode, EngineParams, Oversampling};
+pub use params::{
+    Compare, DEFAULT_BALANCE, DeltaSolo, DitherMode, EngineParams, LEGACY_BALANCE, Oversampling,
+};
 pub use telemetry::MeterFrame;

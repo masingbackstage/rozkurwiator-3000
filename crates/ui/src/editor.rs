@@ -14,6 +14,8 @@ use egui::{
     Sense, Ui, ViewportCommand, pos2, vec2,
 };
 
+use rozkurwiator_dsp::params::{MAX_CLIP_OFFSET_DB, clip_offset_db};
+
 use crate::curve::{CurveParams, Transfer};
 use crate::display::{self, History, ScopeMarks, ScopeView, ScopeZoom, Tab};
 use crate::host::{
@@ -632,6 +634,50 @@ impl EditorUi {
         resp.hovered()
     }
 
+    /// A row of buttons for a choice parameter, right-aligned at `right`. Returns the left
+    /// edge and whether any button is hovered.
+    #[allow(clippy::too_many_arguments)]
+    fn segmented(
+        &mut self,
+        ui: &Ui,
+        draw: &Draw,
+        host: &mut dyn ParamHost,
+        id: ParamId,
+        choices: &[&str],
+        right: f32,
+        (y, h): (f32, f32),
+        color: Color32,
+        now: f64,
+    ) -> (f32, bool) {
+        let current = id.unnormalize(host.normalized(id)) as usize;
+        let widths: Vec<f32> = choices
+            .iter()
+            .map(|c| Self::button_width(draw, c))
+            .collect();
+        // Adjacent buttons share their 2-px edge, like the OS buttons.
+        let total = widths.iter().sum::<f32>() - 2.0 * (choices.len() as f32 - 1.0);
+        let mut x = right - total;
+        let left = x;
+        let mut hovered = false;
+        for (i, (label, w)) in choices.iter().zip(widths).enumerate() {
+            let key = format!("{}{i}", id.key());
+            let r = self.button(
+                ui,
+                draw,
+                &key,
+                (x, y, w, h),
+                label,
+                Look::lit(current == i, color),
+            );
+            hovered |= r.hovered();
+            if r.clicked() {
+                self.set_param(host, id, id.normalize(i as f32), now);
+            }
+            x += w - 2.0;
+        }
+        (left, hovered)
+    }
+
     /// A pixel knob centred on `cx`, element top at `y`.
     #[allow(clippy::too_many_arguments)]
     fn knob(
@@ -1025,6 +1071,44 @@ impl EditorUi {
             false,
             now,
         );
+
+        // BALANCE: how Push is shared between clipper and limiter, with the resulting
+        // clipper threshold above the ceiling.
+        let y = 284.0;
+        self.knob(
+            ui,
+            draw,
+            host,
+            ParamId::Balance,
+            KnobSize::Small,
+            70.0,
+            y,
+            false,
+            now,
+        );
+        let mid = y + 12.0 + 20.0 * U / 2.0 - 4.0;
+        draw.text(20.0, mid, "LIM", 8.0, theme::LIM);
+        draw.text_right(120.0, mid, "CLIP", 8.0, theme::CLIP);
+        let plain = |id: ParamId| id.unnormalize(host.normalized(id));
+        let offset = clip_offset_db(plain(ParamId::Push), plain(ParamId::Balance));
+        let text = format!("CLIP AT +{offset:.1} dB");
+        let ty = y + 12.0 + 20.0 * U + 18.0;
+        draw.text_centered(70.0, ty, &text, 8.0, theme::DIM);
+        let r = self.interact(
+            ui,
+            draw,
+            "clip-thr",
+            (14.0, ty - 2.0, 112.0, 12.0),
+            Sense::hover(),
+        );
+        if r.hovered() {
+            self.hint = Some((
+                "CLIP THRESHOLD".to_owned(),
+                format!(
+                    "The clipper starts {offset:.1} dB above the ceiling: (100% - BALANCE) of Push, at most {MAX_CLIP_OFFSET_DB:.0} dB. The limiter brings the rest down."
+                ),
+            ));
+        }
     }
 
     fn display_panel(&mut self, ui: &Ui, draw: &Draw, host: &mut dyn ParamHost) {
@@ -1080,9 +1164,8 @@ impl EditorUi {
                 self.scope_canvas_input(ui, draw, (140.0, cy, cw, ch));
                 let marks = ScopeMarks {
                     ceiling_db,
-                    // The clipper threshold sits at the ceiling until a threshold offset
-                    // parameter exists.
-                    clip_offset_db: 0.0,
+                    // The threshold the engine applied to the captured audio (BALANCE).
+                    clip_offset_db: self.meters.readout.clip_offset_db,
                     delta: self.scope.delta,
                 };
                 display::draw_scope(&mut self.display_buf, &self.scope, &self.scope_view, &marks);
@@ -1090,16 +1173,15 @@ impl EditorUi {
             Tab::Curve => {
                 let params = CurveParams {
                     ceiling_db,
-                    sat_on: plain(ParamId::SatOn) >= 0.5,
+                    sat_on: true,
                     sat_amount: plain(ParamId::SatAmt),
                     sat_character: plain(ParamId::SatChar),
                     sat_mix: plain(ParamId::SatMix),
-                    clip_on: plain(ParamId::ClipOn) >= 0.5,
+                    clip_on: true,
                     clip_shape: plain(ParamId::ClipShape),
                     clip_symmetry: plain(ParamId::ClipSym),
-                    // The clipper threshold sits at the ceiling until a threshold offset
-                    // parameter exists.
-                    clip_offset_db: 0.0,
+                    // BALANCE: the same offset as the CLIP AT label under the knob.
+                    clip_offset_db: clip_offset_db(plain(ParamId::Push), plain(ParamId::Balance)),
                 };
                 display::draw_curve(&mut self.display_buf, &params, &self.transfer);
             }
@@ -1300,6 +1382,19 @@ impl EditorUi {
         for (i, (label, value)) in rows.iter().enumerate() {
             let y = 110.0 + i as f32 * 14.0;
             draw.text(x, y + 3.0, label, 8.0, theme::DIM);
+            if *label == "TRUE PEAK" {
+                let resp =
+                    self.interact(ui, draw, "tp-row", (x, y, right - x, 14.0), Sense::hover());
+                if resp.hovered() {
+                    self.hint = Some((
+                        "TRUE PEAK".to_owned(),
+                        format!(
+                            "Highest output true peak since RESET. TP safety backstop: {:.2} dB max reduction (normally 0).",
+                            r.safety_gr_db
+                        ),
+                    ));
+                }
+            }
             if i == 0 {
                 let text = format!("{target}");
                 let w = draw.text_width(&text, 8.0) + 22.0;
@@ -1396,52 +1491,18 @@ impl EditorUi {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn module_header(
-        &mut self,
-        ui: &Ui,
-        draw: &Draw,
-        host: &mut dyn ParamHost,
-        x: f32,
-        w: f32,
-        power: ParamId,
-        now: f64,
-    ) -> bool {
-        let spec = power.spec();
-        let on = ParamId::is_on(host.normalized(power));
+    /// A module panel with its title strip. Modules have no on/off switch (#9): the chain
+    /// always runs, and each module's knobs set how much it does.
+    fn module_header(draw: &Draw, x: f32, w: f32, title: &str) {
         Self::panel(draw, x, 472.0, w, 178.0);
         draw.fill(x + 2.0, 474.0, w - 4.0, 22.0, theme::EDGE);
         draw.fill(x + 2.0, 474.0, w - 4.0, 20.0, theme::STRIP);
-        let r = self.interact(
-            ui,
-            draw,
-            spec.key,
-            (x + 8.0, 478.0, 12.0, 12.0),
-            Sense::click(),
-        );
-        draw.boxed(
-            x + 8.0,
-            478.0,
-            12.0,
-            12.0,
-            2.0,
-            theme::EDGE,
-            if on { spec.color } else { theme::BTN },
-        );
-        draw.text(x + 26.0, 480.0, spec.label, 8.0, theme::MODULE_NAME);
-        if r.hovered() {
-            self.hint = Some((format!("{} ON/OFF", spec.label), spec.hint.to_owned()));
-            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-        }
-        if r.clicked() {
-            self.toggle_param(host, power, now);
-        }
-        on
+        draw.text(x + 10.0, 480.0, title, 8.0, theme::MODULE_NAME);
     }
 
     fn modules(&mut self, ui: &Ui, draw: &Draw, host: &mut dyn ParamHost, now: f64) {
         // Saturation: 3 × 2 grid, 123.67-px cells, 4-px column gap, 8-px row gap.
-        let sat_on = self.module_header(ui, draw, host, 10.0, 399.0, ParamId::SatOn, now);
+        Self::module_header(draw, 10.0, 399.0, "SATURATION");
         let cell = 371.0 / 3.0;
         let col = |x0: f32, i: usize| x0 + i as f32 * (cell + 4.0) + cell / 2.0;
         let ms = ParamId::is_on(host.normalized(ParamId::Ms));
@@ -1455,7 +1516,7 @@ impl EditorUi {
         .into_iter()
         .enumerate()
         {
-            let dim = !sat_on || (id == ParamId::SatSide && !ms);
+            let dim = id == ParamId::SatSide && !ms;
             let y = 504.0 + (i / 3) as f32 * 72.0;
             self.knob(
                 ui,
@@ -1469,18 +1530,17 @@ impl EditorUi {
                 now,
             );
         }
-        self.dimmed_toggle(
+        self.toggle(
             ui,
             draw,
             host,
             ParamId::Ms,
             (277.0, 598.0, 120.0, 20.0),
-            !sat_on,
             now,
         );
 
         // Detail clipper: three medium knobs, centred vertically.
-        let clip_on = self.module_header(ui, draw, host, 417.0, 399.0, ParamId::ClipOn, now);
+        Self::module_header(draw, 417.0, 399.0, "DETAIL CLIPPER");
         for (i, id) in [ParamId::ClipShape, ParamId::ClipDetail, ParamId::ClipSym]
             .into_iter()
             .enumerate()
@@ -1493,13 +1553,13 @@ impl EditorUi {
                 KnobSize::Medium,
                 col(427.0, i),
                 534.0,
-                !clip_on,
+                false,
                 now,
             );
         }
 
         // Limiter: 2 × 2 grid of 121-px cells.
-        let lim_on = self.module_header(ui, draw, host, 824.0, 266.0, ParamId::LimOn, now);
+        Self::module_header(draw, 824.0, 266.0, "LIMITER");
         let lcol = |i: usize| 834.0 + i as f32 * 125.0 + 60.5;
         self.knob(
             ui,
@@ -1509,7 +1569,7 @@ impl EditorUi {
             KnobSize::Small,
             lcol(0),
             504.0,
-            !lim_on,
+            false,
             now,
         );
         self.knob(
@@ -1520,7 +1580,7 @@ impl EditorUi {
             KnobSize::Small,
             lcol(1),
             504.0,
-            !lim_on,
+            false,
             now,
         );
         self.knob(
@@ -1531,52 +1591,25 @@ impl EditorUi {
             KnobSize::Small,
             lcol(0),
             576.0,
-            !lim_on,
+            false,
             now,
         );
-        self.dimmed_toggle(
+        self.toggle(
             ui,
             draw,
             host,
             ParamId::AutoRel,
             (961.0, 586.0, 117.0, 20.0),
-            !lim_on,
             now,
         );
-        self.dimmed_toggle(
+        self.toggle(
             ui,
             draw,
             host,
             ParamId::TruePeak,
             (961.0, 610.0, 117.0, 20.0),
-            !lim_on,
             now,
         );
-    }
-
-    /// A toggle inside a module that may be switched off (drawn at 40% opacity).
-    #[allow(clippy::too_many_arguments)]
-    fn dimmed_toggle(
-        &mut self,
-        ui: &Ui,
-        draw: &Draw,
-        host: &mut dyn ParamHost,
-        id: ParamId,
-        rect: (f32, f32, f32, f32),
-        dim: bool,
-        now: f64,
-    ) {
-        if dim {
-            let mut p = draw.painter.clone();
-            p.multiply_opacity(0.4);
-            let d = Draw {
-                painter: &p,
-                px: draw.px,
-            };
-            self.toggle(ui, &d, host, id, rect, now);
-        } else {
-            self.toggle(ui, draw, host, id, rect, now);
-        }
     }
 
     fn footer(
@@ -1637,33 +1670,78 @@ impl EditorUi {
             self.toggle_menu(Menu::Dither);
         }
 
-        // Right side, from the right edge: MATCHED BYPASS, DELTA, LAT.
+        // Right side, from the right edge: COMPARE, DELTA, DELTA SOLO, MATCH indicator, LAT.
         let mut right = BASE_WIDTH - 10.0;
-        let wb = Self::button_width(draw, "MATCHED BYPASS");
-        let hovered = self.toggle(
+        let (cx, hovered) = self.segmented(
             ui,
             draw,
             host,
-            ParamId::MatchedBypass,
-            (right - wb, y, wb, h),
+            ParamId::Compare,
+            crate::spec::COMPARE_CHOICES,
+            right,
+            (y, h),
+            theme::NEUTRAL,
+            now,
+        );
+        let compare = ParamId::Compare.unnormalize(host.normalized(ParamId::Compare)) as usize;
+        let r = self.meters.readout;
+        if hovered {
+            let text = match compare {
+                1 => format!(
+                    "Comparing: the processed signal plays {:.1} dB down, at the dry loudness. The match is frozen while you compare; OFF returns to full level.",
+                    -r.match_gain_db
+                ),
+                2 => "Comparing: the dry input at unity. WET plays the processed signal at the dry loudness; OFF returns to full level.".to_owned(),
+                _ => ParamId::Compare.spec().hint.to_owned(),
+            };
+            self.hint = Some(("COMPARE".to_owned(), text));
+        }
+        right = cx - 4.0;
+        let cw = draw.text_width("COMPARE", 8.0);
+        draw.text(right - cw, y + 6.0, "COMPARE", 8.0, theme::DIM);
+        right -= cw + 12.0;
+        let wd = Self::button_width(draw, "DELTA");
+        self.toggle(ui, draw, host, ParamId::Delta, (right - wd, y, wd, h), now);
+        right -= wd + 4.0;
+        // DELTA SOLO (#13): which module delta plays; yellow only while delta plays.
+        let delta_on = host.normalized(ParamId::Delta) >= 0.5;
+        let (sx, hovered) = self.segmented(
+            ui,
+            draw,
+            host,
+            ParamId::DeltaSolo,
+            crate::spec::DELTA_SOLO_CHOICES,
+            right,
+            (y, h),
+            if delta_on {
+                theme::DELTA
+            } else {
+                theme::NEUTRAL
+            },
             now,
         );
         if hovered {
-            let r = self.meters.readout;
-            let text = if r.comparing {
-                format!(
-                    "Comparing: the wet signal plays {:.1} dB down, at the dry loudness. Any other change ends the comparison.",
-                    -r.match_gain_db
-                )
-            } else {
-                "Plays the dry input. Released, the wet signal plays at the dry loudness until you change a setting.".to_owned()
-            };
-            self.hint = Some(("MATCHED BYPASS".to_owned(), text));
+            self.param_hint(ParamId::DeltaSolo, "DELTA SOLO");
         }
-        right -= wb + 8.0;
-        let wd = Self::button_width(draw, "DELTA");
-        self.toggle(ui, draw, host, ParamId::Delta, (right - wd, y, wd, h), now);
-        right -= wd + 8.0;
+        right = sx - 8.0;
+        // Whenever the output is turned down for the comparison, say so.
+        if compare == 1 && r.match_gain_db < -0.05 {
+            let text = format!("MATCH {:.1} dB", r.match_gain_db);
+            let tw = draw.text_width(&text, 8.0) + 12.0;
+            draw.fill(right - tw, y, tw, h, theme::DELTA);
+            draw.text_centered(right - tw / 2.0, y + 6.0, &text, 8.0, theme::BTN_ON_TEXT);
+            let resp = self.interact(ui, draw, "match", (right - tw, y, tw, h), Sense::hover());
+            if resp.hovered() {
+                self.hint = Some((
+                    "MATCH".to_owned(),
+                    format!(
+                        "The processed signal is {:.1} dB down so it is as loud as the dry input (frozen when COMPARE left OFF).",
+                        -r.match_gain_db
+                    ),
+                ));
+            }
+            right -= tw + 8.0;
+        }
         let lat = match (telemetry.latency_samples(), telemetry.sample_rate()) {
             (Some(samples), Some(rate)) if rate > 0.0 => {
                 format!("LAT {:.1} ms", samples as f32 / rate * 1000.0)

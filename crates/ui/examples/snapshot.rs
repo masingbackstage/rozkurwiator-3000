@@ -206,7 +206,16 @@ impl Sim {
     /// Processes `len` samples as one history frame.
     fn chunk(&mut self, host: &DemoHost, len: u32) {
         use std::f32::consts::TAU;
+        // BALANCE lifts the clipper threshold above the ceiling; the limiter does the rest.
         let curve = curve_params(host);
+        self.meters.clip_offset_db = curve.clip_offset_db;
+        // COMPARE WET: a plausible frozen match for the demo material.
+        self.meters.comparing = host.plain(ParamId::Compare) >= 0.5;
+        self.meters.match_gain_db = if host.plain(ParamId::Compare) == 1.0 {
+            -8.6
+        } else {
+            0.0
+        };
         let transfer = rozkurwiator_ui::curve::Transfer::default();
         let ceil = lin(host.plain(ParamId::Ceiling));
         let push = lin(host.plain(ParamId::Push));
@@ -214,7 +223,7 @@ impl Sim {
         let a_det = 1.0 - (-TAU * 1500.0 / FS).exp();
         let a_rel = 1.0 - (-1.0 / (host.plain(ParamId::LimRel) / 1000.0 * FS)).exp();
         let trim = lin(host.plain(ParamId::OutTrim));
-        let (clip_on, lim_on) = (host.on(ParamId::ClipOn), host.on(ParamId::LimOn));
+        let (clip_on, lim_on) = (true, true);
 
         let (mut in_pk, mut out_pk, mut pre_pk, mut post_pk, mut push_pk, mut min_g) =
             (0f32, 0f32, 0f32, 0f32, 0f32, 1f32);
@@ -388,14 +397,17 @@ impl Sim {
 fn curve_params(host: &DemoHost) -> rozkurwiator_ui::curve::CurveParams {
     rozkurwiator_ui::curve::CurveParams {
         ceiling_db: host.plain(ParamId::Ceiling),
-        sat_on: host.on(ParamId::SatOn),
+        sat_on: true,
         sat_amount: host.plain(ParamId::SatAmt),
         sat_character: host.plain(ParamId::SatChar),
         sat_mix: host.plain(ParamId::SatMix),
-        clip_on: host.on(ParamId::ClipOn),
+        clip_on: true,
         clip_shape: host.plain(ParamId::ClipShape),
         clip_symmetry: host.plain(ParamId::ClipSym),
-        clip_offset_db: 0.0,
+        clip_offset_db: rozkurwiator_dsp::params::clip_offset_db(
+            host.plain(ParamId::Push),
+            host.plain(ParamId::Balance),
+        ),
     }
 }
 
@@ -830,6 +842,26 @@ fn main() {
             zoom: 2.0,
             scope: over_ceiling,
             params: &[(ParamId::Push, 18.0)],
+            ..Shot::DEFAULT
+        },
+        // BALANCE 0: the clipper threshold 6 dB above the ceiling, the limiter does the rest.
+        Shot {
+            name: "curve-balance-0",
+            tab: Tab::Curve,
+            params: &[(ParamId::Balance, 0.0)],
+            ..Shot::DEFAULT
+        },
+        Shot {
+            name: "compare-wet",
+            hover: Some((1040.0, 668.0)),
+            click: Some((1040.0, 668.0)),
+            ..Shot::DEFAULT
+        },
+        Shot {
+            name: "delta-solo",
+            hover: Some((842.0, 668.0)),
+            click: Some((842.0, 668.0)),
+            params: &[(ParamId::Delta, 1.0)],
             ..Shot::DEFAULT
         },
         Shot {
