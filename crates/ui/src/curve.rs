@@ -17,7 +17,7 @@ pub struct CurveParams {
     pub sat_on: bool,
     /// Saturation drive, 0–100 %.
     pub sat_amount: f32,
-    /// Even/odd balance, 0–100 %.
+    /// EVEN/ODD, 0–100 %: odd only, equal at 50, even only.
     pub sat_character: f32,
     /// Saturation mix, 0–100 %.
     pub sat_mix: f32,
@@ -109,6 +109,8 @@ pub fn saturation_curve(x: f32, p: &CurveParams) -> f32 {
         even_odd: p.sat_character,
         mix: p.sat_mix,
         ceiling_db: p.ceiling_db,
+        // The drawn curve is the one above FREQ.
+        freq_hz: 0.0,
     };
     saturation::transfer(x, &sp)
 }

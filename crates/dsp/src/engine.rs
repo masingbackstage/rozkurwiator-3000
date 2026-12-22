@@ -23,7 +23,7 @@
 //! # Clipper and limiter share Push (BALANCE, #15)
 //!
 //! The clipper's threshold sits [`clip_offset_db`] above the internal ceiling:
-//! `o = min((1 − BALANCE) · Push, 6 dB)`, and the limiter brings down what the clipper leaves
+//! `o = (1 − BALANCE) · min(Push, 6 dB)`, and the limiter brings down what the clipper leaves
 //! above it, so the harder Push goes, the more both work. Only the threshold moves; the
 //! clipper stays scale-invariant (its ride budget and trim follow `T·10^(o/20)`). The offset
 //! is smoothed like Push (20 ms one-pole on the linear factor) and, while it moves, the

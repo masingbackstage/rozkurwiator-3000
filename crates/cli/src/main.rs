@@ -15,6 +15,7 @@ use std::process::ExitCode;
 use clap::{Parser, Subcommand, ValueEnum};
 use rozkurwiator_cli::analyze::{self, Analysis};
 use rozkurwiator_cli::{bench, corpus, render, wav};
+use rozkurwiator_dsp::params::{SAT_FREQ_MAX_HZ, parse_sat_freq};
 use rozkurwiator_dsp::{ClipMode, DeltaSolo, DitherMode, EngineParams, Oversampling, presets};
 
 #[derive(Parser)]
@@ -138,12 +139,15 @@ struct ParamArgs {
     /// Saturation drive, %, 0 to 100.
     #[arg(long)]
     sat_drive: Option<f32>,
-    /// Saturation even/odd character, %, 0 to 100.
+    /// Saturation EVEN/ODD, %: 0 adds odd harmonics only, 50 both equally, 100 even only.
     #[arg(long)]
     sat_char: Option<f32>,
     /// Saturation mix, %, 0 to 100.
     #[arg(long)]
     sat_mix: Option<f32>,
+    /// Saturate only above this frequency, Hz, 20 to 2000; 0 or "off" saturates the whole band.
+    #[arg(long, value_parser = sat_freq_arg)]
+    sat_freq: Option<f32>,
     /// Diagnostic: clipper stage on or off (not a plugin parameter).
     #[arg(long)]
     clip: Option<Switch>,
@@ -162,7 +166,7 @@ struct ParamArgs {
     /// Clipper symmetry, %, -100 to 100.
     #[arg(long, allow_negative_numbers = true)]
     clip_sym: Option<f32>,
-    /// BALANCE, %, 0 (limiter takes Push) to 100 (clipper takes Push).
+    /// BALANCE, %, 0 (more limiter) to 100 (the clipper does it all), about even at 50.
     #[arg(long)]
     balance: Option<f32>,
     /// Diagnostic: limiter stage on or off (not a plugin parameter; TP safety still holds the
@@ -259,6 +263,10 @@ enum DeltaSoloArg {
     Lim,
 }
 
+fn sat_freq_arg(text: &str) -> Result<f32, String> {
+    parse_sat_freq(text).ok_or_else(|| "expected a frequency in Hz, or \"off\"".to_owned())
+}
+
 impl ParamArgs {
     /// The parameters and the Learn target (from --target, else none).
     fn to_engine_params(&self) -> Result<EngineParams, String> {
@@ -282,6 +290,7 @@ impl ParamArgs {
         float(self.sat_drive, 0.0, 100.0, &mut p.sat_amount);
         float(self.sat_char, 0.0, 100.0, &mut p.sat_character);
         float(self.sat_mix, 0.0, 100.0, &mut p.sat_mix);
+        float(self.sat_freq, 0.0, SAT_FREQ_MAX_HZ, &mut p.sat_freq_hz);
         float(self.clip_shape, 0.0, 100.0, &mut p.clip_shape);
         float(self.clip_detail, 0.0, 100.0, &mut p.clip_detail);
         float(self.clip_sym, -100.0, 100.0, &mut p.clip_symmetry);

@@ -152,11 +152,35 @@ pub const DEFAULT_CLIP_SPEED: f32 = 50.0;
 /// Largest clipper threshold offset above the ceiling that BALANCE can set, dB.
 pub const MAX_CLIP_OFFSET_DB: f32 = 6.0;
 
-/// The clipper threshold's offset above the ceiling, dB, for a Push and BALANCE (#15).
+/// Default EVEN/ODD, percent: the 2nd harmonic leads the 3rd by about 26 dB. At the default
+/// Drive it is the curve of the 50% of before #32 ([`legacy_even_odd`]).
+pub const DEFAULT_EVEN_ODD: f32 = 96.862;
+
+/// The default EVEN/ODD before #32, on the scale of that time.
+pub const LEGACY_DEFAULT_EVEN_ODD: f32 = 50.0;
+
+/// The default DRIVE, percent.
+pub const DEFAULT_DRIVE: f32 = 30.0;
+
+/// Converts an EVEN/ODD saved before #32, when it set the curve's bias `t = 0.577 · EO`, to
+/// the one that gives the same curve at the saved Drive (percent, on today's scale). At Drive 0
+/// there is no curve to match; it uses the default Drive.
+pub fn legacy_even_odd(drive: f32, even_odd: f32) -> f32 {
+    use crate::saturation::curve::{drive_thd, even_odd_for_bias};
+    if !even_odd.is_finite() {
+        return even_odd;
+    }
+    let drive = if drive > 0.0 { drive } else { DEFAULT_DRIVE };
+    let t = 0.577 * f64::from((even_odd / 100.0).clamp(0.0, 1.0));
+    (100.0 * even_odd_for_bias(drive_thd(f64::from(drive)), t)) as f32
+}
+
+/// The clipper threshold's offset above the ceiling, dB, for a Push and BALANCE (#15, #29).
 ///
-/// `o = min((1 − balance) · Push, MAX_CLIP_OFFSET_DB)`: BALANCE is the share of Push the
-/// clipper takes. At 100% the clipper sits at the ceiling and does all the work; lower, it
-/// sits higher and the limiter brings the rest down, and both work harder as Push rises.
+/// `o = (1 − balance) · min(Push, MAX_CLIP_OFFSET_DB)`: at 100% the clipper sits at the
+/// ceiling and does all the work; lower, it sits higher and the limiter brings the rest down.
+/// The whole travel is live at every Push, and 50% is about an even split of the gain
+/// reduction. Both work harder as Push rises.
 pub fn clip_offset_db(push_db: f32, balance: f32) -> f32 {
     let share = 1.0 - (balance / 100.0).clamp(0.0, 1.0);
     let push = if push_db.is_finite() {
@@ -164,13 +188,28 @@ pub fn clip_offset_db(push_db: f32, balance: f32) -> f32 {
     } else {
         0.0
     };
-    (share * push).min(MAX_CLIP_OFFSET_DB)
+    share * push.min(MAX_CLIP_OFFSET_DB)
 }
 
-/// Default BALANCE, percent. Tuned so that, with the Default preset learned to −4 LUFS, the
-/// limiter averages about 1–2 dB of gain reduction on dense material (pink noise 1.3 dB,
-/// drum and bass 2.0 dB, kick and bass 1.0 dB) while the clipper does the rest.
-pub const DEFAULT_BALANCE: f32 = 93.0;
+/// Default BALANCE, percent: a clipper offset of 0.98 dB. With the Default preset learned to
+/// −4 LUFS the limiter averages about 1–2 dB of gain reduction on dense material while the
+/// clipper does the rest. It is the 93% of before #29 at the default Push of 14 dB
+/// ([`legacy_balance`]).
+pub const DEFAULT_BALANCE: f32 = 83.67;
+
+/// The default BALANCE before #29, on the scale of that time.
+pub const LEGACY_DEFAULT_BALANCE: f32 = 93.0;
+
+/// Converts a BALANCE saved before #29, when the offset was
+/// `min((1 − balance) · Push, MAX_CLIP_OFFSET_DB)`, to the one that gives the same offset at
+/// the saved Push. Up to 6 dB of Push (0 included) the two scales are the same.
+pub fn legacy_balance(push_db: f32, balance: f32) -> f32 {
+    if !(push_db > MAX_CLIP_OFFSET_DB && balance.is_finite()) {
+        return balance;
+    }
+    let share = 1.0 - (balance / 100.0).clamp(0.0, 1.0);
+    100.0 * (1.0 - (share * push_db / MAX_CLIP_OFFSET_DB).min(1.0))
+}
 
 /// BALANCE for settings saved before BALANCE existed (host state, A/B slots, user presets):
 /// the clipper sat at the ceiling, which is BALANCE 100 %.
@@ -180,6 +219,68 @@ pub const LEGACY_BALANCE: f32 = 100.0;
 /// keep their sound: `(3 / 10)^(1 / 1.5)`. The old 100% is today's redline.
 pub fn legacy_drive(drive: f32) -> f32 {
     drive * REDLINE_DRIVE / 100.0
+}
+
+/// Bottom of the saturation's FREQ knob, Hz. At and below it the filter is OFF: the whole band
+/// is saturated.
+pub const SAT_FREQ_MIN_HZ: f32 = 20.0;
+
+/// Top of the saturation's FREQ knob, Hz.
+pub const SAT_FREQ_MAX_HZ: f32 = 2_000.0;
+
+/// FREQ switched off.
+pub const SAT_FREQ_OFF: f32 = 0.0;
+
+/// Travel of the FREQ knob in octaves above [`SAT_FREQ_MIN_HZ`]: `log2(2000 / 20)`.
+pub const SAT_FREQ_OCTAVES: f32 = 6.643_856;
+
+/// FREQ in Hz ([`SAT_FREQ_OFF`] at the bottom) for a knob `octaves` above [`SAT_FREQ_MIN_HZ`].
+pub fn sat_freq_from_octaves(octaves: f32) -> f32 {
+    if octaves >= SAT_FREQ_OCTAVES {
+        SAT_FREQ_MAX_HZ
+    } else if octaves > 0.0 {
+        SAT_FREQ_MIN_HZ * octaves.exp2()
+    } else {
+        SAT_FREQ_OFF
+    }
+}
+
+/// The inverse of [`sat_freq_from_octaves`]: 0 for OFF and everything up to
+/// [`SAT_FREQ_MIN_HZ`].
+pub fn sat_freq_to_octaves(hz: f32) -> f32 {
+    if hz > SAT_FREQ_MIN_HZ {
+        (hz / SAT_FREQ_MIN_HZ).log2().min(SAT_FREQ_OCTAVES)
+    } else {
+        0.0
+    }
+}
+
+/// FREQ as shown to the user: `OFF`, `200 Hz`, `1.25 kHz`.
+pub fn format_sat_freq(hz: f32) -> String {
+    if hz > SAT_FREQ_MIN_HZ {
+        if hz < 999.5 {
+            format!("{hz:.0} Hz")
+        } else {
+            format!("{:.2} kHz", hz / 1000.0)
+        }
+    } else {
+        "OFF".to_owned()
+    }
+}
+
+/// Parses what [`format_sat_freq`] writes, and plain numbers in Hz.
+pub fn parse_sat_freq(text: &str) -> Option<f32> {
+    let s = text.trim().to_ascii_lowercase();
+    if s == "off" {
+        return Some(SAT_FREQ_OFF);
+    }
+    let s = s.strip_suffix("hz").unwrap_or(&s).trim_end();
+    let (s, scale) = match s.strip_suffix('k') {
+        Some(s) => (s, 1000.0),
+        None => (s, 1.0),
+    };
+    let hz: f32 = s.trim().parse().ok()?;
+    hz.is_finite().then_some(hz * scale)
 }
 
 /// DRIVE above this, percent, is past the redline: more than 3% nominal THD, the distortion
@@ -209,6 +310,9 @@ pub struct EngineParams {
     pub sat_character: f32,
     /// Saturation dry/wet, percent, `0..=100`.
     pub sat_mix: f32,
+    /// FREQ (#34), Hz: only what lies above it is saturated. [`SAT_FREQ_MIN_HZ`] and below is
+    /// OFF (the whole band), up to [`SAT_FREQ_MAX_HZ`].
+    pub sat_freq_hz: f32,
 
     /// Detail clipper stage on. Diagnostic only, like [`EngineParams::sat_on`].
     pub clip_on: bool,
@@ -223,7 +327,7 @@ pub struct EngineParams {
     /// SPEED of the transparent clip, percent: 0 keeps the wave's shape, 100 is closest to a
     /// clipper ([`crate::clipper::transparent::release_ms`]).
     pub clip_speed: f32,
-    /// BALANCE (CLIP ↔ LIM), percent, `0..=100`: the share of Push the clipper takes. See
+    /// BALANCE (LIM ↔ CLIP), percent, `0..=100`: how the gain reduction is shared. See
     /// [`clip_offset_db`].
     pub balance: f32,
 
@@ -265,9 +369,10 @@ impl Default for EngineParams {
             ceiling_db: -0.1,
             out_trim_db: 0.0,
             sat_on: true,
-            sat_amount: 30.0,
-            sat_character: 50.0,
+            sat_amount: DEFAULT_DRIVE,
+            sat_character: DEFAULT_EVEN_ODD,
             sat_mix: 100.0,
+            sat_freq_hz: SAT_FREQ_OFF,
             clip_on: true,
             clip_mode: ClipMode::Clip,
             clip_shape: 75.0,
@@ -313,12 +418,104 @@ mod tests {
     }
 
     #[test]
+    fn sat_freq_scale_and_text() {
+        assert_eq!(sat_freq_from_octaves(0.0), SAT_FREQ_OFF);
+        assert_eq!(sat_freq_to_octaves(SAT_FREQ_OFF), 0.0);
+        assert_eq!(sat_freq_to_octaves(20.0), 0.0);
+        assert_eq!(sat_freq_from_octaves(SAT_FREQ_OCTAVES), SAT_FREQ_MAX_HZ);
+        // Logarithmic: the middle of the travel is the geometric mean.
+        assert!((sat_freq_from_octaves(0.5 * SAT_FREQ_OCTAVES) - 200.0).abs() < 0.01);
+        for hz in [25.0, 80.0, 200.0, 999.0, 1500.0] {
+            let back = sat_freq_from_octaves(sat_freq_to_octaves(hz));
+            assert!((back / hz - 1.0).abs() < 1e-5, "{hz}: {back}");
+        }
+        for (hz, text) in [
+            (SAT_FREQ_OFF, "OFF"),
+            (200.0, "200 Hz"),
+            (999.7, "1.00 kHz"),
+            (1250.0, "1.25 kHz"),
+        ] {
+            assert_eq!(format_sat_freq(hz), text);
+            let back = parse_sat_freq(text).unwrap();
+            assert!((back - hz).abs() < 0.5, "{text}: {back}");
+        }
+        assert_eq!(parse_sat_freq("300"), Some(300.0));
+        assert_eq!(parse_sat_freq(" 1.5k "), Some(1500.0));
+        assert_eq!(parse_sat_freq("loud"), None);
+        assert_eq!(parse_sat_freq("inf"), None);
+    }
+
+    #[test]
     fn clip_offset_follows_push_and_balance() {
         assert_eq!(clip_offset_db(14.0, 100.0), 0.0);
-        assert!((clip_offset_db(14.0, 70.0) - 4.2).abs() < 1e-5);
+        assert!((clip_offset_db(14.0, 50.0) - 3.0).abs() < 1e-5);
+        assert!((clip_offset_db(4.0, 50.0) - 2.0).abs() < 1e-5);
         assert_eq!(clip_offset_db(30.0, 0.0), MAX_CLIP_OFFSET_DB);
+        assert_eq!(clip_offset_db(0.0, 0.0), 0.0);
         assert_eq!(clip_offset_db(-3.0, 50.0), 0.0);
         assert_eq!(clip_offset_db(f32::NAN, 50.0), 0.0);
         assert_eq!(clip_offset_db(10.0, 150.0), 0.0);
+    }
+
+    /// An old EVEN/ODD loads with the curve it had, at every Drive.
+    #[test]
+    fn legacy_even_odd_keeps_the_curve() {
+        use crate::saturation::curve::{Curve, drive_thd, g_for_thd};
+        for drive in [0.5_f32, 7.0, 9.0, 13.444, 30.0, 45.0, 60.0, 100.0] {
+            for eo in (0..=100).step_by(5) {
+                let t = 0.577 * f64::from(eo) / 100.0;
+                let old = Curve::new(g_for_thd(drive_thd(f64::from(drive)), t), t);
+                let new = legacy_even_odd(drive, eo as f32);
+                assert!((0.0..=100.0).contains(&new), "{drive} {eo}: {new}");
+                let new = Curve::from_settings(f64::from(drive), f64::from(new));
+                let (mut err, mut peak) = (0.0_f64, 0.0_f64);
+                for i in -50..=50 {
+                    let u = f64::from(i) * 0.1;
+                    err = err.max((new.h(u) - old.h(u)).abs());
+                    peak = peak.max(old.h(u).abs());
+                }
+                // Below 0.01 dB of what the saturation adds.
+                assert!(err < 1e-3 * peak, "{drive}% {eo}%: {err:e} of {peak:e}");
+            }
+        }
+        let default = legacy_even_odd(DEFAULT_DRIVE, LEGACY_DEFAULT_EVEN_ODD);
+        assert!((default - DEFAULT_EVEN_ODD).abs() < 1e-3, "{default}");
+        assert_eq!(legacy_even_odd(0.0, 50.0), default);
+        assert!(legacy_even_odd(f32::NAN, 50.0).is_finite());
+    }
+
+    /// The offset before #29.
+    fn old_offset(push_db: f32, balance: f32) -> f32 {
+        ((1.0 - balance / 100.0) * push_db).min(MAX_CLIP_OFFSET_DB)
+    }
+
+    /// No dead zone (#29): at Push 6, 14 and 24 dB every step of BALANCE moves the threshold
+    /// by the same amount, over the full 6 dB.
+    #[test]
+    fn balance_has_no_dead_zone() {
+        for push in [6.0, 14.0, 24.0] {
+            assert_eq!(clip_offset_db(push, 0.0), MAX_CLIP_OFFSET_DB);
+            for b in (0..100).step_by(5) {
+                let b = b as f32;
+                let step = clip_offset_db(push, b) - clip_offset_db(push, b + 5.0);
+                assert!((step - 0.3).abs() < 1e-4, "Push {push}, {b}%: {step} dB");
+            }
+        }
+    }
+
+    #[test]
+    fn legacy_balance_keeps_the_offset() {
+        for push in [0.0, 0.1, 3.0, 6.0, 6.1, 10.0, 14.0, 20.0, 24.0] {
+            for b in 0..=100 {
+                let old = b as f32;
+                let new = legacy_balance(push, old);
+                assert!((0.0..=100.0).contains(&new), "Push {push}, {old}%: {new}");
+                let (was, is) = (old_offset(push, old), clip_offset_db(push, new));
+                assert!((was - is).abs() < 1e-4, "Push {push}, {old}%: {was} {is}");
+            }
+        }
+        // The defaults and factory presets keep their offsets.
+        let old = legacy_balance(14.0, LEGACY_DEFAULT_BALANCE);
+        assert!((old - DEFAULT_BALANCE).abs() < 0.01, "{old}");
     }
 }

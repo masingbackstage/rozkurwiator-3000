@@ -12,7 +12,7 @@ use rozkurwiator_cli::render;
 use rozkurwiator_dsp::EngineParams;
 use rozkurwiator_dsp::presets;
 
-/// Largest clipper gain reduction (dB, real-time render, Default + Learn, BALANCE 93%) with
+/// Largest clipper gain reduction (dB, real-time render, Default + Learn, BALANCE 93% before #29) with
 /// the #16 saturation and M7's auto release, i.e. before the density-driven release of #14.
 /// The clipper's share that #16 added (its tape Drive no longer soft-limits peaks by several
 /// dB) is in here, so the test isolates what the limiter's release costs. For reference,

@@ -143,7 +143,7 @@ fn drive_is_calibrated_by_thd() {
         }
         eprintln!("static THD at u = {}: {line}", curve::DRIVE_REF_U);
     }
-    assert_eq!(curve::drive_to_g(0.0, 0.3), 0.0);
+    assert_eq!(Curve::from_settings(0.0, 50.0).g(), 0.0);
     assert!(Curve::from_settings(0.0, 50.0).is_identity());
     assert!(!Curve::from_settings(0.2, 50.0).is_identity());
     assert!((curve::drive_thd(30.0) - 0.10 * 0.3f64.powf(1.5)).abs() < 1e-12);
@@ -173,7 +173,7 @@ fn tape_harmonics_at_default_push() {
     let mut table = String::from("input   u     | drive:  THD      H2 dBc   H3 dBc  (H2 − H3)\n");
     for input_dbfs in [-14.0, -6.0, 0.0] {
         let u = 10f64.powf((input_dbfs + push_db) / 20.0);
-        for drive in [0.0f32, 10.0, 30.0, 50.0, 100.0] {
+        for drive in [0.0f32, 10.0, 30.0, 44.8, 50.0, 100.0] {
             let p = SaturationParams { drive, ..params() };
             let (thd, h2, h3) = stage_harmonics(&p, u);
             table += &format!(
@@ -440,14 +440,57 @@ fn even_odd_harmonics_and_dc() {
         } else {
             assert!(h2 > -40.0, "{h2}");
         }
-        if eo >= 50.0 {
-            // Even dominates at full drive from 50% up; the cubic term vanishes at 100%.
-            assert!(h2 - h3 > 9.0, "{h2} {h3}");
+        if eo == 50.0 {
+            assert!((h2 - h3).abs() < 3.0, "{h2} {h3}");
         }
         if eo == 100.0 {
-            assert!(h2 - h3 > 45.0, "{h2} {h3}");
+            assert!(h2 - h3 > 60.0, "{h2} {h3}");
         }
         assert!(db(mean.abs() / t) < -100.0, "DC {}", db(mean.abs() / t));
+    }
+}
+
+/// EVEN/ODD (#32) through the stage at the calibration level (`u = 4`, 8x): 0% has no 2nd
+/// harmonic, at 50% the 2nd and 3rd are within 3 dB, at 100% the 3rd is at least 60 dB below
+/// the 2nd, at every Drive, and H2/H3 rises over the whole travel without a dead or jumpy part.
+#[test]
+fn even_odd_sets_the_harmonic_ratio() {
+    for drive in [10.0, 30.0, 45.0, 70.0, 100.0] {
+        let at = |even_odd: f32| {
+            let (_, h2, h3) = stage_harmonics(
+                &SaturationParams {
+                    drive,
+                    even_odd,
+                    ..params()
+                },
+                4.0,
+            );
+            (db(h2), db(h3))
+        };
+        let (h2, h3) = at(0.0);
+        assert!(h2 < -120.0 && h3 > -55.0, "drive {drive}, 0%: {h2} {h3}");
+        let mut line = format!("drive {drive:>3}%, H2 - H3:  0%: {h2:.0}/{h3:.1} dBc");
+        let mut last: Option<f64> = None;
+        for eo in (10..=90).step_by(10) {
+            let (h2, h3) = at(eo as f32);
+            let ratio = h2 - h3;
+            line += &format!("  {eo}%: {ratio:+.1}");
+            if eo == 50 {
+                assert!(ratio.abs() < 3.0, "drive {drive}: {ratio}");
+            }
+            if let Some(last) = last {
+                let step = ratio - last;
+                assert!(
+                    (2.0..8.0).contains(&step),
+                    "drive {drive}, {eo}%: {step} dB"
+                );
+            }
+            last = Some(ratio);
+        }
+        let (h2, h3) = at(100.0);
+        line += &format!("  100%: {:+.1} dB", h2 - h3);
+        eprintln!("{line}");
+        assert!(h2 - h3 >= 60.0, "drive {drive}, 100%: {h2} {h3}");
     }
 }
 
@@ -548,13 +591,197 @@ fn transfer_curve_matches_static_saturation() {
     let x = 1.5 * t;
     assert!((transfer(x, &half) - 0.5 * (x + transfer(x, &p))).abs() < 1e-6);
     assert_eq!(SaturationParams::from(&EngineParams::default()), p);
-    let t50 = curve::even_odd_to_t(50.0);
-    assert!((curve::drive_to_g(30.0, t50) - 0.0284).abs() < 1e-3);
-    // A DRIVE saved before #30 maps to the curve it had; the redline is the old 100%.
-    let old = f64::from(rozkurwiator_dsp::params::legacy_drive(30.0));
-    assert!((curve::drive_to_g(old, t50) - 0.0085).abs() < 1e-4);
+    // The default is the curve from before #32: t = 0.577 · 50%.
+    assert!((c.g() - 0.0284).abs() < 1e-3 && (c.t() - 0.2885).abs() < 1e-4);
+    // Settings saved before #30 map to the curve they had; the redline is the old 100%.
+    use rozkurwiator_dsp::params::{legacy_drive, legacy_even_odd};
+    let old = legacy_drive(30.0);
+    let c = Curve::from_settings(f64::from(old), f64::from(legacy_even_odd(old, 50.0)));
+    assert!((c.g() - 0.0085).abs() < 1e-4 && (c.t() - 0.2885).abs() < 1e-4);
     let red = f64::from(rozkurwiator_dsp::params::REDLINE_DRIVE);
     assert!((curve::drive_thd(red) - 0.03).abs() < 1e-6);
+}
+
+/// Amplitude of the harmonic at `k·bin` of a steady tone through the stage.
+fn tone_spectrum(p: &SaturationParams, bin: usize, u: f64) -> Vec<f64> {
+    const N: usize = 16_384;
+    const SETTLE: usize = 24_000;
+    let t = f64::from(db_to_lin(p.ceiling_db));
+    let x = sine(
+        bin as f64 * f64::from(FS) / N as f64,
+        u * t,
+        SETTLE + N + 64,
+    );
+    let (y, _, lat) = run(p, 8, &x, &x);
+    amplitudes(&y[SETTLE + lat..SETTLE + lat + N])
+}
+
+/// FREQ (#34) at 200 Hz: a 50 Hz tone gets at least 20 dB less 2nd harmonic than with FREQ
+/// OFF, a 2 kHz tone keeps all of its harmonics, and neither fundamental changes level.
+#[test]
+fn freq_spares_the_lows() {
+    let off = SaturationParams {
+        drive: 50.0,
+        ..params()
+    };
+    let on = SaturationParams {
+        freq_hz: 200.0,
+        ..off
+    };
+    for (bin, name) in [(17usize, "50 Hz"), (683, "2 kHz")] {
+        let (a, b) = (tone_spectrum(&off, bin, 4.0), tone_spectrum(&on, bin, 4.0));
+        let change = |k: usize| db(b[k * bin] / a[k * bin]);
+        eprintln!(
+            "FREQ 200 Hz vs OFF, {name}: H1 {:+.3} dB, H2 {:+.2} dB, H3 {:+.2} dB",
+            change(1),
+            change(2),
+            change(3)
+        );
+        assert!(change(1).abs() < 0.1, "{name}: fundamental {}", change(1));
+        if bin == 17 {
+            assert!(change(2) < -20.0, "{name}: H2 {}", change(2));
+        } else {
+            assert!(change(2).abs() < 0.5, "{name}: H2 {}", change(2));
+            assert!(change(3).abs() < 0.5, "{name}: H3 {}", change(3));
+        }
+    }
+}
+
+/// FREQ never touches the dry signal: with Drive 0% (or MIX 0%) the output is bit for bit the
+/// delayed input at any setting. OFF, the bottom of the knob and invalid values are the same
+/// full-band saturation, bit for bit.
+#[test]
+fn freq_keeps_the_dry_signal_and_off_is_off() {
+    let mut rng = Rng(5);
+    let x: Vec<f32> = (0..20_000).map(|_| 2.0 * rng.next()).collect();
+    for freq_hz in [0.0, 25.0, 200.0, 2000.0] {
+        for (drive, mix) in [(0.0, 100.0), (100.0, 0.0)] {
+            let p = SaturationParams {
+                drive,
+                mix,
+                freq_hz,
+                ..params()
+            };
+            let (y, _, lat) = run(&p, 8, &x, &x);
+            assert_eq!(y[lat..], x[..x.len() - lat], "FREQ {freq_hz} drive {drive}");
+        }
+    }
+    let at = |freq_hz: f32| {
+        run(
+            &SaturationParams {
+                freq_hz,
+                ..params()
+            },
+            8,
+            &x,
+            &x,
+        )
+    };
+    let (off, _, lat) = at(0.0);
+    for freq_hz in [20.0, -5.0, f32::NAN] {
+        assert_eq!(at(freq_hz).0, off, "{freq_hz}");
+    }
+    let (on, _, lat_on) = at(200.0);
+    assert_ne!(on, off);
+    assert_eq!(lat, lat_on, "FREQ changed the latency");
+}
+
+/// Moving FREQ, including on and off, puts no click into the residual. A click is a corner
+/// in the waveform, measured as the largest third difference: it must stay at least 40 dB
+/// below what switching the filter hard would give, or below -90 dBFS where the two settings
+/// hardly differ.
+#[test]
+fn freq_automation_is_click_free() {
+    let t = f64::from(db_to_lin(-0.1));
+    // A cosine, so the switch falls on a peak of the residual rather than on a zero crossing.
+    let x: Vec<f32> = (0..48_000)
+        .map(|i| (2.0 * t * (TAU * 80.0 * i as f64 / 48_000.0).cos()) as f32)
+        .collect();
+    let kink = |r: &[f32]| {
+        r.windows(4).fold(0.0f64, |m, w| {
+            m.max(f64::from((w[3] - 3.0 * w[2] + 3.0 * w[1] - w[0]).abs()))
+        })
+    };
+    let at = |freq_hz: f32| SaturationParams {
+        freq_hz,
+        drive: 100.0,
+        even_odd: 0.0,
+        ..params()
+    };
+    for (f0, f1) in [
+        (0.0, 200.0),
+        (200.0, 0.0),
+        (0.0, 25.0),
+        (25.0, 0.0),
+        (30.0, 2000.0),
+        (2000.0, 30.0),
+        (0.0, 2000.0),
+        (2000.0, 0.0),
+    ] {
+        let (r, half) = residual_with_switch(&at(f0), &at(f1), 8, 8, &x);
+        let around = kink(&r[half - 2_000..half + 8_000]);
+        let steady = |f: f32| residual_with_switch(&at(f), &at(f), 8, 8, &x).0;
+        let (a, b) = (steady(f0), steady(f1));
+        let hard = (half..half + 600)
+            .map(|i| kink(&[a[i - 1], a[i], b[i + 1], b[i + 2]]))
+            .fold(0.0, f64::max);
+        eprintln!(
+            "FREQ {f0} -> {f1} Hz: corner {:.1} dBFS, hard switch {:.1} dBFS",
+            db(around),
+            db(hard)
+        );
+        assert!(
+            around < 0.01 * hard || db(around) < -90.0,
+            "{f0} -> {f1}: {around} vs {hard}"
+        );
+    }
+}
+
+/// Moving DRIVE or EVEN/ODD puts no click into the residual, though both change the shape of
+/// the curve (same measure as FREQ above).
+#[test]
+fn drive_and_even_odd_automation_is_click_free() {
+    let t = f64::from(db_to_lin(-0.1));
+    let kink = |r: &[f32]| {
+        r.windows(4).fold(0.0f64, |m, w| {
+            m.max(f64::from((w[3] - 3.0 * w[2] + 3.0 * w[1] - w[0]).abs()))
+        })
+    };
+    let x: Vec<f32> = (0..48_000)
+        .map(|i| (4.0 * t * (TAU * 80.0 * i as f64 / 48_000.0).cos()) as f32)
+        .collect();
+    let at = |(drive, even_odd): (f32, f32)| SaturationParams {
+        drive,
+        even_odd,
+        ..params()
+    };
+    for (from, to) in [
+        ((100.0, 0.0), (100.0, 100.0)),
+        ((100.0, 100.0), (100.0, 0.0)),
+        ((30.0, 50.0), (30.0, 100.0)),
+        ((10.0, 50.0), (100.0, 50.0)),
+        ((100.0, 50.0), (10.0, 50.0)),
+        ((10.0, 97.0), (100.0, 97.0)),
+        ((100.0, 97.0), (10.0, 97.0)),
+    ] {
+        let (r, half) = residual_with_switch(&at(from), &at(to), 8, 8, &x);
+        let around = kink(&r[half - 2_000..half + 8_000]);
+        let steady = |s| residual_with_switch(&at(s), &at(s), 8, 8, &x).0;
+        let (a, b) = (steady(from), steady(to));
+        let hard = (half..half + 600)
+            .map(|i| kink(&[a[i - 1], a[i], b[i + 1], b[i + 2]]))
+            .fold(0.0, f64::max);
+        eprintln!(
+            "drive/even-odd {from:?} -> {to:?}: corner {:.1} dBFS, hard switch {:.1} dBFS, steady {:.1}",
+            db(around),
+            db(hard),
+            db(kink(&a[10_000..]).max(kink(&b[10_000..])))
+        );
+        assert!(
+            around < 0.01 * hard,
+            "{from:?} -> {to:?}: {around} vs {hard}"
+        );
+    }
 }
 
 /// Release-mode CPU measurement: `cargo test --release -p rozkurwiator-dsp --test saturation
@@ -569,14 +796,27 @@ fn bench_realtime_factor() {
     let x: Vec<f32> = (0..len)
         .map(|i| 2.0 * t * (0.5 * (i as f32 * 0.013).sin() + 0.5 * rng.next()))
         .collect();
-    for (name, p) in [("default", params())] {
+    let on = SaturationParams {
+        freq_hz: 200.0,
+        ..params()
+    };
+    let moved = SaturationParams {
+        drive: 60.0,
+        ..params()
+    };
+    for (name, p, other) in [
+        ("default", params(), params()),
+        ("FREQ 200 Hz", on, on),
+        ("DRIVE moving", params(), moved),
+    ] {
         for factor in [1u32, 2, 4, 8, 16] {
             let mut sat = Saturation::new(FS, BLOCK);
             sat.set_oversampling(factor);
             sat.set_params(&p);
             let (mut l, mut r) = (x.clone(), x.clone());
             let start = std::time::Instant::now();
-            for (cl, cr) in l.chunks_mut(BLOCK).zip(r.chunks_mut(BLOCK)) {
+            for (i, (cl, cr)) in l.chunks_mut(BLOCK).zip(r.chunks_mut(BLOCK)).enumerate() {
+                sat.set_params(if i % 2 == 0 { &p } else { &other });
                 sat.process(cl, cr);
             }
             let elapsed = start.elapsed().as_secs_f64();
