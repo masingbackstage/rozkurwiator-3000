@@ -31,6 +31,7 @@ pub enum ParamId {
     ClipDetail,
     ClipSym,
     ClipSpeed,
+    Attack,
     LimLook,
     LimRel,
     AutoRel,
@@ -46,7 +47,7 @@ pub enum ParamId {
 }
 
 /// Number of parameters.
-pub const PARAM_COUNT: usize = 25;
+pub const PARAM_COUNT: usize = 26;
 
 /// How a normalized value maps to the plain value of a float parameter.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -247,6 +248,14 @@ static SPECS: [ParamSpec; PARAM_COUNT] = [
         hint: "How fast the transparent clip lets go. 0% keeps a bass note a clean wave, 100% is dense and close to a clipper, but with rounded tops.",
     },
     ParamSpec {
+        key: "attack",
+        label: "ATTACK",
+        kind: float(0.0, 100.0, "%", 0, false, false),
+        default: 0.0,
+        color: theme::CLIP,
+        hint: "More = hits keep more punch in loud masters: what follows a clipped hit sinks for a moment. 50% is a good start. Loud toms get a bit dirtier.",
+    },
+    ParamSpec {
         key: "lim_look",
         label: "LOOKAHEAD",
         kind: float(0.5, 5.0, "ms", 1, false, false),
@@ -369,6 +378,7 @@ impl ParamId {
         ParamId::ClipDetail,
         ParamId::ClipSym,
         ParamId::ClipSpeed,
+        ParamId::Attack,
         ParamId::LimLook,
         ParamId::LimRel,
         ParamId::AutoRel,
@@ -495,6 +505,8 @@ impl ParamId {
                 mapping: Mapping::SatFreq,
                 ..
             } => format_sat_freq(plain),
+            // As the plugin shows it: OFF for everything that rounds to 0%.
+            Kind::Float { .. } if self == ParamId::Attack && plain < 0.5 => "OFF".to_owned(),
             Kind::Float {
                 unit,
                 decimals,
@@ -597,6 +609,8 @@ mod tests {
         assert_eq!(f(ParamId::Ceiling, -0.1), "-0.1 dB");
         assert_eq!(f(ParamId::SatAmt, 30.0), "30 %");
         assert_eq!(f(ParamId::LimRel, 80.0), "80 ms");
+        assert_eq!(f(ParamId::Attack, 0.0), "OFF");
+        assert_eq!(f(ParamId::Attack, 50.0), "50 %");
         assert_eq!(f(ParamId::ClipSym, 0.0), "0 %");
         assert_eq!(f(ParamId::ClipSym, -35.0), "-35 %");
         assert_eq!(format_number(-0.04, 1, false), "0.0");

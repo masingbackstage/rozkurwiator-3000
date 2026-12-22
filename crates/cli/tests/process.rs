@@ -391,3 +391,20 @@ fn sat_freq_flag() {
     assert_eq!(render("freq_0.wav", &["--sat-freq", "0"]), base);
     assert_ne!(render("freq_2000.wav", &["--sat-freq", "2000"]), base);
 }
+
+/// `--attack` (#45): 0 and leaving it out are the same render; 50 is not.
+#[test]
+fn attack_flag() {
+    let input = tmp("attack_in.wav");
+    write_sine(&input, 2, 48_000, 9600, 0.5);
+    let render = |name: &str, args: &[&str]| {
+        let output = tmp(name);
+        let mut all = vec!["process", input.to_str().unwrap(), output.to_str().unwrap()];
+        all.extend(args);
+        rk3k(&all);
+        read_f32(&output).1
+    };
+    let base = render("attack_base.wav", &[]);
+    assert_eq!(render("attack_0.wav", &["--attack", "0"]), base);
+    assert_ne!(render("attack_50.wav", &["--attack", "50"]), base);
+}

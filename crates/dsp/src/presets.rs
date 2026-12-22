@@ -132,6 +132,7 @@ impl EngineParams {
             "clip_sym" => self.clip_symmetry = value,
             "clip_mode" => self.clip_mode = ClipMode::from_index(index),
             "clip_speed" => self.clip_speed = value,
+            "attack" => self.attack = value,
             "balance" => self.balance = value,
             "lim_look" => self.lim_lookahead_ms = value,
             "lim_rel" => self.lim_release_ms = value,

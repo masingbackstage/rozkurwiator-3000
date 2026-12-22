@@ -23,7 +23,7 @@ use rozkurwiator_dsp::{
 };
 use serde::{Deserialize, Serialize};
 
-use crate::format::{s2v, v2s};
+use crate::format::{s2v, s2v_or_off, v2s, v2s_or_off};
 
 /// Default target loudness for the meters and Learn, LUFS.
 pub use rozkurwiator_ui::state::DEFAULT_TARGET_LUFS;
@@ -227,6 +227,8 @@ pub const RETIRED_IDS: &[&str] = &[
 /// - `clip_detail`: every version saved it, so a new default (#28) changes no saved project. A
 ///   damaged state without it gets [`LEGACY_DEFAULT_DETAIL`].
 ///
+/// - `attack` (#45): OFF, there was no gain ride in front of the clipper.
+///
 /// Every rule adds the ID it looks for, so migrating twice changes nothing.
 ///
 /// Retired IDs ([`RETIRED_IDS`]) are removed. The missing-ID rule applies only to a state
@@ -245,6 +247,9 @@ pub fn migrate_state(params: &mut BTreeMap<String, ParamValue>) {
         params
             .entry("delta_solo".to_owned())
             .or_insert(ParamValue::String("all".to_owned()));
+        params
+            .entry("attack".to_owned())
+            .or_insert(ParamValue::F32(0.0));
         if !params.contains_key("clip_mode") {
             params.insert(
                 "clip_mode".to_owned(),
@@ -328,6 +333,9 @@ pub struct RkParams {
     /// Speed of the transparent clip.
     #[id = "clip_speed"]
     pub clip_speed: FloatParam,
+    /// ATTACK (#45): the gain ride in front of the clipper. 0% is OFF.
+    #[id = "attack"]
+    pub attack: FloatParam,
 
     // Limiter
     /// Limiter lookahead.
@@ -470,6 +478,9 @@ impl Default for RkParams {
                 0,
                 false,
             ),
+            attack: FloatParam::new("Clip Attack", 0.0, linear(0.0, 100.0))
+                .with_value_to_string(v2s_or_off("%"))
+                .with_string_to_value(s2v_or_off("%")),
 
             lim_look: float("Lim Lookahead", 1.5, linear(0.5, 5.0), MS, 1, false),
             lim_rel: float("Lim Release", 80.0, release_range(), MS, 0, false),
@@ -513,6 +524,7 @@ impl RkParams {
             clip_symmetry: self.clip_sym.value(),
             clip_mode: self.clip_mode.value().into(),
             clip_speed: self.clip_speed.value(),
+            attack: self.attack.value(),
             clip_on: true,
             lim_lookahead_ms: self.lim_look.value(),
             lim_release_ms: self.lim_rel.value(),
@@ -550,6 +562,7 @@ mod tests {
         "clip_detail",
         "clip_sym",
         "clip_speed",
+        "attack",
         "lim_look",
         "lim_rel",
         "auto_rel",
@@ -604,6 +617,20 @@ mod tests {
         let half = p.sat_freq.string_to_normalized_value("200 Hz").unwrap();
         assert!((half - 0.5).abs() < 1e-5, "{half}");
         assert_eq!(p.sat_freq.string_to_normalized_value("off"), Some(0.0));
+    }
+
+    #[test]
+    fn attack_text() {
+        let p = RkParams::default().attack;
+        let text = |n: f32| p.normalized_value_to_string(n, true);
+        assert_eq!(text(0.0), "OFF");
+        assert_eq!(text(0.004), "OFF");
+        assert_eq!(text(0.5), "50%");
+        for (t, n) in [("off", 0.0), ("50 %", 0.5), ("100", 1.0)] {
+            assert_eq!(p.string_to_normalized_value(t), Some(n), "{t}");
+        }
+        assert_eq!(p.string_to_normalized_value("inf"), None);
+        assert_eq!(p.string_to_normalized_value("fast"), None);
     }
 
     #[test]

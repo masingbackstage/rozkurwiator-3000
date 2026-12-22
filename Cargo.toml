@@ -52,6 +52,11 @@ ebur128 = "=0.1.11"
 nice-plug = { path = "vendor/nice-plug" }
 nice-plug-core = { path = "vendor/nice-plug-core" }
 
+# The audio tests render minutes of sound; unoptimised they take hours of CPU time in CI. Debug
+# assertions and overflow checks stay on.
+[profile.dev.package.rozkurwiator-dsp]
+opt-level = 3
+
 [profile.release]
 lto = "thin"
 codegen-units = 1

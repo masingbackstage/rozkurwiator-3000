@@ -19,6 +19,26 @@ pub fn s2v(unit: &'static str) -> S2v {
     Arc::new(move |string| parse_value(string, unit))
 }
 
+/// Whole numbers with the unit, and OFF for whatever rounds to 0. For parameters without
+/// `with_unit`, so that OFF stands alone.
+pub fn v2s_or_off(unit: &'static str) -> V2s {
+    Arc::new(move |value| match format_value(value, 0, false) {
+        s if s == "0" => "OFF".to_owned(),
+        s => s + unit,
+    })
+}
+
+/// Parses what [`v2s_or_off`] writes.
+pub fn s2v_or_off(unit: &'static str) -> S2v {
+    Arc::new(move |string| {
+        if string.trim().eq_ignore_ascii_case("off") {
+            Some(0.0)
+        } else {
+            parse_value(string, unit)
+        }
+    })
+}
+
 fn format_value(value: f32, decimals: usize, signed: bool) -> String {
     let scale = 10f32.powi(decimals as i32);
     let mut rounded = (value * scale).round() / scale;

@@ -2,9 +2,9 @@
 //! "Signal chain", §6).
 //!
 //! ```text
-//! x ─► ×(Push/C) ─► SATURATION ─► DETAIL CLIPPER + TRIM ─► LIMITER ─┬─► TP SAFETY ─► ×C_aligned
-//!   ─► clamp ─► out trim ─► dither ─► wet                            │
-//!                                                                    └─► delay(TP safety) = y_pre
+//! x ─► ×(Push/C) ─► SATURATION ─► ATTACK ─► DETAIL CLIPPER + TRIM ─► LIMITER ─┬─► TP SAFETY
+//!   ─► ×C_aligned ─► clamp ─► out trim ─► dither ─► wet                        │
+//!                                                                              └─► delay(TP safety) = y_pre
 //! x ─► delay(latency) ─► dry_aligned
 //! out = route mix of { wet · match, dry_aligned, delta = C_aligned · y_pre − Push_aligned · dry_aligned }
 //! ```
@@ -34,6 +34,14 @@
 //! transparent clip (#27, [`crate::clipper::transparent`]), a gain ride applied to the detail
 //! clipper's output while that stage is off and only delays. BALANCE, the GR meter and DELTA
 //! SOLO treat both the same.
+//!
+//! # ATTACK (#45)
+//!
+//! A slow gain ride ([`crate::attack`]) right in front of the clipper, in both clip modes: hits
+//! pass, what follows them is turned down for a moment. It has no latency and is measured against
+//! the clipper's threshold, so it follows Push, the ceiling and BALANCE. It is part of the
+//! clipper module: DELTA SOLO plays it in CLIP, the CLIP GR meter shows ride plus clipping.
+//! OFF (the default) leaves every sample as it is.
 //!
 //! # Latency
 //!
@@ -100,6 +108,7 @@
 //! bypass or a comparison never changes them. The output sample peak
 //! ([`MeterFrame::out_peak`], the OUT bar) is what leaves the plugin.
 
+use crate::attack::AttackRide;
 use crate::clipper::transparent::TransparentClip;
 use crate::clipper::{ClipperParams, DetailClipper, ShapeTables};
 use crate::dither::Dither;
@@ -147,6 +156,8 @@ pub struct Engine {
     latency: u32,
 
     saturation: Saturation,
+    /// ATTACK: the gain ride in front of the clipper.
+    attack: AttackRide,
     clipper: DetailClipper,
     /// The clipper's transparent mode, inside the detail clipper's latency.
     transparent: TransparentClip,
@@ -454,6 +465,7 @@ impl Engine {
             offline,
             latency: latency as u32,
             saturation,
+            attack: AttackRide::new(sample_rate),
             clipper,
             transparent,
             limiter,
@@ -543,6 +555,7 @@ impl Engine {
     /// again. Real-time safe.
     pub fn reset(&mut self) {
         self.saturation.reset();
+        self.attack.reset();
         self.clipper.reset();
         self.transparent.reset();
         self.limiter.reset();
@@ -733,6 +746,8 @@ impl Engine {
         self.clipper.set_oversampling(factor);
         self.transparent
             .set_params(transparent || hold_ride, p.clip_speed);
+        self.attack
+            .set_amount(if p.clip_on { p.attack } else { 0.0 }, self.fresh);
 
         // The dither margin is absolute; inside the chain it is relative to the ceiling. Use
         // the lowest ceiling any sample in flight can leave with.
@@ -770,12 +785,15 @@ impl Engine {
     }
 
     /// Runs the clipper with its threshold at the (smoothed) offset above the ceiling: in one
-    /// go when the offset is steady, in [`CLIP_STEP`] pieces while it glides.
+    /// go when the offset is steady, in [`CLIP_STEP`] pieces while it glides. ATTACK rides the
+    /// gain in front of it, also in pieces: its ride and the clipping are not deepest at the
+    /// same time, so the meter adds them up piece by piece.
     fn process_clipper(&mut self, left: &mut [f32], right: &mut [f32], meter: &mut MeterFrame) {
         let mut start = 0;
         let n = left.len();
         while start < n {
-            let end = if self.clip_offset.value == self.clip_offset.target {
+            let steady = self.clip_offset.value == self.clip_offset.target;
+            let end = if steady && self.attack.is_idle() {
                 n
             } else {
                 (start + CLIP_STEP).min(n)
@@ -789,6 +807,7 @@ impl Engine {
                 self.clipper.set_params(&self.clip_params);
             }
             let (l, r) = (&mut left[start..end], &mut right[start..end]);
+            let attack_db = self.attack.process(l, r, self.clip_offset.value);
             self.transparent.gains(l, r, self.clip_offset.value);
             self.clipper.process(l, r);
             let ride_db = self.transparent.apply(l, r, self.clipper.aligned_input());
@@ -797,7 +816,7 @@ impl Engine {
             } else {
                 ride_db.max(self.clipper.gain_reduction_db())
             };
-            meter.clip_gr_db = meter.clip_gr_db.max(clip_db);
+            meter.clip_gr_db = meter.clip_gr_db.max(clip_db + attack_db);
             start = end;
         }
     }
@@ -1288,13 +1307,20 @@ mod tests {
     }
 
     /// DELTA SOLO (#13): the three module deltas add up to ALL, and each one carries work when
-    /// every module is busy.
+    /// every module is busy. ATTACK (#45) is in CLIP.
     #[test]
     fn delta_solos_sum_to_all() {
+        for attack in [0.0, 100.0] {
+            check_delta_sum(attack);
+        }
+    }
+
+    fn check_delta_sum(attack: f32) {
         let x = busy_signal(48_000.0, 48_000, 0.5);
         let p = EngineParams {
             push_db: 16.0,
             sat_amount: 60.0,
+            attack,
             ..EngineParams::default()
         };
         let all = delta_of(&x, &p, DeltaSolo::All);
@@ -1306,6 +1332,90 @@ mod tests {
         eprintln!("all {} parts {peaks:?} sum error {err:e}", peak(&all));
         assert!(peaks.iter().all(|&p| p > 0.01), "{peaks:?}");
         assert!(err < 1e-5, "SAT + CLIP + LIM differs from ALL by {err:e}");
+    }
+
+    /// ATTACK (#45): its delta is in CLIP alone, the CLIP GR meter shows it, and clipper off
+    /// (a diagnostic) takes it along.
+    #[test]
+    fn attack_belongs_to_the_clipper() {
+        let x = busy_signal(48_000.0, 48_000, 0.5);
+        let p = |attack, clip_on| EngineParams {
+            push_db: 16.0,
+            attack,
+            clip_on,
+            ..EngineParams::default()
+        };
+        let solo = |attack, clip_on, s| delta_of(&x, &p(attack, clip_on), s);
+        assert_eq!(
+            solo(0.0, true, DeltaSolo::Sat),
+            solo(80.0, true, DeltaSolo::Sat)
+        );
+        assert_ne!(
+            solo(0.0, true, DeltaSolo::Clip),
+            solo(80.0, true, DeltaSolo::Clip)
+        );
+        for s in [DeltaSolo::Clip, DeltaSolo::All] {
+            assert_eq!(solo(0.0, false, s), solo(80.0, false, s));
+        }
+        let gr = |attack| {
+            let mut e = Engine::new();
+            e.prepare(48_000.0, 512, false);
+            // Hits with gaps, where only the ride works.
+            let hit = |i: usize| 0.6 * (-((i % 12_000) as f32) / 3_000.0).exp();
+            let mut l: Vec<f32> = (0..x.len())
+                .map(|i| hit(i) * ((i % 12_000) as f32 * 0.0131).sin())
+                .collect();
+            let mut r = l.clone();
+            let mut sum = 0.0;
+            for (l, r) in l.chunks_mut(512).zip(r.chunks_mut(512)) {
+                e.process(l, r, &p(attack, true));
+                sum += e.meter().clip_gr_db;
+            }
+            sum / (x.len() as f32 / 512.0)
+        };
+        let (off, on) = (gr(0.0), gr(80.0));
+        assert!(on > off + 0.2, "CLIP GR {off} -> {on} dB");
+    }
+
+    /// ATTACK (#45) works against the clipper's threshold, which BALANCE moves: what only the
+    /// limiter turns down sets off nothing.
+    #[test]
+    fn attack_follows_balance() {
+        // Peaks 4 dB over the ceiling after Push.
+        let x = busy_signal(48_000.0, 48_000, 1.0);
+        let gain = 10f32.powf((4.0 - 8.0) / 20.0) / peak(&x);
+        let x: Vec<f32> = x.iter().map(|v| v * gain).collect();
+        let out = |balance, attack| {
+            let p = EngineParams {
+                push_db: 8.0,
+                sat_amount: 0.0,
+                balance,
+                attack,
+                ..quiet_params()
+            };
+            run(&mut Engine::new(), &x, &p)
+        };
+        // At 0% the clipper starts 6 dB over the ceiling, at 100% at the ceiling.
+        assert_eq!(out(0.0, 100.0), out(0.0, 0.0));
+        assert_ne!(out(100.0, 100.0), out(100.0, 0.0));
+    }
+
+    /// An engine reset in the middle of a duck starts ATTACK over.
+    #[test]
+    fn reset_clears_attack() {
+        let x = busy_signal(48_000.0, 24_000, 0.5);
+        let p = EngineParams {
+            push_db: 16.0,
+            attack: 100.0,
+            ..EngineParams::default()
+        };
+        let mut e = Engine::new();
+        e.prepare(48_000.0, 512, false);
+        let fresh = run(&mut e, &x, &p);
+        // Ends 80 ms after a hit, while the duck is down.
+        run(&mut e, &x[..15_840], &p);
+        e.reset();
+        assert_eq!(run(&mut e, &x, &p), fresh);
     }
 
     /// Changing DELTA SOLO while delta plays crossfades linearly over [`ROUTE_FADE_MS`]: the

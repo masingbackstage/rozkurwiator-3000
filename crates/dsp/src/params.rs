@@ -333,6 +333,9 @@ pub struct EngineParams {
     /// SPEED of the transparent clip, percent: 0 keeps the wave's shape, 100 is closest to a
     /// clipper ([`crate::clipper::transparent::release_ms`]).
     pub clip_speed: f32,
+    /// ATTACK (#45), percent, `0..=100`: how much the sound behind clipped hits is turned down
+    /// before the clipper ([`crate::attack`]). 0 is OFF. Part of the clipper: `clip_on` off disables it.
+    pub attack: f32,
     /// BALANCE (LIM ↔ CLIP), percent, `0..=100`: how the gain reduction is shared. See
     /// [`clip_offset_db`].
     pub balance: f32,
@@ -385,6 +388,7 @@ impl Default for EngineParams {
             clip_detail: DEFAULT_DETAIL,
             clip_symmetry: 0.0,
             clip_speed: DEFAULT_CLIP_SPEED,
+            attack: 0.0,
             balance: DEFAULT_BALANCE,
             lim_on: true,
             lim_lookahead_ms: 1.5,
