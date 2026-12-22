@@ -1164,9 +1164,8 @@ impl EditorUi {
                 self.scope_canvas_input(ui, draw, (140.0, cy, cw, ch));
                 let marks = ScopeMarks {
                     ceiling_db,
-                    // The clipper threshold sits at the ceiling until a threshold offset
-                    // parameter exists.
-                    clip_offset_db: 0.0,
+                    // The threshold the engine applied to the captured audio (BALANCE).
+                    clip_offset_db: self.meters.readout.clip_offset_db,
                     delta: self.scope.delta,
                 };
                 display::draw_scope(&mut self.display_buf, &self.scope, &self.scope_view, &marks);
@@ -1181,9 +1180,8 @@ impl EditorUi {
                     clip_on: true,
                     clip_shape: plain(ParamId::ClipShape),
                     clip_symmetry: plain(ParamId::ClipSym),
-                    // The clipper threshold sits at the ceiling until a threshold offset
-                    // parameter exists.
-                    clip_offset_db: 0.0,
+                    // BALANCE: the same offset as the CLIP AT label under the knob.
+                    clip_offset_db: clip_offset_db(plain(ParamId::Push), plain(ParamId::Balance)),
                 };
                 display::draw_curve(&mut self.display_buf, &params, &self.transfer);
             }

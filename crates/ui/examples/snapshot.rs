@@ -206,17 +206,9 @@ impl Sim {
     /// Processes `len` samples as one history frame.
     fn chunk(&mut self, host: &DemoHost, len: u32) {
         use std::f32::consts::TAU;
-        let curve = curve_params(host);
         // BALANCE lifts the clipper threshold above the ceiling; the limiter does the rest.
-        let offset = rozkurwiator_dsp::params::clip_offset_db(
-            host.plain(ParamId::Push),
-            host.plain(ParamId::Balance),
-        );
-        let clip_curve = rozkurwiator_ui::curve::CurveParams {
-            ceiling_db: curve.ceiling_db + offset,
-            ..curve
-        };
-        self.meters.clip_offset_db = offset;
+        let curve = curve_params(host);
+        self.meters.clip_offset_db = curve.clip_offset_db;
         // COMPARE WET: a plausible frozen match for the demo material.
         self.meters.comparing = host.plain(ParamId::Compare) >= 0.5;
         self.meters.match_gain_db = if host.plain(ParamId::Compare) == 1.0 {
@@ -269,7 +261,7 @@ impl Sim {
                 self.det += a_det * (x - self.det);
                 let low = self.det;
                 let high = x - low;
-                x = (transfer.clipper)(low + (1.0 - detail) * high, &clip_curve) + detail * high;
+                x = (transfer.clipper)(low + (1.0 - detail) * high, &curve) + detail * high;
             }
             let post = x.abs();
             if lim_on {
@@ -412,7 +404,10 @@ fn curve_params(host: &DemoHost) -> rozkurwiator_ui::curve::CurveParams {
         clip_on: true,
         clip_shape: host.plain(ParamId::ClipShape),
         clip_symmetry: host.plain(ParamId::ClipSym),
-        clip_offset_db: 0.0,
+        clip_offset_db: rozkurwiator_dsp::params::clip_offset_db(
+            host.plain(ParamId::Push),
+            host.plain(ParamId::Balance),
+        ),
     }
 }
 
@@ -849,19 +844,25 @@ fn main() {
             params: &[(ParamId::Push, 18.0)],
             ..Shot::DEFAULT
         },
+        // BALANCE 0: the clipper threshold 6 dB above the ceiling, the limiter does the rest.
+        Shot {
+            name: "curve-balance-0",
+            tab: Tab::Curve,
+            params: &[(ParamId::Balance, 0.0)],
+            ..Shot::DEFAULT
+        },
         Shot {
             name: "compare-wet",
-            tab: Tab::History,
-            zoom: 1.0,
             hover: Some((1040.0, 668.0)),
             click: Some((1040.0, 668.0)),
+            ..Shot::DEFAULT
         },
         Shot {
             name: "delta-solo",
-            tab: Tab::History,
-            zoom: 1.0,
             hover: Some((842.0, 668.0)),
             click: Some((842.0, 668.0)),
+            params: &[(ParamId::Delta, 1.0)],
+            ..Shot::DEFAULT
         },
         Shot {
             name: "preset-menu",
