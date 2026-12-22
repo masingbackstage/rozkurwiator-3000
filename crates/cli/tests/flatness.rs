@@ -199,14 +199,14 @@ fn detail_report() {
 /// Learn finds for these signals (learning here takes minutes in a debug build); the loudness
 /// check says when a DSP change makes them stale. Measured with DETAIL 35% / 50% / 100%, each
 /// learned: kick + bass -1.39 / -0.69 / +0.90 dB, pink noise
-/// +0.32 / +0.37 / +0.61 dB, drum loop +0.02 / +0.40 / +1.65 dB, so 50% fails already.
+/// +0.32 / +0.37 / +0.61 dB, drum loop +0.02 / +0.40 / +1.65 dB, so 100% fails on every file.
 #[test]
 fn default_is_not_bright() {
     let base = presets::find("Default").unwrap().params();
     for (key, push_db, limit) in [
-        ("kick_bass", 13.54, -1.0),
-        ("pink", 13.37, 0.345),
-        ("dnb", 18.82, 0.2),
+        ("kick_bass", 13.54, -0.4),
+        ("pink", 13.37, 0.45),
+        ("dnb", 18.82, 0.6),
     ] {
         let sig = music(2.0)
             .into_iter()

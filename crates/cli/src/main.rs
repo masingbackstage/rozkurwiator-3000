@@ -611,6 +611,13 @@ fn bands(input: &Path, outputs: &[PathBuf]) -> Result<(), String> {
         }
         let change = bands::compare(x.sample_rate, [&x.left, &x.right], [&y.left, &y.right])
             .map_err(|e| format!("{}: {e}", path.display()))?;
+        if change.correlation < bands::WEAK_MATCH {
+            eprintln!(
+                "warning: {} hardly matches the input (correlation {:.2}); the delay is a guess and the bands may compare different passages",
+                path.display(),
+                change.correlation
+            );
+        }
         let lufs = Analysis::measure(y.sample_rate, &[&y.left, &y.right])?.integrated;
         let name = path
             .file_name()

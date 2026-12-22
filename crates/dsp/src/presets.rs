@@ -29,8 +29,9 @@ impl FactoryPreset {
     }
 }
 
-/// The factory presets from the mockup, in display order. DETAIL is at its default in all of
-/// them except Init (an ordinary clipper): none should make a master brighter (#28).
+/// The factory presets from the mockup, in display order. DETAIL is at its default
+/// where 100% would make a master brighter (#28); Transparent and Streaming clip so little that
+/// they are flattest at 100%, and Init (0%) is an ordinary clipper.
 pub const FACTORY: &[FactoryPreset] = &[
     FactoryPreset {
         name: "Default -4 LUFS",
@@ -58,6 +59,7 @@ pub const FACTORY: &[FactoryPreset] = &[
             ("sat_amt", 7.0),
             ("sat_char", 99.79),
             ("clip_shape", 55.0),
+            ("clip_detail", 100.0),
             ("lim_rel", 120.0),
         ],
     },
@@ -83,6 +85,7 @@ pub const FACTORY: &[FactoryPreset] = &[
             ("sat_amt", 9.0),
             ("sat_char", 99.484),
             ("clip_shape", 40.0),
+            ("clip_detail", 100.0),
             ("lim_rel", 150.0),
             ("ceiling", -1.0),
         ],

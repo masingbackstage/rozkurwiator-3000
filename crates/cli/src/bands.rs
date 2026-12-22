@@ -24,6 +24,12 @@ const MID: usize = 1;
 pub const MAX_LAG_S: f64 = 1.0;
 /// Audio used to find the offset (from the middle of the files), seconds.
 const ALIGN_S: f64 = 20.0;
+/// Correlation below which the offset cannot be trusted.
+pub const WEAK_MATCH: f64 = 0.5;
+/// No offset wins when it correlates this closely to the best one: loops repeat exactly.
+const NO_LAG_MARGIN: f64 = 0.01;
+/// Lowest usable sample rate, Hz.
+const MIN_RATE: u32 = 4_000;
 /// A band this far below the whole signal counts as empty, dB.
 const EMPTY_DB: f64 = -100.0;
 
@@ -32,6 +38,9 @@ const EMPTY_DB: f64 = -100.0;
 pub struct BandChange {
     /// How many samples the output is late (negative: early). Compensated.
     pub lag: i64,
+    /// How well the files correlate at that offset, 0..=1. Below [`WEAK_MATCH`] the offset is
+    /// a guess.
+    pub correlation: f64,
     /// Change of the whole signal's RMS level.
     pub total: f64,
     /// Change of each band's level, NaN where input or output has nothing in the band.
@@ -56,9 +65,17 @@ pub fn compare(
     input: [&[f32]; 2],
     output: [&[f32]; 2],
 ) -> Result<BandChange, String> {
+    if sample_rate < MIN_RATE {
+        return Err(format!("the sample rate ({sample_rate} Hz) is too low"));
+    }
+    for (name, x) in [("input", input), ("output", output)] {
+        if x.iter().any(|c| c.iter().any(|v| !v.is_finite())) {
+            return Err(format!("the {name} contains NaN or infinite samples"));
+        }
+    }
     let sr = f64::from(sample_rate);
     let (n_in, n_out) = (input[0].len(), output[0].len());
-    let lag = find_lag(sr, input, output);
+    let (lag, correlation) = find_lag(sr, input, output);
     let (a, b) = ((-lag).max(0) as usize, lag.max(0) as usize);
     let n = n_in.saturating_sub(a).min(n_out.saturating_sub(b));
     if n == 0 {
@@ -66,8 +83,10 @@ pub fn compare(
     }
     let (total_in, bands_in) = band_powers(sr, input.map(|x| &x[a..a + n]));
     let (total_out, bands_out) = band_powers(sr, output.map(|x| &x[b..b + n]));
-    if total_in <= 0.0 || total_out <= 0.0 {
-        return Err("a file is silent".to_owned());
+    for (name, total) in [("input", total_in), ("output", total_out)] {
+        if total <= 0.0 {
+            return Err(format!("the {name} is silent"));
+        }
     }
     let db = |ratio: f64| 10.0 * ratio.log10();
     let mut bands = [f64::NAN; 5];
@@ -78,6 +97,7 @@ pub fn compare(
     }
     Ok(BandChange {
         lag,
+        correlation,
         total: db(total_out / total_in),
         bands,
     })
@@ -85,10 +105,24 @@ pub fn compare(
 
 /// The offset with the strongest correlation of either polarity, samples. The correlation is
 /// normalized by the energy of the overlap, so repeating music does not favour short offsets.
-fn find_lag(sr: f64, input: [&[f32]; 2], output: [&[f32]; 2]) -> i64 {
+/// Also returns that correlation.
+fn find_lag(sr: f64, input: [&[f32]; 2], output: [&[f32]; 2]) -> (i64, f64) {
     let common = input[0].len().min(output[0].len());
     let n = common.min((ALIGN_S * sr) as usize);
-    let start = (common - n) / 2;
+    // The loudest stretch of the input: the middle may be a break.
+    let energy = |from: usize| {
+        let sum = |x: &[f32]| -> f64 {
+            let x = &x[from..from + n];
+            x.iter().map(|v| f64::from(*v).powi(2)).sum()
+        };
+        sum(input[0]) + sum(input[1])
+    };
+    let start = (0..=common - n)
+        .step_by((n / 2).max(1))
+        .chain([(common - n) / 2])
+        .map(|from| (from, energy(from)))
+        .fold((0, -1.0), |best, x| if x.1 > best.1 { x } else { best })
+        .0;
     let max_lag = ((MAX_LAG_S * sr) as usize).min(n / 2);
     let size = (n + max_lag + 1).next_power_of_two();
     let mut planner = FftPlanner::new();
@@ -108,34 +142,35 @@ fn find_lag(sr: f64, input: [&[f32]; 2], output: [&[f32]; 2]) -> i64 {
         forward.process(&mut z);
         z
     };
-    let mut corr = vec![Complex::new(0.0, 0.0); size];
+    let mut corr = vec![0.0; size];
     let (mut ex, mut ey) = (vec![0.0; n.max(1)], vec![0.0; n.max(1)]);
     for (x, y) in input.into_iter().zip(output) {
         let (x, y) = (spectrum(x, &mut ex), spectrum(y, &mut ey));
-        for ((c, x), y) in corr.iter_mut().zip(x).zip(y) {
-            *c += y * x.conj();
+        let mut product: Vec<_> = x.iter().zip(&y).map(|(x, y)| y * x.conj()).collect();
+        inverse.process(&mut product);
+        // Per channel, so one with inverted polarity does not cancel the other.
+        for (c, p) in corr.iter_mut().zip(product) {
+            *c += p.re.abs() / size as f64;
         }
     }
-    inverse.process(&mut corr);
     let score = |lag: i64| {
-        let c = corr[lag.rem_euclid(size as i64) as usize].re / size as f64;
+        let c = corr[lag.rem_euclid(size as i64) as usize];
         let (late, early) = (lag.max(0) as usize, (-lag).max(0) as usize);
         let last = ex.len() - 1;
         // Energy of the samples of each file that overlap at this offset.
         let e = (ex[last - late] - ex[early]) * (ey[last - early] - ey[late]);
-        if e > 0.0 { c.abs() / e.sqrt() } else { 0.0 }
+        if e > 0.0 { c / e.sqrt() } else { 0.0 }
     };
     let max_lag = max_lag as i64;
-    (-max_lag..=max_lag)
+    let none = (0, score(0));
+    let best = (-max_lag..=max_lag)
         .map(|lag| (lag, score(lag)))
-        // No offset wins a tie.
-        .fold(
-            (0, score(0)),
-            |best, x| {
-                if x.1 > best.1 + 1e-9 { x } else { best }
-            },
-        )
-        .0
+        .fold(none, |best, x| if x.1 > best.1 { x } else { best });
+    if none.1 >= best.1 - NO_LAG_MARGIN {
+        none
+    } else {
+        best
+    }
 }
 
 /// Power of the whole signal and of each band: Hann-windowed spectra of about 0.17 s,
@@ -241,6 +276,47 @@ mod tests {
         }
     }
 
+    /// Loops, a break in the middle, one inverted channel; unrelated files are reported as such.
+    #[test]
+    fn alignment_of_awkward_files() {
+        let beat = tones([0.0; 5], 0, 0.5);
+        let mut played = beat.repeat(8);
+        let plain = played.clone();
+        // Processing differs a little at the start.
+        played[..10_000].iter_mut().for_each(|v| *v *= 0.8);
+        assert_eq!(
+            compare(SR, [&plain, &plain], [&played, &played])
+                .unwrap()
+                .lag,
+            0
+        );
+
+        let x = tones([0.0; 5], 0, 3.0);
+        let inverted: Vec<f32> = x.iter().map(|v| -v).collect();
+        let d = compare(SR, [&x, &x], [&x, &inverted]).unwrap();
+        assert_eq!(d.lag, 0);
+        assert!(d.correlation > 0.99);
+
+        let with_break = |delay: usize| {
+            let mut y = tones([0.0; 5], delay, 15.0);
+            y.extend(vec![0.0; 22 * SR as usize]);
+            y.extend(tones([0.0; 5], delay, 15.0));
+            y
+        };
+        let (a, b) = (with_break(0), with_break(575));
+        assert_eq!(compare(SR, [&a, &a], [&b, &b]).unwrap().lag, 575);
+
+        let mut seed = 1u32;
+        let noise: Vec<f32> = (0..x.len())
+            .map(|_| {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                seed as f32 / u32::MAX as f32 - 0.5
+            })
+            .collect();
+        let d = compare(SR, [&x, &x], [&noise, &noise]).unwrap();
+        assert!(d.correlation < WEAK_MATCH, "{}", d.correlation);
+    }
+
     /// Empty bands are not numbers, silence and files without overlap are errors.
     #[test]
     fn nothing_to_measure() {
@@ -252,5 +328,9 @@ mod tests {
         let zero = vec![0.0f32; 48_000];
         assert!(compare(SR, [&tone, &tone], [&zero, &zero]).is_err());
         assert!(compare(SR, [&tone, &tone], [&[], &[]]).is_err());
+        assert!(compare(0, [&tone, &tone], [&tone, &tone]).is_err());
+        let mut bad = tone.clone();
+        bad[7] = f32::NAN;
+        assert!(compare(SR, [&tone, &tone], [&bad, &bad]).is_err());
     }
 }

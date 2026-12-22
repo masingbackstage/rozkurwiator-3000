@@ -29,8 +29,8 @@ const CLIP_GR_ALLOWANCE_DB: f32 = 1.5;
 
 /// Default preset + Learn on the dense corpus signals: −4 ± 0.1 LUFS with Push below its
 /// 24 dB maximum, and the clipper's peak reduction within [`CLIP_GR_ALLOWANCE_DB`] of the
-/// pre-#14 numbers. Measured: kick + bass 13.50 dB Push / −4.09 LUFS / 11.59 dB clip GR, pink
-/// noise 13.63 / −3.91 / 7.92, drum loop 20.34 / −4.09 / 15.89, vocal 11.40 / −4.02 / 7.80
+/// pre-#14 numbers. Measured: kick + bass 13.46 dB Push / −4.07 LUFS / 11.65 dB clip GR, pink
+/// noise 13.43 / −3.99 / 7.80, drum loop 19.03 / −4.09 / 14.74, vocal 11.42 / −3.96 / 7.75
 /// (pre-#14: 13.52 / 13.63 / 20.41 / 11.42 dB Push). (The first density-driven release, slow
 /// end 8τ and full weight at 1 dB, failed this before BALANCE: the drum loop needed the full
 /// 24 dB of Push and still reached only −4.29 LUFS.)

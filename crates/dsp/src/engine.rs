@@ -1043,10 +1043,14 @@ mod tests {
     fn ceiling_holds_with_garbage_input() {
         let mut e = Engine::new();
         e.prepare(44_100.0, 128, false);
-        for ceiling_db in [-3.0_f32, -1.0, -0.1, 0.0] {
+        for (ceiling_db, clip_detail) in [-3.0_f32, -1.0, -0.1, 0.0]
+            .into_iter()
+            .flat_map(|c| [(c, crate::params::DEFAULT_DETAIL), (c, 100.0)])
+        {
             e.reset();
             let p = EngineParams {
                 push_db: 24.0,
+                clip_detail,
                 ceiling_db,
                 ..EngineParams::default()
             };

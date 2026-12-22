@@ -148,7 +148,7 @@ impl ClipMode {
 
 /// DETAIL's default, percent (#28): the highs rise less against the body than at the old
 /// default, and hits lose less.
-pub const DEFAULT_DETAIL: f32 = 35.0;
+pub const DEFAULT_DETAIL: f32 = 50.0;
 /// DETAIL's default before #28: what a value missing from an older preset or state meant.
 pub const LEGACY_DEFAULT_DETAIL: f32 = 100.0;
 
