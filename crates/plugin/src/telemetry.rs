@@ -458,6 +458,7 @@ impl AudioTelemetry {
                 let snap = self.scope.input_buffer_mut();
                 self.trigger.copy_to(snap, sample_rate);
                 snap.delta = self.params.delta.value();
+                snap.ceiling = 10f32.powf(self.params.ceiling.value() / 20.0);
                 self.scope.publish();
             }
 

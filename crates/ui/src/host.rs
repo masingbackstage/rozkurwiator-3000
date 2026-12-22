@@ -184,6 +184,9 @@ pub struct ScopeSnapshot {
     /// DELTA monitoring was on when the capture finished: `output` holds the delta signal.
     /// Kept with the samples so a frozen capture is drawn as what it holds.
     pub delta: bool,
+    /// Output ceiling when the capture finished, linear (0 if unknown). Sets the vertical
+    /// scale, so changing the ceiling while frozen only moves the guide lines.
+    pub ceiling: f32,
     /// Sample rate of the capture, Hz.
     pub sample_rate: f32,
     /// Input after Push, aligned with the output (latency removed).
@@ -207,6 +210,7 @@ impl Default for ScopeSnapshot {
             trigger: 0,
             over_ceiling: false,
             delta: false,
+            ceiling: 0.0,
             sample_rate: 48000.0,
             input: scope_buffer(),
             output: scope_buffer(),

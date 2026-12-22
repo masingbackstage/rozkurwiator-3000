@@ -338,7 +338,14 @@ pub fn draw_scope(buf: &mut PixelBuf, scope: &ScopeSnapshot, view: &ScopeView, m
     let ceil = 10f32.powf(marks.ceiling_db / 20.0);
     let peak_of = |s: &[f32]| s.iter().fold(0.0_f32, |m, v| m.max(v.abs()));
     let in_peak = if marks.delta { 0.0 } else { peak_of(input) };
-    let sc = scope_range(ceil, in_peak.max(peak_of(output)));
+    // Scaled to the capture's ceiling (so a ceiling change while frozen only moves the guides),
+    // widened to keep the live ceiling's guides and every visible peak on screen.
+    let scale_ceil = if scope.ceiling > 0.0 && scope.ceiling.is_finite() {
+        scope.ceiling
+    } else {
+        ceil
+    };
+    let sc = scope_range(scale_ceil, in_peak.max(peak_of(output)).max(ceil));
     let mid = (h / 2.0).floor();
     let yy = |v: f32| mid - v.clamp(-sc * 1.1, sc * 1.1) / sc * (h / 2.0 - 4.0);
     buf.hdash(mid, theme::CV_ZERO, 1, 1);
