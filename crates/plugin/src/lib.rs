@@ -330,6 +330,9 @@ mod tests {
                 ("clip_on".to_owned(), ParamValue::Bool(false)),
                 ("lim_on".to_owned(), ParamValue::Bool(false)),
                 ("matched_bypass".to_owned(), ParamValue::Bool(true)),
+                ("sat_tilt".to_owned(), ParamValue::F32(4.0)),
+                ("sat_side".to_owned(), ParamValue::F32(6.0)),
+                ("ms".to_owned(), ParamValue::Bool(true)),
                 ("true_peak".to_owned(), ParamValue::Bool(true)),
             ]),
             fields: BTreeMap::new(),
@@ -362,13 +365,23 @@ mod tests {
             fields: BTreeMap::new(),
         };
         load(&params, &mut state);
-        assert_eq!(params.sat_amt.value(), 30.0);
+        // DRIVE is rescaled to the larger range (#30) and sounds as before.
+        assert_eq!(
+            params.sat_amt.value(),
+            rozkurwiator_dsp::params::legacy_drive(30.0)
+        );
 
         let mut state = PluginState {
             version: env!("CARGO_PKG_VERSION").into(),
             params: BTreeMap::from([
                 ("push".to_owned(), ParamValue::F32(10.0)),
                 ("balance".to_owned(), ParamValue::F32(70.0)),
+                ("sat_amt".to_owned(), ParamValue::F32(30.0)),
+                (
+                    "clip_mode".to_owned(),
+                    ParamValue::String("transparent".into()),
+                ),
+                ("clip_speed".to_owned(), ParamValue::F32(80.0)),
                 ("compare".to_owned(), ParamValue::String("dry".into())),
                 ("delta_solo".to_owned(), ParamValue::String("clip".into())),
             ]),
@@ -377,6 +390,9 @@ mod tests {
         load(&params, &mut state);
         let p = params.engine_params();
         assert_eq!(p.balance, 70.0);
+        assert_eq!(p.sat_amount, 30.0);
+        assert_eq!(p.clip_mode, rozkurwiator_dsp::ClipMode::Transparent);
+        assert_eq!(p.clip_speed, 80.0);
         assert_eq!(p.compare, rozkurwiator_dsp::Compare::Dry);
         assert_eq!(p.delta_solo, rozkurwiator_dsp::DeltaSolo::Clip);
     }

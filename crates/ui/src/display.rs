@@ -754,6 +754,7 @@ mod tests {
             sat_character: 20.0,
             sat_mix: 100.0,
             clip_on: true,
+            clip_transparent: false,
             clip_shape: 75.0,
             clip_symmetry: 0.0,
             clip_offset_db: 0.0,

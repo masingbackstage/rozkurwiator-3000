@@ -64,6 +64,7 @@ pub mod ride;
 pub mod shape;
 mod sigma_table;
 pub mod split;
+pub mod transparent;
 pub mod trim;
 
 pub use ride::RideTable;
@@ -71,7 +72,7 @@ pub use shape::{ShapeTables, sigma_for_shape};
 pub use trim::Trim;
 
 use crate::oversampling::{MAX_FACTOR_LOG2, Oversampler, RateFamily, latency_samples};
-use crate::params::EngineParams;
+use crate::params::{ClipMode, EngineParams};
 use crate::util::{DelayLine, db_to_lin, flush_denormal_f64};
 use envelope::HoldBox;
 use shape::{clip_antiderivative, clip_residual};
@@ -124,7 +125,7 @@ impl ClipperParams {
     /// Picks the clipper's fields out of the engine parameters.
     pub fn from_engine(p: &EngineParams) -> Self {
         Self {
-            on: p.clip_on,
+            on: p.clip_on && p.clip_mode == ClipMode::Clip,
             ceiling_db: p.ceiling_db,
             shape: p.clip_shape,
             detail: p.clip_detail,

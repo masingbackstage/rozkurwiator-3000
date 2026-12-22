@@ -402,6 +402,7 @@ fn curve_params(host: &DemoHost) -> rozkurwiator_ui::curve::CurveParams {
         sat_character: host.plain(ParamId::SatChar),
         sat_mix: host.plain(ParamId::SatMix),
         clip_on: true,
+        clip_transparent: ParamId::is_on(host.normalized(ParamId::ClipMode)),
         clip_shape: host.plain(ParamId::ClipShape),
         clip_symmetry: host.plain(ParamId::ClipSym),
         clip_offset_db: rozkurwiator_dsp::params::clip_offset_db(
@@ -831,6 +832,14 @@ fn main() {
             ],
             ..Shot::DEFAULT
         },
+        // The transparent clip's section (#27) and DRIVE in the red (#31).
+        Shot {
+            name: "transparent-clip",
+            tab: Tab::Curve,
+            hover: Some((72.0, 580.0)),
+            params: &[(ParamId::ClipMode, 1.0), (ParamId::SatAmt, 70.0)],
+            ..Shot::DEFAULT
+        },
         Shot {
             name: "history-2x",
             zoom: 2.0,
@@ -861,7 +870,7 @@ fn main() {
             name: "delta-solo",
             hover: Some((842.0, 668.0)),
             click: Some((842.0, 668.0)),
-            params: &[(ParamId::Delta, 1.0)],
+            params: &[(ParamId::Delta, 1.0), (ParamId::Compare, 1.0)],
             ..Shot::DEFAULT
         },
         Shot {

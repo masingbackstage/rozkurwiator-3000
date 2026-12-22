@@ -46,6 +46,7 @@ pub mod util;
 
 pub use engine::Engine;
 pub use params::{
-    Compare, DEFAULT_BALANCE, DeltaSolo, DitherMode, EngineParams, LEGACY_BALANCE, Oversampling,
+    ClipMode, Compare, DEFAULT_BALANCE, DeltaSolo, DitherMode, EngineParams, LEGACY_BALANCE,
+    Oversampling,
 };
 pub use telemetry::MeterFrame;

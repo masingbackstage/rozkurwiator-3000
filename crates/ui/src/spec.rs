@@ -19,14 +19,13 @@ pub enum ParamId {
     OutTrim,
     Balance,
     SatAmt,
-    SatTilt,
     SatChar,
     SatMix,
-    SatSide,
-    Ms,
+    ClipMode,
     ClipShape,
     ClipDetail,
     ClipSym,
+    ClipSpeed,
     LimLook,
     LimRel,
     AutoRel,
@@ -42,7 +41,7 @@ pub enum ParamId {
 }
 
 /// Number of parameters.
-pub const PARAM_COUNT: usize = 25;
+pub const PARAM_COUNT: usize = 24;
 
 /// How a normalized value maps to the plain value of a float parameter.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -122,6 +121,8 @@ pub const COMPARE_CHOICES: &[&str] = &["OFF", "WET", "DRY"];
 
 /// DELTA SOLO choices (#13), in parameter order.
 pub const DELTA_SOLO_CHOICES: &[&str] = &["ALL", "SAT", "CLIP", "LIM"];
+/// Clipper modes (#27).
+pub const CLIP_MODE_CHOICES: &[&str] = &["CLIP", "TRANSPARENT CLIP"];
 /// Dither choices.
 pub const DITHER_CHOICES: &[&str] = &["Off", "24-bit", "16-bit TPDF", "16-bit shaped"];
 
@@ -164,15 +165,7 @@ static SPECS: [ParamSpec; PARAM_COUNT] = [
         kind: float(0.0, 100.0, "%", 0, false, false),
         default: 30.0,
         color: theme::SAT,
-        hint: "Tape saturation amount. 30% is subtle, 100% is about 3% distortion on hot peaks. 0% leaves the signal untouched.",
-    },
-    ParamSpec {
-        key: "sat_tilt",
-        label: "TILT",
-        kind: float(0.0, 6.0, "dB", 1, false, false),
-        default: 2.0,
-        color: theme::SAT,
-        hint: "Highs saturate less by this amount.",
+        hint: "Tape saturation amount. Below the redline it warms; in the red it strongly colours the sound, up to about 10% distortion on hot peaks. 0% leaves the signal untouched.",
     },
     ParamSpec {
         key: "sat_char",
@@ -191,20 +184,12 @@ static SPECS: [ParamSpec; PARAM_COUNT] = [
         hint: "Dry/wet mix of the saturation.",
     },
     ParamSpec {
-        key: "sat_side",
-        label: "SIDE DRIVE",
-        kind: float(-12.0, 12.0, "dB", 1, true, true),
+        key: "clip_mode",
+        label: "CLIP MODE",
+        kind: Kind::Choice(CLIP_MODE_CHOICES),
         default: 0.0,
-        color: theme::SAT,
-        hint: "Extra drive for the side channel. Active in M/S mode.",
-    },
-    ParamSpec {
-        key: "ms",
-        label: "M/S",
-        kind: Kind::Toggle,
-        default: 0.0,
-        color: theme::SAT,
-        hint: "Saturates mid and side separately.",
+        color: theme::CLIP,
+        hint: "CLIP cuts the peaks. TRANSPARENT CLIP (experimental) turns them down very fast instead and keeps the shape of the wave: fewer added highs, a bit less loudness.",
     },
     ParamSpec {
         key: "clip_shape",
@@ -229,6 +214,14 @@ static SPECS: [ParamSpec; PARAM_COUNT] = [
         default: 0.0,
         color: theme::CLIP,
         hint: "Asymmetric clipping adds even harmonics. 0% is symmetric.",
+    },
+    ParamSpec {
+        key: "clip_speed",
+        label: "SPEED",
+        kind: float(0.0, 100.0, "%", 0, false, false),
+        default: rozkurwiator_dsp::params::DEFAULT_CLIP_SPEED,
+        color: theme::CLIP,
+        hint: "How fast the transparent clip lets go. 0% keeps a bass note a clean wave, 100% is dense and close to a clipper, but with rounded tops.",
     },
     ParamSpec {
         key: "lim_look",
@@ -309,7 +302,7 @@ static SPECS: [ParamSpec; PARAM_COUNT] = [
         kind: Kind::Toggle,
         default: 0.0,
         color: theme::DELTA,
-        hint: "Plays only the difference between input and output.",
+        hint: "Plays only the difference between input and output. With COMPARE on WET it plays at the comparison level; DRY always plays the input.",
     },
     ParamSpec {
         key: "delta_solo",
@@ -345,14 +338,13 @@ impl ParamId {
         ParamId::OutTrim,
         ParamId::Balance,
         ParamId::SatAmt,
-        ParamId::SatTilt,
         ParamId::SatChar,
         ParamId::SatMix,
-        ParamId::SatSide,
-        ParamId::Ms,
+        ParamId::ClipMode,
         ParamId::ClipShape,
         ParamId::ClipDetail,
         ParamId::ClipSym,
+        ParamId::ClipSpeed,
         ParamId::LimLook,
         ParamId::LimRel,
         ParamId::AutoRel,
@@ -395,6 +387,11 @@ impl ParamId {
             self,
             ParamId::Delta | ParamId::DeltaSolo | ParamId::Compare | ParamId::Bypass
         )
+    }
+
+    /// Normalized value from which the knob is in the red: DRIVE past 3% nominal THD (#31).
+    pub fn redline(self) -> Option<f32> {
+        (self == ParamId::SatAmt).then(|| self.normalize(rozkurwiator_dsp::params::REDLINE_DRIVE))
     }
 
     /// Whether changing this parameter from the editor creates an undo step. As in the mockup,
@@ -544,7 +541,7 @@ mod tests {
         assert_eq!(os.normalize(1.0), 1.0 / 3.0);
         assert_eq!(os.unnormalize(0.34), 1.0);
         assert_eq!(os.format(2.0 / 3.0), "4x");
-        assert_eq!(ParamId::Ms.default_normalized(), 0.0);
+        assert_eq!(ParamId::Delta.default_normalized(), 0.0);
         assert_eq!(ParamId::TruePeak.default_normalized(), 1.0);
     }
 
@@ -558,7 +555,6 @@ mod tests {
         assert_eq!(f(ParamId::LimRel, 80.0), "80 ms");
         assert_eq!(f(ParamId::ClipSym, 0.0), "0 %");
         assert_eq!(f(ParamId::ClipSym, -35.0), "-35 %");
-        assert_eq!(f(ParamId::SatSide, 4.0), "+4.0 dB");
         assert_eq!(format_number(-0.04, 1, false), "0.0");
     }
 

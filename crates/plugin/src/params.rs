@@ -12,8 +12,10 @@ use nice_plug::prelude::*;
 use std::collections::BTreeMap;
 
 use nice_plug::plugin::ParamValue;
+use rozkurwiator_dsp::params::{DEFAULT_CLIP_SPEED, legacy_drive};
 use rozkurwiator_dsp::{
-    Compare, DEFAULT_BALANCE, DeltaSolo, DitherMode, EngineParams, LEGACY_BALANCE, Oversampling,
+    ClipMode, Compare, DEFAULT_BALANCE, DeltaSolo, DitherMode, EngineParams, LEGACY_BALANCE,
+    Oversampling,
 };
 use serde::{Deserialize, Serialize};
 
@@ -114,6 +116,28 @@ impl From<CompareChoice> for Compare {
     }
 }
 
+/// Clipper mode shown to the user (#27).
+#[derive(Enum, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClipModeChoice {
+    /// The detail clipper.
+    #[id = "clip"]
+    #[name = "Clip"]
+    Clip,
+    /// The transparent clip (experimental).
+    #[id = "transparent"]
+    #[name = "Transparent Clip"]
+    Transparent,
+}
+
+impl From<ClipModeChoice> for ClipMode {
+    fn from(value: ClipModeChoice) -> Self {
+        match value {
+            ClipModeChoice::Clip => ClipMode::Clip,
+            ClipModeChoice::Transparent => ClipMode::Transparent,
+        }
+    }
+}
+
 /// DELTA SOLO choice shown to the user (#13).
 #[derive(Enum, Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DeltaSoloChoice {
@@ -162,10 +186,19 @@ pub struct EditorSize {
 ///
 /// - `sat_on`, `clip_on`, `lim_on`: module switches, removed in #9 (the chain always runs).
 /// - `matched_bypass`: replaced by the three-way `compare` in #11.
+/// - `sat_tilt`, `sat_side`, `ms`: TILT, SIDE DRIVE and M/S, removed in #33.
 ///
 /// nice-plug skips unknown IDs in saved state anyway (with a warning in debug builds);
 /// `Plugin::filter_state` removes these first so old alpha projects load silently.
-pub const RETIRED_IDS: &[&str] = &["sat_on", "clip_on", "lim_on", "matched_bypass"];
+pub const RETIRED_IDS: &[&str] = &[
+    "sat_on",
+    "clip_on",
+    "lim_on",
+    "matched_bypass",
+    "sat_tilt",
+    "sat_side",
+    "ms",
+];
 
 /// Brings saved parameter values from earlier versions up to date, before nice-plug loads
 /// them.
@@ -178,6 +211,9 @@ pub const RETIRED_IDS: &[&str] = &["sat_on", "clip_on", "lim_on", "matched_bypas
 /// - `compare` (#11) and `delta_solo` (#13): OFF and ALL.
 /// - `sat_on = false` (#9): `sat_amt = 0`, which makes saturation exactly transparent.
 ///   `clip_on` and `lim_on` are dropped: the clipper and limiter always run now.
+///
+/// - `clip_mode` (#27): the detail clipper. States without it also predate the larger DRIVE
+///   range (#30), so `sat_amt` is rescaled ([`legacy_drive`]) to sound as it did.
 ///
 /// Retired IDs ([`RETIRED_IDS`]) are removed. The missing-ID rule applies only to a state
 /// that holds parameters at all (`push` exists in every version).
@@ -192,6 +228,16 @@ pub fn migrate_state(params: &mut BTreeMap<String, ParamValue>) {
         params
             .entry("delta_solo".to_owned())
             .or_insert(ParamValue::String("all".to_owned()));
+        if !params.contains_key("clip_mode") {
+            params.insert(
+                "clip_mode".to_owned(),
+                ParamValue::String("clip".to_owned()),
+            );
+            params.insert("clip_speed".to_owned(), ParamValue::F32(DEFAULT_CLIP_SPEED));
+            if let Some(ParamValue::F32(drive)) = params.get_mut("sat_amt") {
+                *drive = legacy_drive(*drive);
+            }
+        }
     }
     if matches!(params.get("sat_on"), Some(ParamValue::Bool(false))) {
         params.insert("sat_amt".to_owned(), ParamValue::F32(0.0));
@@ -223,23 +269,17 @@ pub struct RkParams {
     /// Saturation drive.
     #[id = "sat_amt"]
     pub sat_amt: FloatParam,
-    /// Saturation tilt.
-    #[id = "sat_tilt"]
-    pub sat_tilt: FloatParam,
     /// Even/odd balance.
     #[id = "sat_char"]
     pub sat_char: FloatParam,
     /// Saturation mix.
     #[id = "sat_mix"]
     pub sat_mix: FloatParam,
-    /// Side drive in M/S mode.
-    #[id = "sat_side"]
-    pub sat_side: FloatParam,
-    /// M/S saturation.
-    #[id = "ms"]
-    pub ms: BoolParam,
 
-    // Detail clipper
+    // Clipper
+    /// Detail clipper or transparent clip.
+    #[id = "clip_mode"]
+    pub clip_mode: EnumParam<ClipModeChoice>,
     /// Clip shape.
     #[id = "clip_shape"]
     pub clip_shape: FloatParam,
@@ -249,6 +289,9 @@ pub struct RkParams {
     /// Clip symmetry.
     #[id = "clip_sym"]
     pub clip_sym: FloatParam,
+    /// Speed of the transparent clip.
+    #[id = "clip_speed"]
+    pub clip_speed: FloatParam,
 
     // Limiter
     /// Limiter lookahead.
@@ -355,15 +398,21 @@ impl Default for RkParams {
             ),
 
             sat_amt: float("Sat Drive", 30.0, linear(0.0, 100.0), PCT, 0, false),
-            sat_tilt: float("Sat Tilt", 2.0, linear(0.0, 6.0), DB, 1, false),
             sat_char: float("Sat Even/Odd", 50.0, linear(0.0, 100.0), PCT, 0, false),
             sat_mix: float("Sat Mix", 100.0, linear(0.0, 100.0), PCT, 0, false),
-            sat_side: float("Sat Side Drive", 0.0, linear(-12.0, 12.0), DB, 1, true),
-            ms: BoolParam::new("Sat M/S", false),
 
+            clip_mode: EnumParam::new("Clip Mode", ClipModeChoice::Clip),
             clip_shape: float("Clip Shape", 75.0, linear(0.0, 100.0), PCT, 0, false),
             clip_detail: float("Clip Detail", 100.0, linear(0.0, 100.0), PCT, 0, false),
             clip_sym: float("Clip Symmetry", 0.0, linear(-100.0, 100.0), PCT, 0, true),
+            clip_speed: float(
+                "Clip Speed",
+                DEFAULT_CLIP_SPEED,
+                linear(0.0, 100.0),
+                PCT,
+                0,
+                false,
+            ),
 
             lim_look: float("Lim Lookahead", 1.5, linear(0.5, 5.0), MS, 1, false),
             lim_rel: float("Lim Release", 80.0, release_range(), MS, 0, false),
@@ -398,15 +447,14 @@ impl RkParams {
             out_trim_db: self.out_trim.value(),
             balance: self.balance.value(),
             sat_amount: self.sat_amt.value(),
-            sat_tilt_db: self.sat_tilt.value(),
             sat_character: self.sat_char.value(),
             sat_mix: self.sat_mix.value(),
-            sat_side_db: self.sat_side.value(),
-            mid_side: self.ms.value(),
             sat_on: true,
             clip_shape: self.clip_shape.value(),
             clip_detail: self.clip_detail.value(),
             clip_symmetry: self.clip_sym.value(),
+            clip_mode: self.clip_mode.value().into(),
+            clip_speed: self.clip_speed.value(),
             clip_on: true,
             lim_lookahead_ms: self.lim_look.value(),
             lim_release_ms: self.lim_rel.value(),
@@ -436,14 +484,13 @@ mod tests {
         "out_trim",
         "balance",
         "sat_amt",
-        "sat_tilt",
         "sat_char",
         "sat_mix",
-        "sat_side",
-        "ms",
+        "clip_mode",
         "clip_shape",
         "clip_detail",
         "clip_sym",
+        "clip_speed",
         "lim_look",
         "lim_rel",
         "auto_rel",

@@ -40,11 +40,11 @@ pub const EVEN_ODD_SCALE: f64 = 0.577;
 /// the `u ≈ 3–5` the peaks of dense material reach there.
 pub const DRIVE_REF_U: f64 = 4.0;
 
-/// Nominal THD at [`DRIVE_REF_U`] for 100% drive: 3%, the distortion that defines a tape's
-/// maximum output level.
-pub const MAX_DRIVE_THD: f64 = 0.03;
+/// Nominal THD at [`DRIVE_REF_U`] for 100% drive: 10%. The 3% that define a tape's maximum
+/// output level are at [`REDLINE_DRIVE`](crate::params::REDLINE_DRIVE) (#30, #31).
+pub const MAX_DRIVE_THD: f64 = 0.10;
 
-/// Nominal THD follows `drive^DRIVE_EXPONENT`: 0.09 / 0.49 / 1.06 / 3% at 10 / 30 / 50 /
+/// Nominal THD follows `drive^DRIVE_EXPONENT`: 0.32 / 1.6 / 3.5 / 10% at 10 / 30 / 50 /
 /// 100%, about 10 dB of THD per doubling of the knob.
 pub const DRIVE_EXPONENT: f64 = 1.5;
 

@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 
 use rozkurwiator_dsp::LEGACY_BALANCE;
+use rozkurwiator_dsp::params::legacy_drive;
 use serde::{Deserialize, Serialize};
 
 use crate::host::ParamHost;
@@ -171,7 +172,8 @@ impl Snapshot {
     ///
     /// Slots always hold every snapshot parameter, so one saved before a parameter existed
     /// is brought up to date ([`Snapshot::apply_legacy`]): a slot without `balance` gets
-    /// BALANCE 100 % instead of keeping the current value.
+    /// BALANCE 100 % instead of keeping the current value, and one without `clip_mode` gets
+    /// the detail clipper.
     pub fn apply_param_map(&mut self, map: &ParamSnapshot) {
         for (key, &value) in map {
             if let Some(id) = ParamId::from_key(key).filter(|id| id.in_snapshot())
@@ -180,19 +182,33 @@ impl Snapshot {
                 self.set(id, value.clamp(0.0, 1.0));
             }
         }
+        if !map.contains_key(ParamId::ClipMode.key()) {
+            for id in [ParamId::ClipMode, ParamId::ClipSpeed] {
+                self.set(id, id.default_normalized());
+            }
+        }
         self.apply_legacy(
             !map.contains_key(ParamId::Balance.key()),
             map.get("sat_on").is_some_and(|&on| on < 0.5),
+            !map.contains_key(ParamId::ClipMode.key()) && map.contains_key(ParamId::SatAmt.key()),
         );
     }
 
     /// Settings saved by earlier versions, with the same rules as the plugin's saved state
     /// (`rozkurwiator::params::migrate_state`): saved before BALANCE (#15) means BALANCE
     /// [`LEGACY_BALANCE`] (the clipper sat at the ceiling); saturation switched off (#9) means
-    /// drive 0, which is exactly transparent.
-    pub fn apply_legacy(&mut self, before_balance: bool, sat_off: bool) {
+    /// drive 0, which is exactly transparent; a DRIVE saved in the smaller range
+    /// (`old_drive`, before #30) is rescaled to sound the same.
+    pub fn apply_legacy(&mut self, before_balance: bool, sat_off: bool, old_drive: bool) {
         if before_balance {
             self.set(ParamId::Balance, ParamId::Balance.normalize(LEGACY_BALANCE));
+        }
+        if old_drive {
+            let drive = ParamId::SatAmt.unnormalize(self.get(ParamId::SatAmt));
+            self.set(
+                ParamId::SatAmt,
+                ParamId::SatAmt.normalize(legacy_drive(drive)),
+            );
         }
         if sat_off {
             self.set(ParamId::SatAmt, ParamId::SatAmt.normalize(0.0));

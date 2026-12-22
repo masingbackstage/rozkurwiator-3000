@@ -789,7 +789,14 @@ impl EditorUi {
         });
         let key = (value.to_bits(), bipolar);
         if cache.drawn != Some(key) || cache.texture.texture().is_none() {
-            draw_knob(&mut cache.buf, size, value, bipolar, spec.color);
+            draw_knob(
+                &mut cache.buf,
+                size,
+                value,
+                bipolar,
+                spec.color,
+                id.redline(),
+            );
             cache.texture.upload(ui.ctx(), &cache.buf);
             cache.drawn = Some(key);
         }
@@ -812,7 +819,11 @@ impl EditorUi {
             y + label_size + 4.0 + canvas + 4.0,
             &value_text,
             8.0,
-            theme::TEXT,
+            if id.redline().is_some_and(|red| value > red) {
+                theme::KNOB_REDLINE
+            } else {
+                theme::TEXT
+            },
         );
     }
 
@@ -1178,6 +1189,7 @@ impl EditorUi {
                     sat_character: plain(ParamId::SatChar),
                     sat_mix: plain(ParamId::SatMix),
                     clip_on: true,
+                    clip_transparent: ParamId::is_on(host.normalized(ParamId::ClipMode)),
                     clip_shape: plain(ParamId::ClipShape),
                     clip_symmetry: plain(ParamId::ClipSym),
                     // BALANCE: the same offset as the CLIP AT label under the knob.
@@ -1501,50 +1513,55 @@ impl EditorUi {
     }
 
     fn modules(&mut self, ui: &Ui, draw: &Draw, host: &mut dyn ParamHost, now: f64) {
-        // Saturation: 3 × 2 grid, 123.67-px cells, 4-px column gap, 8-px row gap.
+        // Saturation: three medium knobs in 123.67-px cells with a 4-px gap, centred
+        // vertically.
         Self::module_header(draw, 10.0, 399.0, "SATURATION");
         let cell = 371.0 / 3.0;
         let col = |x0: f32, i: usize| x0 + i as f32 * (cell + 4.0) + cell / 2.0;
-        let ms = ParamId::is_on(host.normalized(ParamId::Ms));
-        for (i, id) in [
-            ParamId::SatAmt,
-            ParamId::SatTilt,
-            ParamId::SatChar,
-            ParamId::SatMix,
-            ParamId::SatSide,
-        ]
-        .into_iter()
-        .enumerate()
+        for (i, id) in [ParamId::SatAmt, ParamId::SatChar, ParamId::SatMix]
+            .into_iter()
+            .enumerate()
         {
-            let dim = id == ParamId::SatSide && !ms;
-            let y = 504.0 + (i / 3) as f32 * 72.0;
             self.knob(
                 ui,
                 draw,
                 host,
                 id,
-                KnobSize::Small,
-                col(20.0, i % 3),
-                y,
-                dim,
+                KnobSize::Medium,
+                col(20.0, i),
+                534.0,
+                false,
                 now,
             );
         }
-        self.toggle(
+
+        // Clipper: the mode in the top right corner, below it that mode's knobs (#27).
+        let transparent = ParamId::is_on(host.normalized(ParamId::ClipMode));
+        Self::module_header(draw, 417.0, 399.0, "CLIPPER");
+        let (_, hovered) = self.segmented(
             ui,
             draw,
             host,
-            ParamId::Ms,
-            (277.0, 598.0, 120.0, 20.0),
+            ParamId::ClipMode,
+            crate::spec::CLIP_MODE_CHOICES,
+            810.0,
+            (500.0, 20.0),
+            theme::CLIP,
             now,
         );
-
-        // Detail clipper: three medium knobs, centred vertically.
-        Self::module_header(draw, 417.0, 399.0, "DETAIL CLIPPER");
-        for (i, id) in [ParamId::ClipShape, ParamId::ClipDetail, ParamId::ClipSym]
-            .into_iter()
-            .enumerate()
-        {
+        if hovered {
+            self.param_hint(ParamId::ClipMode, "CLIP MODE");
+        }
+        let knobs: &[(usize, ParamId)] = if transparent {
+            &[(1, ParamId::ClipSpeed)]
+        } else {
+            &[
+                (0, ParamId::ClipShape),
+                (1, ParamId::ClipDetail),
+                (2, ParamId::ClipSym),
+            ]
+        };
+        for &(i, id) in knobs {
             self.knob(
                 ui,
                 draw,

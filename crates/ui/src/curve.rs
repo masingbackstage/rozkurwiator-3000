@@ -1,7 +1,7 @@
 //! Static transfer curve for the CURVE display, computed in the GUI from parameters with the
 //! same `dsp` functions the audio thread's stages are built on
 //! ([`rozkurwiator_dsp::saturation::transfer`], [`rozkurwiator_dsp::clipper::transfer`]):
-//! the steady-state, low-frequency curve of each stage (no tilt, memory or DETAIL ride).
+//! the steady-state, low-frequency curve of each stage (no emphasis, memory or DETAIL ride).
 //! The display draws the stages as separate steps (saturation, then the clipper fed by the
 //! saturation) and the ceiling, which the limiter holds, as the blue lines.
 
@@ -23,6 +23,9 @@ pub struct CurveParams {
     pub sat_mix: f32,
     /// Clipper on.
     pub clip_on: bool,
+    /// The transparent clip runs: steady signals stop at the threshold, whatever SHAPE and
+    /// SYMMETRY say.
+    pub clip_transparent: bool,
     /// Clip shape, 0–100 % (100 % is a hard clip).
     pub clip_shape: f32,
     /// Clip symmetry, -100–100 %.
@@ -43,9 +46,17 @@ impl CurveParams {
         ClipperParams {
             on: self.clip_on,
             ceiling_db: self.ceiling_db + self.clip_offset_db,
-            shape: self.clip_shape,
+            shape: if self.clip_transparent {
+                100.0
+            } else {
+                self.clip_shape
+            },
             detail: 0.0,
-            symmetry: self.clip_symmetry,
+            symmetry: if self.clip_transparent {
+                0.0
+            } else {
+                self.clip_symmetry
+            },
         }
     }
 
@@ -95,11 +106,8 @@ pub fn saturation_curve(x: f32, p: &CurveParams) -> f32 {
     let sp = SaturationParams {
         on: p.sat_on,
         drive: p.sat_amount,
-        tilt_db: 0.0,
         even_odd: p.sat_character,
         mix: p.sat_mix,
-        side_db: 0.0,
-        mid_side: false,
         ceiling_db: p.ceiling_db,
     };
     saturation::transfer(x, &sp)
@@ -123,6 +131,7 @@ mod tests {
             sat_character: 20.0,
             sat_mix: 100.0,
             clip_on: true,
+            clip_transparent: false,
             clip_shape: 75.0,
             clip_symmetry: 0.0,
             clip_offset_db: 0.0,

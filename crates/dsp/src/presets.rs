@@ -5,7 +5,7 @@
 //! index (oversampling 1x/2x/4x/8x, dither Off/24-bit/16-bit TPDF/16-bit shaped). Parameters a
 //! preset does not list load at their defaults.
 
-use crate::params::{Compare, DeltaSolo, DitherMode, EngineParams, Oversampling};
+use crate::params::{ClipMode, Compare, DeltaSolo, DitherMode, EngineParams, Oversampling};
 
 /// A compiled-in preset.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -42,7 +42,7 @@ pub const FACTORY: &[FactoryPreset] = &[
         values: &[
             ("push", 17.0),
             ("balance", 100.0),
-            ("sat_amt", 70.0),
+            ("sat_amt", 45.0),
             ("sat_char", 40.0),
             ("clip_shape", 90.0),
             ("clip_detail", 85.0),
@@ -55,23 +55,11 @@ pub const FACTORY: &[FactoryPreset] = &[
         values: &[
             ("push", 10.0),
             ("balance", 80.0),
-            ("sat_amt", 15.0),
+            ("sat_amt", 7.0),
             ("sat_char", 60.0),
-            ("sat_tilt", 3.0),
             ("clip_shape", 55.0),
             ("clip_detail", 100.0),
             ("lim_rel", 120.0),
-        ],
-    },
-    FactoryPreset {
-        name: "Wide sides -5",
-        target_lufs: -5.0,
-        values: &[
-            ("push", 12.0),
-            ("ms", 1.0),
-            ("sat_side", 4.0),
-            ("sat_amt", 35.0),
-            ("clip_detail", 100.0),
         ],
     },
     FactoryPreset {
@@ -79,7 +67,7 @@ pub const FACTORY: &[FactoryPreset] = &[
         target_lufs: -5.0,
         values: &[
             ("push", 12.0),
-            ("sat_amt", 80.0),
+            ("sat_amt", 60.0),
             ("sat_char", 80.0),
             ("clip_shape", 50.0),
             ("clip_sym", 30.0),
@@ -93,7 +81,7 @@ pub const FACTORY: &[FactoryPreset] = &[
         values: &[
             ("push", 6.0),
             ("balance", 85.0),
-            ("sat_amt", 20.0),
+            ("sat_amt", 9.0),
             ("clip_shape", 40.0),
             ("clip_detail", 100.0),
             ("lim_rel", 150.0),
@@ -134,14 +122,13 @@ impl EngineParams {
             "ceiling" => self.ceiling_db = value,
             "out_trim" => self.out_trim_db = value,
             "sat_amt" => self.sat_amount = value,
-            "sat_tilt" => self.sat_tilt_db = value,
             "sat_char" => self.sat_character = value,
             "sat_mix" => self.sat_mix = value,
-            "sat_side" => self.sat_side_db = value,
-            "ms" => self.mid_side = on,
             "clip_shape" => self.clip_shape = value,
             "clip_detail" => self.clip_detail = value,
             "clip_sym" => self.clip_symmetry = value,
+            "clip_mode" => self.clip_mode = ClipMode::from_index(index),
+            "clip_speed" => self.clip_speed = value,
             "balance" => self.balance = value,
             "lim_look" => self.lim_lookahead_ms = value,
             "lim_rel" => self.lim_release_ms = value,

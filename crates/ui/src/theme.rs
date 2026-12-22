@@ -67,6 +67,10 @@ pub const METER_RED: Color32 = hex(0xff5a3c);
 
 /// Knob track (unlit part of the ring).
 pub const KNOB_TRACK: Color32 = hex(0x484848);
+/// Unlit knob track past the redline.
+pub const KNOB_REDLINE_TRACK: Color32 = hex(0x7a2018);
+/// Knob arc past the redline.
+pub const KNOB_REDLINE: Color32 = hex(0xff3b2a);
 /// Knob pointer.
 pub const KNOB_POINTER: Color32 = hex(0xebebeb);
 

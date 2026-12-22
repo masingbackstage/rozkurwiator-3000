@@ -3,13 +3,14 @@
 //! Normalized biased tanh: `f(u) = (tanh(g·u + a) − t) / (g·(1 − t²))`, `t = tanh(a)`,
 //! `u = x / T`, so `f(0) = 0` and `f'(0) = 1` ([`curve`]). Tape-style: Drive is calibrated
 //! by THD at the level the signal actually reaches after Push (a sine peaking at `u = 4`):
-//! 3% × drive^1.5, so 0.49% at the default 30% and 3% at 100%; Even/Odd sets
-//! `t = 0.577 · EO` and the default 50% keeps the 2nd harmonic 20–50 dB above the 3rd. Tilt
-//! uses exactly reciprocal pre/de-emphasis shelves ([`filters`]).
+//! 10% × drive^1.5, so 1.6% at the default 30% and 10% at 100%; Even/Odd sets
+//! `t = 0.577 · EO` and the default 50% keeps the 2nd harmonic 20–50 dB above the 3rd. A
+//! fixed 2 dB pair of exactly reciprocal pre/de-emphasis shelves ([`filters`]) keeps the
+//! highs a little cleaner.
 //!
 //! # Signal flow
 //!
-//! Per channel (L/R, or M/S in mid/side mode), at the base rate unless noted:
+//! Per channel, at the base rate unless noted:
 //!
 //! ```text
 //! y = x·z^−L + w · De(HP5Hz(↓[ T·h(p↑/T) ])),   p = Pre(x),   h(u) = f(u) − u
@@ -18,7 +19,7 @@
 //! - `↑`/`↓` is the M1 halfband cascade ([`Oversampler::process_up`] /
 //!   [`Oversampler::process_down`]); `L` is its constant round-trip latency (44 samples at
 //!   48 kHz, 73 at 44.1 kHz, the same for every factor). The dry signal is only delayed by `L`;
-//!   it never passes the oversampling or tilt filters.
+//!   it never passes the oversampling or emphasis filters.
 //! - Only the residual `h = f − id` is computed in the oversampled loop. Running `f` and subtracting the upsampled
 //!   input (as [`Oversampler::process_residual`] does) gives the same result for one more
 //!   buffer copy.
@@ -28,25 +29,23 @@
 //!   state. The residual lags `p↑` by half an oversampled sample (1/16 of a base sample at
 //!   8x, ½ at 1x); the linear part never sees that lag.
 //! - `w = mix · gate`: `mix` is smoothed, `gate` is the on/off fade (below).
-//! - M/S: `m = (L + R)/2`, `s = (L − R)/2`; the side channel uses `g · 10^(SideDrive/20)`; the
-//!   residuals are decoded as `rL = rm + rs`, `rR = rm − rs` and added to the delayed L/R.
 //!
 //! # Smoothing, bypass and switching
 //!
 //! Audio is processed in sub-blocks of [`SUB_BLOCK`] samples. Drive (as its nominal THD),
-//! side drive, Even/Odd (`t`), ceiling `T`, tilt and mix follow their targets through
+//! Even/Odd (`t`), ceiling `T` and mix follow their targets through
 //! one-pole smoothers ([`SMOOTH_MS`] time constant) updated once per sub-block; `g` is then
 //! solved from the smoothed THD and `t` ([`curve::g_for_thd`]), so automating Even/Odd at a
 //! fixed Drive keeps the nominal THD constant instead of passing through a mix of the old
 //! and new `g`. Drive, ceiling and the wet weight `w` are interpolated linearly per sample
 //! (drive and ceiling at the oversampled rate), so drive automation has no zipper steps.
-//! Even/Odd and tilt step once per sub-block; a new Even/Odd re-bases the ADAA state on the
+//! Even/Odd steps once per sub-block; a new Even/Odd re-bases the ADAA state on the
 //! new antiderivative.
 //!
 //! The module handles its own click-free bypass: `on = false` fades `w` to 0 over
 //! [`FADE_MS`] (linear), after which the wet path is skipped entirely and the output is
-//! exactly the delayed input. Turning on, changing the oversampling factor and toggling M/S
-//! all go through the same fade: the residual fades out, the wet state is reset and
+//! exactly the delayed input. Turning on and changing the oversampling factor go
+//! through the same fade: the residual fades out, the wet state is reset and
 //! reconfigured, and the residual fades back in. Whenever the wet path starts from a clean
 //! state, its first `L` output samples (the filters' response to that start) stay muted and
 //! the fade begins only after them. The dry path is never interrupted, so the engine does not
@@ -57,10 +56,10 @@
 //!
 //! | | |
 //! |---|---|
-//! | Drive → nominal THD at `u = 4` | `3% · drive^1.5` ([`curve::drive_thd`]), `g` from the closed-form low-order THD ([`curve::drive_to_g`]), for every Even/Odd |
-//! | `g` at 10/30/50/100%, EO 50% | 0.0016 / 0.0085 / 0.0184 / 0.0518 |
+//! | Drive → nominal THD at `u = 4` | `10% · drive^1.5` ([`curve::drive_thd`]), `g` from the closed-form low-order THD ([`curve::drive_to_g`]), for every Even/Odd |
+//! | `g` at 10/30/50/100%, EO 50% | 0.0055 / 0.028 / 0.061 / 0.167 |
 //! | Even/Odd | `t = 0.577 · EO` |
-//! | Tilt shelf | first order, centred on 3 kHz ([`filters::TILT_SHELF_HZ`]) |
+//! | Emphasis shelf | 2 dB, first order, centred on 3 kHz ([`filters::EMPHASIS_SHELF_HZ`]) |
 //! | DC blocker | first-order high-pass at 5 Hz on the residual |
 //! | Smoothing | 20 ms one-pole, sub-blocks of 32 samples; on/off and reconfiguration fade 10 ms |
 
@@ -83,6 +82,10 @@ pub const SMOOTH_MS: f64 = 20.0;
 /// Duration of the on/off and reconfiguration fade, ms.
 pub const FADE_MS: f64 = 10.0;
 
+/// Fixed pre/de-emphasis, dB: highs reach the curve this much lower, as on a tape machine
+/// ([`filters`]). It was the default of the TILT control, removed in #33.
+pub const EMPHASIS_DB: f64 = 2.0;
+
 /// Smallest drive used inside the oversampled loop (avoids dividing by 0 while the drive
 /// ramps from or to 0; the residual there is below -180 dB).
 const G_FLOOR: f64 = 1e-9;
@@ -93,18 +96,12 @@ pub struct SaturationParams {
     /// Module on. Off fades the residual out; the output is then the delayed input.
     pub on: bool,
     /// Drive, percent, `0..=100`. Nominal THD of a sine 12 dB over the ceiling is
-    /// `3% · drive^1.5` ([`curve::drive_thd`]).
+    /// `10% · drive^1.5` ([`curve::drive_thd`]).
     pub drive: f32,
-    /// Highs saturate less by this amount, dB, `0..=6`.
-    pub tilt_db: f32,
     /// Even/odd balance, percent, `0..=100`.
     pub even_odd: f32,
     /// Dry/wet, percent, `0..=100`.
     pub mix: f32,
-    /// Extra side drive in M/S mode, dB, `-12..=12`.
-    pub side_db: f32,
-    /// Saturate mid and side separately.
-    pub mid_side: bool,
     /// Ceiling `T` in dBFS: `u = x / T`.
     pub ceiling_db: f32,
 }
@@ -115,16 +112,13 @@ impl SaturationParams {
         Self {
             on: p.sat_on,
             drive: p.sat_amount,
-            tilt_db: p.sat_tilt_db,
             even_odd: p.sat_character,
             mix: p.sat_mix,
-            side_db: p.sat_side_db,
-            mid_side: p.mid_side,
             ceiling_db: p.ceiling_db,
         }
     }
 
-    /// The curve used for the mid (or both L/R) channel.
+    /// The curve of these settings.
     pub fn curve(&self) -> Curve {
         Curve::from_settings(f64::from(self.drive), f64::from(self.even_odd))
     }
@@ -143,8 +137,8 @@ impl Default for SaturationParams {
 }
 
 /// The static transfer curve `x ↦ y` for the GUI's CURVE tab, in linear units: the
-/// steady-state, low-frequency response of the mid (or L/R) channel, without tilt, DC
-/// blocking or memory. `y = x + mix · (T·f(x/T) − x)`, or `x` when the module is off.
+/// steady-state, low-frequency response, without the pre/de-emphasis, DC blocking or
+/// memory. `y = x + mix · (T·f(x/T) − x)`, or `x` when the module is off.
 pub fn transfer(x: f32, p: &SaturationParams) -> f32 {
     if !p.on {
         return x;
@@ -190,7 +184,7 @@ impl Delay {
     }
 }
 
-/// Wet-path state of one channel (L, R, M or S).
+/// Wet-path state of one channel (L or R).
 #[derive(Debug, Clone)]
 struct Channel {
     os: Oversampler,
@@ -220,14 +214,11 @@ impl Channel {
 struct Controls {
     /// Nominal THD of the Drive setting ([`curve::drive_thd`]).
     thd: f64,
-    /// Drive of the mid / L / R curve: always `g_for_thd(thd, t)`.
+    /// Drive of the curve: always `g_for_thd(thd, t)`.
     g: f64,
-    /// Linear side-drive factor.
-    side: f64,
     t: f64,
     /// Ceiling, linear.
     ceiling: f64,
-    tilt_db: f64,
     mix: f64,
 }
 
@@ -236,25 +227,14 @@ impl Controls {
     const NEUTRAL: Self = Self {
         thd: 0.0,
         g: 0.0,
-        side: 1.0,
         t: 0.0,
         ceiling: 1.0,
-        tilt_db: 0.0,
         mix: 0.0,
     };
 
-    /// Drive of channel `index` (1 is the side in M/S mode).
-    fn g(&self, index: usize, mid_side: bool) -> f64 {
-        if index == 1 && mid_side {
-            self.g * self.side
-        } else {
-            self.g
-        }
-    }
-
-    /// Whether every channel's curve is the identity.
-    fn is_identity(&self, mid_side: bool) -> bool {
-        self.g(0, mid_side).max(self.g(1, mid_side)) < curve::MIN_G
+    /// Whether the curve is the identity.
+    fn is_identity(&self) -> bool {
+        self.g < curve::MIN_G
     }
 
     fn smooth_towards(&mut self, target: &Controls, coef: f64) {
@@ -268,7 +248,6 @@ impl Controls {
         }
         let (thd, t) = (self.thd, self.t);
         step(&mut self.thd, target.thd, coef, 1e-9);
-        step(&mut self.side, target.side, coef, 1e-7);
         step(&mut self.t, target.t, coef, 1e-7);
         if (self.thd, self.t) == (target.thd, target.t) {
             self.g = target.g;
@@ -276,7 +255,6 @@ impl Controls {
             self.g = curve::g_for_thd(self.thd, self.t);
         }
         step(&mut self.ceiling, target.ceiling, coef, 1e-7);
-        step(&mut self.tilt_db, target.tilt_db, coef, 1e-6);
         step(&mut self.mix, target.mix, coef, 1e-7);
     }
 }
@@ -296,9 +274,6 @@ pub struct Saturation {
     target: Controls,
     current: Controls,
     on: bool,
-    /// M/S requested by the parameters, and M/S the wet state is configured for.
-    mid_side_target: bool,
-    mid_side: bool,
     /// Requested and active oversampling factor.
     factor_target: u32,
     factor: u32,
@@ -326,9 +301,9 @@ impl Saturation {
         let fs = f64::from(sample_rate);
         let channel = || Channel {
             os: Oversampler::new(family, MAX_FACTOR_LOG2, SUB_BLOCK),
-            pre: FirstOrder::identity(),
+            pre: FirstOrder::pre_emphasis(EMPHASIS_DB, fs),
             dc: FirstOrder::dc_blocker(fs),
-            de: FirstOrder::identity(),
+            de: FirstOrder::de_emphasis(EMPHASIS_DB, fs),
             adaa: Adaa1::new(),
             shape: Shape::default(),
             dry: Delay::new(latency),
@@ -344,8 +319,6 @@ impl Saturation {
             target: Controls::NEUTRAL,
             current: Controls::NEUTRAL,
             on: false,
-            mid_side_target: false,
-            mid_side: false,
             factor_target: 8,
             factor: 8,
             gate: 0.0,
@@ -401,14 +374,11 @@ impl Saturation {
         self.target = Controls {
             thd: self.drive_cache.2,
             g: self.drive_cache.3,
-            side: 10f64.powf(finite(p.side_db, 0.0).clamp(-24.0, 24.0) / 20.0),
             t,
             ceiling: 10f64.powf(finite(p.ceiling_db, 0.0).clamp(-60.0, 24.0) / 20.0),
-            tilt_db: finite(p.tilt_db, 0.0).clamp(0.0, 12.0),
             mix: (finite(p.mix, 0.0) / 100.0).clamp(0.0, 1.0),
         };
         self.on = p.on;
-        self.mid_side_target = p.mid_side;
         if self.fresh {
             self.snap();
         }
@@ -444,7 +414,6 @@ impl Saturation {
 
     fn reconfigure(&mut self) {
         self.factor = self.factor_target;
-        self.mid_side = self.mid_side_target;
         for ch in &mut self.ch {
             ch.reset_wet();
         }
@@ -452,15 +421,12 @@ impl Saturation {
         self.apply_controls();
     }
 
-    /// Pushes the smoothed tilt and Even/Odd into the filters and shapes, re-basing ADAA when
-    /// the shape changes. Drive and ceiling are applied per oversampled sample in
+    /// Pushes the smoothed Even/Odd into the shapes, re-basing ADAA when the shape changes. Drive and ceiling are applied per oversampled sample in
     /// `process_sub_block`.
     fn apply_controls(&mut self) {
         let c = self.current;
         let shape = Shape::new(c.t);
         for ch in &mut self.ch {
-            ch.pre.set_shelf(-c.tilt_db, self.sample_rate);
-            ch.de.set_shelf(c.tilt_db, self.sample_rate);
             if shape != ch.shape {
                 ch.shape = shape;
                 ch.adaa.retune(&shape);
@@ -494,7 +460,7 @@ impl Saturation {
         let previous = self.current;
         let coef = 1.0 - self.smooth_decay.powi(n as i32);
         self.current.smooth_towards(&self.target, coef);
-        if (self.current.t, self.current.tilt_db) != (previous.t, previous.tilt_db) {
+        if self.current.t != previous.t {
             self.apply_controls();
         }
     }
@@ -504,11 +470,11 @@ impl Saturation {
         debug_assert!(n <= SUB_BLOCK && right.len() == n);
 
         // Reconfiguration waits until the residual has faded out.
-        let pending = self.factor_target != self.factor || self.mid_side_target != self.mid_side;
+        let pending = self.factor_target != self.factor;
         if pending && self.gate == 0.0 {
             self.reconfigure();
         }
-        let pending = self.factor_target != self.factor || self.mid_side_target != self.mid_side;
+        let pending = self.factor_target != self.factor;
         let gate_on = self.on && !pending;
 
         let mut input = [[0.0f32; SUB_BLOCK]; 2];
@@ -520,7 +486,7 @@ impl Saturation {
         // Whether the residual is (or is about to be) added.
         let wanted = (gate_on || self.gate > 0.0)
             && (self.target.mix > 0.0 || self.current.mix > 0.0)
-            && !(self.target.is_identity(self.mid_side) && self.current.is_identity(self.mid_side));
+            && !(self.target.is_identity() && self.current.is_identity());
         if wanted && !self.wet_live {
             // Start from a clean state. The first `latency` output samples of the wet path
             // only carry the filters' response to that start, so the residual stays muted
@@ -550,13 +516,6 @@ impl Saturation {
             return;
         }
 
-        if self.mid_side {
-            let [l, r] = &mut input;
-            for (l, r) in l.iter_mut().zip(r.iter_mut()) {
-                (*l, *r) = (0.5 * (*l + *r), 0.5 * (*l - *r));
-            }
-        }
-
         let mut residual = [[0.0f32; SUB_BLOCK]; 2];
         for (c, ch) in self.ch.iter_mut().enumerate() {
             let Channel {
@@ -577,7 +536,7 @@ impl Saturation {
             let up = os.process_up(x, self.factor);
             // Drive and ceiling move linearly across the sub-block, per oversampled sample:
             // v = g·x/T, residual = (T/g)·ADAA(ψ)(v).
-            let (g0, g1) = (start.g(c, self.mid_side), end.g(c, self.mid_side));
+            let (g0, g1) = (start.g, end.g);
             let (t0, t1) = (start.ceiling, end.ceiling);
             let m = up.len();
             let (v, p) = (&mut v[..m], &mut p[..m]);
@@ -619,16 +578,9 @@ impl Saturation {
 
         let [r0, r1] = &residual;
         let frames = left.iter_mut().zip(right.iter_mut()).zip(r0.iter().zip(r1));
-        if self.mid_side {
-            for ((l, r), (&a, &b)) in frames {
-                *l += a + b;
-                *r += a - b;
-            }
-        } else {
-            for ((l, r), (&a, &b)) in frames {
-                *l += a;
-                *r += b;
-            }
+        for ((l, r), (&a, &b)) in frames {
+            *l += a;
+            *r += b;
         }
     }
 }

@@ -15,7 +15,7 @@ use std::process::ExitCode;
 use clap::{Parser, Subcommand, ValueEnum};
 use rozkurwiator_cli::analyze::{self, Analysis};
 use rozkurwiator_cli::{bench, corpus, render, wav};
-use rozkurwiator_dsp::{DeltaSolo, DitherMode, EngineParams, Oversampling, presets};
+use rozkurwiator_dsp::{ClipMode, DeltaSolo, DitherMode, EngineParams, Oversampling, presets};
 
 #[derive(Parser)]
 #[command(name = "rk3k", version, about = "Rozkurwiator 3000 command-line tool")]
@@ -138,24 +138,21 @@ struct ParamArgs {
     /// Saturation drive, %, 0 to 100.
     #[arg(long)]
     sat_drive: Option<f32>,
-    /// Saturation tilt, dB, 0 to 6.
-    #[arg(long)]
-    sat_tilt: Option<f32>,
     /// Saturation even/odd character, %, 0 to 100.
     #[arg(long)]
     sat_char: Option<f32>,
     /// Saturation mix, %, 0 to 100.
     #[arg(long)]
     sat_mix: Option<f32>,
-    /// Saturation side drive (M/S only), dB, -12 to 12.
-    #[arg(long, allow_negative_numbers = true)]
-    sat_side: Option<f32>,
-    /// Saturate mid and side separately.
-    #[arg(long)]
-    ms: Option<Switch>,
     /// Diagnostic: clipper stage on or off (not a plugin parameter).
     #[arg(long)]
     clip: Option<Switch>,
+    /// Clipper mode: the detail clipper, or the experimental transparent clip.
+    #[arg(long, value_enum)]
+    clip_mode: Option<ClipModeArg>,
+    /// Speed of the transparent clip (0 keeps the wave, 100 densest), %.
+    #[arg(long)]
+    clip_speed: Option<f32>,
     /// Clipper shape (0 soft to 100 hard), %.
     #[arg(long)]
     clip_shape: Option<f32>,
@@ -226,6 +223,12 @@ impl Switch {
 }
 
 #[derive(Clone, Copy, ValueEnum)]
+enum ClipModeArg {
+    Clip,
+    Transparent,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
 enum OsArg {
     #[value(name = "1")]
     X1,
@@ -277,13 +280,18 @@ impl ParamArgs {
         float(self.ceiling, -3.0, 0.0, &mut p.ceiling_db);
         float(self.out_trim, -12.0, 0.0, &mut p.out_trim_db);
         float(self.sat_drive, 0.0, 100.0, &mut p.sat_amount);
-        float(self.sat_tilt, 0.0, 6.0, &mut p.sat_tilt_db);
         float(self.sat_char, 0.0, 100.0, &mut p.sat_character);
         float(self.sat_mix, 0.0, 100.0, &mut p.sat_mix);
-        float(self.sat_side, -12.0, 12.0, &mut p.sat_side_db);
         float(self.clip_shape, 0.0, 100.0, &mut p.clip_shape);
         float(self.clip_detail, 0.0, 100.0, &mut p.clip_detail);
         float(self.clip_sym, -100.0, 100.0, &mut p.clip_symmetry);
+        float(self.clip_speed, 0.0, 100.0, &mut p.clip_speed);
+        if let Some(mode) = self.clip_mode {
+            p.clip_mode = match mode {
+                ClipModeArg::Clip => ClipMode::Clip,
+                ClipModeArg::Transparent => ClipMode::Transparent,
+            };
+        }
         float(self.balance, 0.0, 100.0, &mut p.balance);
         float(self.lim_look, 0.5, 5.0, &mut p.lim_lookahead_ms);
         float(self.lim_rel, 10.0, 500.0, &mut p.lim_release_ms);
@@ -294,7 +302,6 @@ impl ParamArgs {
             }
         };
         switch(self.sat, &mut p.sat_on);
-        switch(self.ms, &mut p.mid_side);
         switch(self.clip, &mut p.clip_on);
         switch(self.lim, &mut p.lim_on);
         switch(self.auto_rel, &mut p.auto_release);
