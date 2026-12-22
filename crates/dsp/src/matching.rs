@@ -31,7 +31,13 @@ pub const MIN_GAIN_DB: f32 = -40.0;
 /// Gated audio the estimate must have measured before COMPARE may freeze it, seconds.
 pub const SETTLE_S: f64 = 3.0;
 
+/// Gated audio after which the estimate is good enough to be heard, seconds. Until then the
+/// gain follows the measurement without smoothing.
+pub const READY_S: f64 = 0.4;
+
 const BLOCKS: usize = 100;
+const READY_BLOCKS: usize = 4;
+const _: () = assert!((READY_S / BLOCK_S) as usize == READY_BLOCKS);
 const _: () = assert!((WINDOW_S / BLOCK_S) as usize == BLOCKS);
 const SETTLE_BLOCKS: usize = 30;
 const _: () = assert!((SETTLE_S / BLOCK_S) as usize == SETTLE_BLOCKS);
@@ -133,8 +139,8 @@ impl LoudnessMatch {
         } else {
             1.0
         };
-        if !self.valid {
-            self.valid = true;
+        self.valid = true;
+        if self.gated <= READY_BLOCKS {
             self.gain = self.target;
         }
     }
@@ -147,6 +153,11 @@ impl LoudnessMatch {
     /// Whether at least one block passed the gate since the last reset.
     pub fn is_valid(&self) -> bool {
         self.valid
+    }
+
+    /// Whether at least [`READY_S`] of gated audio have been measured since the last reset.
+    pub fn is_ready(&self) -> bool {
+        self.gated >= READY_BLOCKS
     }
 
     /// Whether at least [`SETTLE_S`] of gated audio have been measured since the last reset,

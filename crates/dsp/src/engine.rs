@@ -75,9 +75,11 @@
 //!   and held while switching between WET and DRY, so the comparison does not drift. The
 //!   estimate is frozen only once it rests on at least 3 s of gated audio; until then (e.g.
 //!   COMPARE pressed right after starting playback) the comparison follows the live estimate,
-//!   which never boosts, and freezes it as soon as the 3 s are in. Before anything is measured
-//!   it uses the static gain of the chain, and after a reset or `prepare` at most the last frozen gain, so
-//!   switching the plugin on inside a comparison does not jump (#39). The attenuation glides
+//!   which never boosts, and freezes it as soon as the 3 s are in. Until
+//!   0.4 s have been measured, WET plays the dry signal, which already has the right level
+//!   (delta is silent), then crossfades to the matched wet signal. After a reset or `prepare`
+//!   a running comparison comes back at most at its last frozen gain. So switching the
+//!   plugin on inside a comparison jumps neither up nor down (#39). The attenuation glides
 //!   over 10 ms both ways; OFF always returns to the full wet signal, with nothing left
 //!   over. Delta works in OFF and WET (#36): with WET it gets the same gain as the wet signal
 //!   it is part of, so it plays at the level it has in the comparison. DRY has no delta and
@@ -192,6 +194,9 @@ pub struct Engine {
     solo: RouteMix<3>,
     matcher: LoudnessMatch,
     match_gain: Ramp,
+    /// Weight of the wet signal in COMPARE WET: 0 (the dry signal plays, which has the right
+    /// level) until a new comparison has been measured, then 1.
+    match_ready: Ramp,
     /// Largest rise of the match gain per sample while comparing ([`MATCH_RISE_DB_S`]).
     match_rise: f32,
     /// The COMPARE setting of the last `apply_params`.
@@ -485,6 +490,7 @@ impl Engine {
             solo: RouteMix::new(DeltaSolo::All.weights(), sample_rate),
             matcher: LoudnessMatch::new(sample_rate),
             match_gain: Ramp::new(MATCH_GLIDE_MS, sample_rate),
+            match_ready: Ramp::new(MATCH_READY_GLIDE_MS, sample_rate),
             match_rise: db_to_lin(MATCH_RISE_DB_S / sample_rate),
             compare: Compare::Off,
             frozen_match: None,
@@ -750,12 +756,15 @@ impl Engine {
         if self.fresh {
             self.routes.w = Route::from_params(p).weights();
             self.solo.w = p.delta_solo.weights();
-            // No glide from full level when the plugin starts inside a comparison.
-            self.match_gain.snap(if p.compare == Compare::Off {
-                1.0
-            } else {
-                self.resumed_match.unwrap_or_else(|| unmeasured_match(p))
+            // No glide from full level when the plugin starts inside a comparison: it comes back
+            // at its last gain, or plays the dry signal until the match has been measured.
+            let comparing = p.compare != Compare::Off;
+            self.match_gain.snap(match self.resumed_match {
+                Some(resumed) if comparing => resumed,
+                _ => 1.0,
             });
+            let measured = !comparing || self.resumed_match.is_some();
+            self.match_ready.snap(if measured { 1.0 } else { 0.0 });
         }
     }
 
@@ -906,7 +915,6 @@ impl Engine {
         // COMPARE and routing. The matcher always runs; a comparison holds its frozen gain.
         let target = Route::from_params(params).weights();
         let comparing = self.compare != Compare::Off;
-        let unmeasured = unmeasured_match(params);
         for i in 0..n {
             let wet = [left[i], right[i]];
             let dry = [dry_l[i], dry_r[i]];
@@ -920,12 +928,23 @@ impl Engine {
             let gain = match (self.frozen_match, self.resumed_match) {
                 _ if !comparing => 1.0,
                 (Some(frozen), _) => frozen,
-                (None, Some(resumed)) if self.matcher.is_valid() => m.min(resumed),
+                (None, Some(resumed)) if self.matcher.is_ready() => m.min(resumed),
                 (None, Some(resumed)) => resumed,
-                (None, None) if self.matcher.is_valid() => m,
-                (None, None) => unmeasured,
+                (None, None) if self.matcher.is_ready() => m,
+                // Not measured yet: hold while the output fades to the dry signal.
+                (None, None) => self.match_gain.value,
             };
-            let g = if comparing && gain > self.match_gain.value {
+            let measured = !comparing
+                || self.frozen_match.is_some()
+                || self.resumed_match.is_some()
+                || self.matcher.is_ready();
+            let unheard = self.match_ready.value == 0.0;
+            let ready = self.match_ready.next(if measured { 1.0 } else { 0.0 });
+            let g = if unheard {
+                // Only the dry signal plays: take the measured gain at once.
+                self.match_gain.snap(gain);
+                gain
+            } else if comparing && gain > self.match_gain.value {
                 // Up only slowly: the first estimates read high and would jump.
                 self.match_gain
                     .snap((self.match_gain.value * self.match_rise).min(gain));
@@ -934,16 +953,19 @@ impl Engine {
                 self.match_gain.next(gain)
             };
             let [ww, wd, wx] = self.routes.next(&target);
-            if ww == 1.0 && g == 1.0 {
+            if ww == 1.0 && g == 1.0 && ready == 1.0 {
                 continue;
             }
+            let g = ready * g;
+            let wd = wd + (1.0 - ready) * ww;
             left[i] = g * (ww * wet[0] + wx * delta_l[i]) + wd * dry[0];
             right[i] = g * (ww * wet[1] + wx * delta_r[i]) + wd * dry[1];
         }
         // The attenuation the wet or delta part of the output carries (0 dB when only the dry
         // signal is heard).
         let [ww, _, wx] = self.routes.w;
-        let heard = 1.0 - (ww + wx) * (1.0 - self.match_gain.value.min(1.0));
+        let heard =
+            1.0 - self.match_ready.value * (ww + wx) * (1.0 - self.match_gain.value.min(1.0));
         meter.match_gain_db = lin_to_db(heard.max(1e-6)).min(0.0);
 
         // The sample peak (the OUT bar) is what is heard, like the history and scope.
@@ -958,12 +980,9 @@ impl Engine {
 /// How fast the match gain may rise during a comparison, dB per second.
 const MATCH_RISE_DB_S: f32 = 12.0;
 
-/// Match gain of a comparison before the matcher has measured anything (plugin just switched
-/// on, silence): takes back the static gain of the chain. The chain only lowers peaks below
-/// that, so this errs on the quiet side instead of playing at full level.
-fn unmeasured_match(p: &EngineParams) -> f32 {
-    db_to_lin(-(p.push_db + p.out_trim_db)).min(1.0)
-}
+/// Crossfade from the dry to the matched wet signal once a comparison has been measured, and
+/// back when one starts unmeasured, ms.
+const MATCH_READY_GLIDE_MS: f32 = 20.0;
 
 #[cfg(test)]
 mod tests {
@@ -1636,8 +1655,8 @@ mod tests {
     }
 
     /// Switching the plugin on inside COMPARE WET (host reset or re-activation) never plays at
-    /// full level: a measured comparison comes back at its match gain, a new one starts at the
-    /// static gain of the chain until the first block is measured.
+    /// full level: a measured comparison comes back at its match gain, a new one plays the dry
+    /// signal until it has been measured.
     #[test]
     fn starting_in_compare_wet_does_not_jump_in_level() {
         let fs = 48_000.0;
@@ -1646,12 +1665,19 @@ mod tests {
         let peak = |y: &[f32]| y.iter().fold(0.0f32, |m, v| m.max(v.abs()));
         let head = 14_400;
 
-        // First start, nothing measured yet.
+        // First start, nothing measured yet: exactly the dry signal, then a crossfade.
         let mut e = Engine::new();
         e.prepare(fs, 480, false);
         let first = run(&mut e, &x, &p);
         let steady = peak(&first[4 * 48_000..]);
-        assert!(peak(&first[..head]) <= 1.05 * steady);
+        let lat = e.latency_samples() as usize;
+        assert_eq!(first[lat..19_000], x[..19_000 - lat]);
+        let rms = |y: &[f32]| (y.iter().map(|v| v * v).sum::<f32>() / y.len() as f32).sqrt();
+        // Every 50 ms from the first sound on is within 1 dB of the dry level.
+        for c in first[lat..].as_chunks::<2400>().0 {
+            let db = lin_to_db(rms(c) / rms(&x[..2400]));
+            assert!(db.abs() < 1.0, "{db} dB from the dry level");
+        }
         let frozen = e.frozen_match_db().expect("settled");
 
         // Reset and re-activation resume at the comparison's level.
@@ -1681,10 +1707,11 @@ mod tests {
         let mut e = Engine::new();
         e.prepare(fs, 480, false);
         run(&mut e, &vec![0.0; 48_000], &p);
-        assert!(peak(&run(&mut e, &x[..head], &p)) <= 1.05 * steady);
+        let y = run(&mut e, &x[..head], &p);
+        assert_eq!(y[lat..], x[..head - lat]);
     }
 
-    /// A first comparison rises from its quiet start without a jump or an overshoot.
+    /// The match gain of a first comparison never rises in jumps, and does not overshoot.
     #[test]
     fn match_gain_rises_slowly() {
         let fs = 48_000.0;
@@ -1696,10 +1723,13 @@ mod tests {
             let mut e = Engine::new();
             e.prepare(fs, 480, false);
             let x = tone_at(fs, 5 * 48_000, 0, 0.9);
-            let mut gains = vec![-push_db];
+            let mut gains = Vec::new();
             for c in x.chunks(480) {
                 run(&mut e, c, &p);
-                gains.push(e.meter().match_gain_db);
+                // From the end of the crossfade from dry on.
+                if e.match_ready.value == 1.0 {
+                    gains.push(e.meter().match_gain_db);
+                }
             }
             let last = gains[gains.len() - 1];
             let step = gains.windows(2).fold(0.0f32, |m, w| m.max(w[1] - w[0]));

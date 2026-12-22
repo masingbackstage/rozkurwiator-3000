@@ -22,7 +22,7 @@ use crate::host::{
     LearnStatus, MeterReadout, ParamHost, ScopeSnapshot, ScopeTriggerMode, TelemetrySource,
 };
 use crate::pixel::{CachedTexture, KnobSize, PixelBuf, draw_knob};
-use crate::presets::PresetStore;
+use crate::presets::{NameCheck, PresetStore, clean_name};
 use crate::spec::{Kind, ParamId};
 use crate::state::{AbSlot, Snapshot, TARGET_CHOICES};
 use crate::theme::{self, BASE_HEIGHT, BASE_WIDTH, U, snap_zoom, window_zoom};
@@ -48,7 +48,10 @@ const LEARN_NOTE_SECONDS: f64 = 8.0;
 const HINT_AB: Hint = ("A/B", "Two settings slots for comparison.");
 const HINT_COPY: Hint = ("COPY", "Copies the current slot to the other one.");
 const HINT_PRESET: Hint = ("PRESET", "Factory and user presets.");
-const HINT_SAVE: Hint = ("SAVE", "Saves the current settings as a user preset.");
+const HINT_SAVE: Hint = (
+    "SAVE",
+    "Saves the current settings as a user preset under a name you choose, or renames the loaded one.",
+);
 const HINT_UNDO: Hint = ("UNDO", "Undo the last change.");
 const HINT_REDO: Hint = ("REDO", "Redo the last undone change.");
 const HINT_RESIZE: Hint = (
@@ -244,6 +247,27 @@ enum Menu {
     Dither,
 }
 
+/// The box SAVE opens: name the preset, then save it or rename the loaded one (#49).
+#[derive(Debug, Clone)]
+struct SaveBox {
+    /// The name being typed.
+    text: String,
+    /// The loaded user preset, which RENAME applies to.
+    loaded: Option<String>,
+    /// Just opened: give the field the keyboard and select the whole name.
+    opening: bool,
+    /// Why the last attempt failed.
+    error: Option<String>,
+}
+
+/// What was asked for in the [`SaveBox`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SaveAction {
+    Save,
+    Rename,
+    Cancel,
+}
+
 /// Displayed meter values with hold and decay.
 #[derive(Debug, Clone, Copy)]
 struct MeterDisplay {
@@ -299,6 +323,8 @@ pub struct EditorUi {
     undo: UndoHistory,
     presets: PresetStore,
     menu: Option<Menu>,
+    save_box: Option<SaveBox>,
+    save_anchor: Option<Rect>,
     knobs: HashMap<ParamId, KnobCache>,
     display_buf: PixelBuf,
     display_tex: CachedTexture,
@@ -336,6 +362,8 @@ impl EditorUi {
             undo: UndoHistory::new(),
             presets: PresetStore::new(preset_dir),
             menu: None,
+            save_box: None,
+            save_anchor: None,
             knobs: HashMap::new(),
             display_buf: PixelBuf::new(1, 1),
             display_tex: CachedTexture::new("rk-display"),
@@ -407,6 +435,7 @@ impl EditorUi {
         self.display_tex.clear();
         self.knobs.clear();
         self.menu = None;
+        self.save_box = None;
         self.drag_value = None;
         self.grip_start = None;
     }
@@ -467,7 +496,10 @@ impl EditorUi {
         self.meters.update(telemetry.read_meters(), dt);
 
         self.drag_alive = false;
-        self.keyboard(ui, host, now);
+        if self.save_box.is_none() {
+            // While a name is typed, Ctrl+Z belongs to the text field.
+            self.keyboard(ui, host, now);
+        }
 
         let painter = ui.painter().clone();
         let draw = Draw {
@@ -499,6 +531,7 @@ impl EditorUi {
             self.end_drag(host);
         }
         self.menus(ui, px, host, now);
+        self.save_dialog(ui, px, host);
 
         // Meters move continuously.
         ui.ctx().request_repaint();
@@ -982,8 +1015,9 @@ impl EditorUi {
         if r.hovered() {
             self.set_hint_pair(HINT_SAVE);
         }
+        self.save_anchor = Some(r.rect);
         if r.clicked() {
-            self.save_preset(host);
+            self.toggle_save_box(host);
         }
 
         let active = host.ab_state().active;
@@ -1366,7 +1400,9 @@ impl EditorUi {
     /// Click on the scope or Space while over it toggles FREEZE.
     fn scope_canvas_input(&mut self, ui: &Ui, draw: &Draw, rect: (f32, f32, f32, f32)) {
         let r = self.interact(ui, draw, "scope-canvas", rect, Sense::click());
-        let space = r.hovered() && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Space));
+        let space = r.hovered()
+            && self.save_box.is_none()
+            && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Space));
         if r.hovered() {
             self.set_hint_pair(HINT_SCOPE_CANVAS);
         }
@@ -2074,6 +2110,185 @@ impl EditorUi {
         }
     }
 
+    fn toggle_save_box(&mut self, host: &dyn ParamHost) {
+        if self.save_box.take().is_some() {
+            return;
+        }
+        self.menu = None;
+        let loaded = host.last_preset();
+        let loaded = self
+            .presets
+            .position(&loaded)
+            .is_some_and(|i| self.presets.presets()[i].user)
+            .then_some(loaded);
+        self.save_box = Some(SaveBox {
+            text: loaded
+                .clone()
+                .unwrap_or_else(|| self.presets.next_user_name()),
+            loaded,
+            opening: true,
+            error: None,
+        });
+    }
+
+    /// The box under SAVE: a name field with SAVE (REPLACE for a name in use), RENAME and
+    /// CANCEL. Enter saves, Escape or a click elsewhere closes it.
+    fn save_dialog(&mut self, ui: &Ui, px: Px, host: &mut dyn ParamHost) {
+        let Some(anchor) = self.save_anchor else {
+            return;
+        };
+        let Some(mut state) = self.save_box.take() else {
+            return;
+        };
+        let (w, h) = (252.0, 84.0);
+        let pos = pos2(anchor.max.x - w * px.z, anchor.max.y + 2.0 * px.z);
+        let area = egui::Area::new(Id::unique("rk-save-box"))
+            .order(egui::Order::Foreground)
+            .fade_in(false)
+            .fixed_pos(pos)
+            .show(ui.ctx(), |ui| {
+                let (rect, _) = ui.allocate_exact_size(vec2(w * px.z, h * px.z), Sense::click());
+                let local = Px {
+                    origin: rect.min,
+                    ..px
+                };
+                let painter = ui.painter().clone();
+                let d = Draw {
+                    painter: &painter,
+                    px: local,
+                };
+                d.boxed(0.0, 0.0, w, h, 2.0, theme::EDGE, theme::SELECT);
+                d.text(8.0, 8.0, "PRESET NAME", 8.0, theme::DIM);
+
+                d.boxed(8.0, 20.0, w - 16.0, 20.0, 2.0, theme::EDGE, theme::BG);
+                let id = Id::unique("rk-save-name");
+                let field = local.rect(14.0, 24.0, w - 28.0, 12.0);
+                if state.opening && !ui.is_sizing_pass() {
+                    let mut edit = egui::text_edit::TextEditState::default();
+                    edit.cursor
+                        .set_char_range(Some(egui::text::CCursorRange::two(
+                            egui::text::CCursor::new(0),
+                            egui::text::CCursor::new(state.text.chars().count()),
+                        )));
+                    egui::TextEdit::store_state(ui.ctx(), id, edit);
+                    ui.memory_mut(|m| m.request_focus(id));
+                }
+                let r = ui.put(
+                    field,
+                    egui::TextEdit::singleline(&mut state.text)
+                        .id(id)
+                        .font(local.font(8.0))
+                        .text_color(theme::WHITE)
+                        .frame(egui::Frame::NONE)
+                        .margin(egui::Margin::ZERO)
+                        .desired_width(field.width()),
+                );
+                if state.opening {
+                    // The click that opened the box counts as a click outside the field and
+                    // takes the focus back at once; the first (sizing) pass takes none.
+                    state.opening = ui.is_sizing_pass() || !ui.memory(|m| m.has_focus(id));
+                    ui.ctx().request_repaint();
+                }
+                if r.changed() {
+                    state.text = clean_name(&state.text);
+                    state.error = None;
+                }
+
+                let check = self.presets.check_name(&state.text);
+                let own = matches!(check, NameCheck::User(i)
+                    if Some(&self.presets.presets()[i].name) == state.loaded.as_ref());
+                let can_save = matches!(check, NameCheck::Free | NameCheck::User(_));
+                let can_rename = state
+                    .loaded
+                    .as_ref()
+                    .is_some_and(|l| l != state.text.trim())
+                    && (check == NameCheck::Free || own);
+                let note = match (&state.error, check) {
+                    (Some(error), _) => Some(error.as_str()),
+                    (None, NameCheck::Factory) => Some("Factory presets keep their names"),
+                    (None, NameCheck::User(_)) => Some("Replaces the saved preset"),
+                    _ => None,
+                };
+                if let Some(note) = note {
+                    d.text(8.0, 45.0, note, 8.0, theme::KNOB_REDLINE);
+                }
+
+                let mut action = None;
+                let save = if matches!(check, NameCheck::User(_)) {
+                    "REPLACE"
+                } else {
+                    "SAVE"
+                };
+                let mut x = 8.0;
+                for (key, label, enabled, what) in [
+                    ("save-ok", save, can_save, SaveAction::Save),
+                    ("save-rename", "RENAME", can_rename, SaveAction::Rename),
+                    ("save-cancel", "CANCEL", true, SaveAction::Cancel),
+                ] {
+                    let bw = Self::button_width(&d, label);
+                    let look = Look { on: None, enabled };
+                    if self
+                        .button(ui, &d, key, (x, 58.0, bw, 18.0), label, look)
+                        .clicked()
+                    {
+                        action = Some(what);
+                    }
+                    x += bw + 4.0;
+                }
+                let (enter, escape) =
+                    ui.input(|i| (i.key_pressed(Key::Enter), i.key_pressed(Key::Escape)));
+                if escape {
+                    action = Some(SaveAction::Cancel);
+                } else if enter {
+                    if can_save {
+                        action = Some(SaveAction::Save);
+                    } else {
+                        // Enter takes the keyboard from the field; keep typing.
+                        ui.memory_mut(|m| m.request_focus(id));
+                    }
+                }
+                action
+            });
+        let outside = ui.input(|i| {
+            i.pointer.any_pressed()
+                && i.pointer
+                    .interact_pos()
+                    .is_some_and(|p| !area.response.rect.contains(p) && !anchor.contains(p))
+        });
+        let result = match area.inner {
+            Some(SaveAction::Cancel) => return,
+            Some(SaveAction::Save) => self
+                .presets
+                .save_user(&state.text, &Snapshot::capture(host))
+                .map(|name| (format!("Saved as {name}."), name)),
+            Some(SaveAction::Rename) => {
+                let from = state.loaded.clone().unwrap_or_default();
+                self.presets
+                    .rename_user(&from, &state.text)
+                    .map(|name| (format!("Renamed {from} to {name}."), name))
+            }
+            None if outside => return,
+            None => {
+                self.save_box = Some(state);
+                return;
+            }
+        };
+        match result {
+            Ok((text, name)) => {
+                host.set_last_preset(&name);
+                self.hint = Some(("SAVE".to_owned(), text));
+            }
+            Err(err) => {
+                self.hint = Some((
+                    "SAVE".to_owned(),
+                    format!("Could not save the preset: {err}"),
+                ));
+                state.error = Some("Could not write the file".to_owned());
+                self.save_box = Some(state);
+            }
+        }
+    }
+
     // ----------------------------------------------------------------------------------------
     // Actions
 
@@ -2120,22 +2335,6 @@ impl EditorUi {
         let next = (current + step).rem_euclid(n) as usize;
         let name = self.presets.presets()[next].name.clone();
         self.load_preset(host, &name, now);
-    }
-
-    fn save_preset(&mut self, host: &mut dyn ParamHost) {
-        let snapshot = Snapshot::capture(host);
-        match self.presets.save_user(&snapshot) {
-            Ok(name) => {
-                host.set_last_preset(&name);
-                self.hint = Some(("SAVE".to_owned(), format!("Saved as {name}.")));
-            }
-            Err(err) => {
-                self.hint = Some((
-                    "SAVE".to_owned(),
-                    format!("Could not save the preset: {err}"),
-                ));
-            }
-        }
     }
 
     fn switch_ab(&mut self, host: &mut dyn ParamHost, slot: AbSlot, now: f64) {
@@ -2310,6 +2509,7 @@ mod tests {
     struct LogHost {
         values: Vec<f32>,
         log: Vec<(&'static str, ParamId)>,
+        preset: String,
     }
 
     impl ParamHost for LogHost {
@@ -2334,9 +2534,11 @@ mod tests {
         }
         fn set_ab_state(&mut self, _state: crate::state::AbState) {}
         fn last_preset(&self) -> String {
-            String::new()
+            self.preset.clone()
         }
-        fn set_last_preset(&mut self, _name: &str) {}
+        fn set_last_preset(&mut self, name: &str) {
+            self.preset = name.to_owned();
+        }
         fn zoom(&self) -> f32 {
             1.0
         }
@@ -2380,6 +2582,7 @@ mod tests {
             let mut host = LogHost {
                 values: ParamId::ALL.map(ParamId::default_normalized).to_vec(),
                 log: Vec::new(),
+                preset: String::new(),
             };
             let mut frame = 0;
             let mut run = |editor: &mut EditorUi, host: &mut LogHost, events: Vec<Event>| {
@@ -2423,6 +2626,108 @@ mod tests {
             assert!(!editor.undo.is_open(shape));
             assert!(editor.drag_value.is_none());
         }
+    }
+
+    /// SAVE asks for a name (#49): typing replaces the suggestion, Enter saves, RENAME renames
+    /// the loaded preset, Escape changes nothing, and Space over the scope is only text.
+    #[test]
+    fn save_box_names_and_renames() {
+        let dir = std::env::temp_dir().join(format!("rk-save-box-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let ctx = Context::default();
+        let mut editor = EditorUi::new(Some(dir.clone()));
+        editor.setup(&ctx);
+        editor.set_tab(Tab::Scope);
+        let mut host = LogHost {
+            values: ParamId::ALL.map(ParamId::default_normalized).to_vec(),
+            log: Vec::new(),
+            preset: String::new(),
+        };
+        let mut frame = 0;
+        let mut run = |editor: &mut EditorUi, host: &mut LogHost, events: Vec<Event>| {
+            frame += 1;
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(
+                    pos2(0.0, 0.0),
+                    vec2(EditorUi::BASE_SIZE.0, EditorUi::BASE_SIZE.1),
+                )),
+                time: Some(f64::from(frame) / 60.0),
+                events,
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| editor.ui(ui, host, &mut NoTelemetry));
+            output.textures_delta.clear();
+        };
+        let click = |p: Pos2| {
+            let button = |pressed| Event::PointerButton {
+                pos: p,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            };
+            vec![Event::PointerMoved(p), button(true), button(false)]
+        };
+        let key = |key| Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        };
+        let names = |editor: &EditorUi| -> Vec<String> {
+            let user = editor.presets.presets().iter().filter(|p| p.user);
+            user.map(|p| p.name.clone()).collect()
+        };
+        let open = |run: &mut dyn FnMut(&mut EditorUi, &mut LogHost, Vec<Event>),
+                    editor: &mut EditorUi,
+                    host: &mut LogHost| {
+            run(editor, host, vec![]);
+            let save = editor.save_anchor.unwrap().center();
+            run(editor, host, click(save));
+            run(editor, host, vec![]);
+            // The pointer rests over the scope, where Space means FREEZE.
+            run(editor, host, vec![Event::PointerMoved(pos2(300.0, 300.0))]);
+            assert!(editor.save_box.is_some());
+        };
+
+        open(&mut run, &mut editor, &mut host);
+        assert_eq!(editor.save_box.as_ref().unwrap().text, "User 1");
+        run(&mut editor, &mut host, vec![Event::Text("Głośny".into())]);
+        run(
+            &mut editor,
+            &mut host,
+            vec![key(Key::Space), Event::Text(" ".into())],
+        );
+        run(&mut editor, &mut host, vec![Event::Text("mix".into())]);
+        assert!(!editor.scope_view.frozen);
+        run(&mut editor, &mut host, vec![key(Key::Enter)]);
+        assert!(editor.save_box.is_none());
+        assert_eq!(names(&editor), ["Glosny mix"]);
+        assert_eq!(host.preset, "Glosny mix");
+
+        // Escape: nothing changes.
+        open(&mut run, &mut editor, &mut host);
+        run(&mut editor, &mut host, vec![Event::Text("X".into())]);
+        run(&mut editor, &mut host, vec![key(Key::Escape)]);
+        assert!(editor.save_box.is_none());
+        assert_eq!(names(&editor), ["Glosny mix"]);
+
+        // RENAME, the second button.
+        open(&mut run, &mut editor, &mut host);
+        assert_eq!(editor.save_box.as_ref().unwrap().text, "Glosny mix");
+        run(&mut editor, &mut host, vec![Event::Text("Club".into())]);
+        run(&mut editor, &mut host, vec![]);
+        let rename = ctx
+            .read_response(Id::unique(("rk", "save-rename")))
+            .unwrap()
+            .rect
+            .center();
+        run(&mut editor, &mut host, click(rename));
+        run(&mut editor, &mut host, vec![]);
+        assert_eq!(names(&editor), ["Club"]);
+        assert_eq!(host.preset, "Club");
+        assert!(host.log.is_empty());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
