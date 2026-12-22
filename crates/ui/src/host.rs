@@ -21,6 +21,11 @@ pub trait ParamHost {
     /// Ends a gesture.
     fn end_edit(&mut self, id: ParamId);
 
+    /// Opens the host's own menu for a parameter, e.g. to create an automation clip. `x` and `y`
+    /// are physical pixels from the top left of the editor window. Must return at once and open
+    /// the menu later, because this is called within a frame. Does nothing without host support.
+    fn open_host_menu(&mut self, _id: ParamId, _x: i32, _y: i32) {}
+
     /// Target loudness, LUFS (persisted, not a host parameter).
     fn target_lufs(&self) -> f32;
     /// Sets the target loudness.

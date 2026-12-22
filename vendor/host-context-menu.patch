@@ -1,0 +1,293 @@
+diff --git a/vendor/nice-plug/src/wrapper/clap/context.rs b/vendor/nice-plug/src/wrapper/clap/context.rs
+index 4d56e3e..2760657 100644
+--- a/vendor/nice-plug/src/wrapper/clap/context.rs
++++ b/vendor/nice-plug/src/wrapper/clap/context.rs
+@@ -634,6 +634,23 @@ impl<P: ClapPlugin> nice_plug_core::context::gui::GuiContextInner for WrapperGui
+         }
+     }
+ 
++    unsafe fn raw_open_context_menu(&self, param: ParamPtr, x: i32, y: i32) {
++        let Some(wrapper) = self.wrapper.upgrade() else {
++            return;
++        };
++
++        match wrapper.param_ptr_to_hash.get(&param) {
++            Some(hash) => {
++                let success = wrapper.schedule_background(Task::RequestContextMenu(*hash, x, y));
++                crate::nice_debug_assert!(
++                    success,
++                    "The task queue was full, the context menu will not be opened"
++                );
++            }
++            None => crate::nice_debug_assert_failure!("Unknown parameter: {:?}", param),
++        }
++    }
++
+     fn get_state(&self) -> nice_plug_core::plugin::PluginState {
+         self.wrapper.upgrade().unwrap().get_state_object()
+     }
+diff --git a/vendor/nice-plug/src/wrapper/clap/wrapper.rs b/vendor/nice-plug/src/wrapper/clap/wrapper.rs
+index 4186d05..f816e61 100644
+--- a/vendor/nice-plug/src/wrapper/clap/wrapper.rs
++++ b/vendor/nice-plug/src/wrapper/clap/wrapper.rs
+@@ -20,6 +20,11 @@ use clap_sys::ext::audio_ports::{
+ use clap_sys::ext::audio_ports_config::{
+     CLAP_EXT_AUDIO_PORTS_CONFIG, clap_audio_ports_config, clap_plugin_audio_ports_config,
+ };
++#[cfg(feature = "editor")]
++use clap_sys::ext::context_menu::{
++    CLAP_CONTEXT_MENU_TARGET_KIND_PARAM, CLAP_EXT_CONTEXT_MENU, CLAP_EXT_CONTEXT_MENU_COMPAT,
++    clap_context_menu_target, clap_host_context_menu,
++};
+ use clap_sys::ext::gui::CLAP_EXT_GUI;
+ #[cfg(feature = "editor")]
+ use clap_sys::ext::gui::{clap_host_gui, clap_plugin_gui};
+@@ -315,6 +320,16 @@ pub enum Task<P: Plugin> {
+     VoiceInfoChanged,
+     /// Tell the host that it should rescan the current parameter values.
+     RescanParamValues,
++    /// Sent to the background thread when the editor wants the host's context menu for a parameter
++    /// (hash, x, y). All it does is post [`Task::OpenContextMenu`] to the main thread. The detour is
++    /// needed because the editor usually runs on the main thread, where posting a GUI task executes
++    /// it immediately, and the menu must not be opened from within an editor callback.
++    #[cfg(feature = "editor")]
++    RequestContextMenu(u32, i32, i32),
++    /// Open the host's context menu for a parameter (hash, x, y). The host may run a nested event
++    /// loop in this task.
++    #[cfg(feature = "editor")]
++    OpenContextMenu(u32, i32, i32),
+ }
+ 
+ /// The types of CLAP parameter updates for events.
+@@ -393,12 +408,55 @@ impl<P: ClapPlugin> EventLoop<Task<P>, Wrapper<P>> for Wrapper<P> {
+     }
+ }
+ 
++#[cfg(feature = "editor")]
++impl<P: ClapPlugin> Wrapper<P> {
++    /// Open the host's context menu for a parameter through the `clap.context-menu` extension. Does
++    /// nothing if the host doesn't support that or if the editor has been closed in the meantime.
++    /// This **needs** to be run from the main thread, and not from within an editor callback.
++    fn open_context_menu(&self, param_hash: u32, x: i32, y: i32) {
++        if self.editor_window.borrow().is_none() {
++            return;
++        }
++
++        let host = &self.host_callback;
++        let context_menu: Option<ClapPtr<clap_host_context_menu>> = unsafe {
++            query_host_extension(host, CLAP_EXT_CONTEXT_MENU)
++                .or_else(|| query_host_extension(host, CLAP_EXT_CONTEXT_MENU_COMPAT))
++        };
++        let Some(context_menu) = context_menu else {
++            return;
++        };
++        let (Some(can_popup), Some(popup)) = (context_menu.can_popup, context_menu.popup) else {
++            return;
++        };
++
++        let target = clap_context_menu_target {
++            kind: CLAP_CONTEXT_MENU_TARGET_KIND_PARAM,
++            id: param_hash,
++        };
++        // `popup()` may run a nested event loop in which the host can call any function on the
++        // plugin, so nothing may be borrowed here. The screen index is not used for embedded
++        // windows, there the coordinates are relative to the plugin's window.
++        unsafe {
++            if can_popup(&**host) {
++                popup(&**host, &target, 0, x, y);
++            }
++        }
++    }
++}
++
+ impl<P: ClapPlugin> MainThreadExecutor<Task<P>> for Wrapper<P> {
+     fn execute(&self, task: Task<P>, is_gui_thread: bool) {
+         // This function is always called from the main thread, from [Self::on_main_thread].
+         match task {
+             Task::PluginTask(task) => (self.task_executor.lock())(task),
+             #[cfg(feature = "editor")]
++            Task::RequestContextMenu(param_hash, x, y) => {
++                let _ = self.schedule_gui(Task::OpenContextMenu(param_hash, x, y));
++            }
++            #[cfg(feature = "editor")]
++            Task::OpenContextMenu(param_hash, x, y) => self.open_context_menu(param_hash, x, y),
++            #[cfg(feature = "editor")]
+             Task::ParameterValueChanged(param_hash, normalized_value) => {
+                 use nice_plug_core::editor::EditorHandle;
+ 
+@@ -2370,6 +2428,9 @@ impl<P: ClapPlugin> Wrapper<P> {
+     unsafe extern "C" fn on_main_thread(plugin: *const clap_plugin) {
+         check_null_ptr!((), plugin, unsafe { (*plugin).plugin_data });
+         let wrapper = unsafe { &*((*plugin).plugin_data as *const Self) };
++        // The host may destroy the plugin in the nested event loop of [`Task::OpenContextMenu`]
++        #[cfg(feature = "editor")]
++        let _keep_alive = wrapper.this.borrow().upgrade();
+ 
+         #[cfg(feature = "editor")]
+         {
+diff --git a/vendor/nice-plug/src/wrapper/vst3/context.rs b/vendor/nice-plug/src/wrapper/vst3/context.rs
+index 2cb46d0..2709aa6 100644
+--- a/vendor/nice-plug/src/wrapper/vst3/context.rs
++++ b/vendor/nice-plug/src/wrapper/vst3/context.rs
+@@ -482,6 +482,23 @@ impl<P: Vst3Plugin + Send> GuiContextInner for WrapperGuiContext<P> {
+         }
+     }
+ 
++    unsafe fn raw_open_context_menu(&self, param: ParamPtr, x: i32, y: i32) {
++        let Some(inner) = self.inner.upgrade() else {
++            return;
++        };
++
++        match inner.param_ptr_to_hash.get(&param) {
++            Some(hash) => {
++                let success = inner.schedule_background(Task::RequestContextMenu(*hash, x, y));
++                crate::nice_debug_assert!(
++                    success,
++                    "The task queue was full, the context menu will not be opened"
++                );
++            }
++            None => crate::nice_debug_assert_failure!("Unknown parameter: {:?}", param),
++        }
++    }
++
+     fn get_state(&self) -> PluginState {
+         self.inner.upgrade().unwrap().get_state_object()
+     }
+diff --git a/vendor/nice-plug/src/wrapper/vst3/inner.rs b/vendor/nice-plug/src/wrapper/vst3/inner.rs
+index e6e388f..2d59934 100644
+--- a/vendor/nice-plug/src/wrapper/vst3/inner.rs
++++ b/vendor/nice-plug/src/wrapper/vst3/inner.rs
+@@ -195,6 +195,16 @@ pub enum Task<P: Plugin> {
+     RequestResize { size: Size, scale_factor: f64 },
+     #[cfg(feature = "editor")]
+     CallMainThread,
++    /// Sent to the background thread when the editor wants the host's context menu for a parameter
++    /// (hash, x, y). All it does is post [`Task::OpenContextMenu`] to the main thread. The detour is
++    /// needed because the editor usually runs on the main thread, where posting a GUI task executes
++    /// it immediately, and the menu must not be opened from within an editor callback.
++    #[cfg(feature = "editor")]
++    RequestContextMenu(u32, i32, i32),
++    /// Open the host's context menu for a parameter (hash, x, y). The host may run a nested event
++    /// loop in this task.
++    #[cfg(feature = "editor")]
++    OpenContextMenu(u32, i32, i32),
+ }
+ 
+ /// VST3 makes audio processing pretty complicated. In order to support both block splitting for
+@@ -693,6 +703,47 @@ impl<P: Vst3Plugin> WrapperInner<P> {
+     }
+ }
+ 
++#[cfg(feature = "editor")]
++impl<P: Vst3Plugin> WrapperInner<P> {
++    /// Open the host's context menu for a parameter through `IComponentHandler3`. Does nothing if
++    /// the host doesn't support that or if the editor has been closed in the meantime. This
++    /// **needs** to be run from the GUI thread, and not from within an editor callback.
++    fn open_context_menu(&self, param_hash: u32, x: i32, y: i32) {
++        use vst3::Steinberg::IPlugView;
++        use vst3::Steinberg::Vst::{
++            IComponentHandler3, IComponentHandler3Trait, IContextMenuTrait,
++        };
++
++        if !self.is_editor_open.load(Ordering::SeqCst) {
++            return;
++        }
++
++        // `popup()` may run a nested event loop in which the host can call any function on the
++        // plugin, including closing the editor. These are all owned references, so nothing stays
++        // borrowed or locked and all objects outlive the call.
++        let handler = self
++            .component_handler
++            .borrow()
++            .as_ref()
++            .and_then(|handler| handler.cast::<IComponentHandler3>());
++        let plug_view = self
++            .plug_view
++            .read()
++            .as_ref()
++            .and_then(|view| view.to_com_ptr::<IPlugView>());
++        let (Some(handler), Some(plug_view)) = (handler, plug_view) else {
++            return;
++        };
++
++        // The returned menu is already owned by us, `ComPtr` releases it when it gets dropped
++        let menu =
++            unsafe { ComPtr::from_raw(handler.createContextMenu(plug_view.as_ptr(), &param_hash)) };
++        if let Some(menu) = menu {
++            unsafe { menu.popup(x, y) };
++        }
++    }
++}
++
+ impl<P: Vst3Plugin> MainThreadExecutor<Task<P>> for WrapperInner<P> {
+     fn execute(&self, task: Task<P>, is_gui_thread: bool) {
+         // This function is always called from the main thread
+@@ -757,6 +808,27 @@ impl<P: Vst3Plugin> MainThreadExecutor<Task<P>> for WrapperInner<P> {
+                         .host_main_thread_callback(&editor_window.window)
+                 }
+             }
++            #[cfg(feature = "editor")]
++            Task::RequestContextMenu(param_hash, x, y) => {
++                let task = Task::OpenContextMenu(param_hash, x, y);
++
++                // Without an `IRunLoop` there is no way to reach the host's GUI thread on Linux
++                // (the regular event loop would use the background thread), so then there is no
++                // menu.
++                #[cfg(all(target_family = "unix", not(target_os = "macos")))]
++                {
++                    let plug_view = self.plug_view.read().clone();
++                    if let Some(plug_view) = plug_view {
++                        let _ = plug_view.do_maybe_in_run_loop(task);
++                    }
++                }
++                #[cfg(not(all(target_family = "unix", not(target_os = "macos"))))]
++                {
++                    let _ = self.schedule_gui(task);
++                }
++            }
++            #[cfg(feature = "editor")]
++            Task::OpenContextMenu(param_hash, x, y) => self.open_context_menu(param_hash, x, y),
+         }
+     }
+ }
+diff --git a/vendor/nice-plug-core/src/context/gui.rs b/vendor/nice-plug-core/src/context/gui.rs
+index 61b9bde..15eee95 100644
+--- a/vendor/nice-plug-core/src/context/gui.rs
++++ b/vendor/nice-plug-core/src/context/gui.rs
+@@ -135,6 +135,19 @@ pub trait GuiContextInner: Send + Sync + 'static {
+     /// mostly marked as unsafe for API reasons.
+     unsafe fn raw_end_set_parameter(&self, param: ParamPtr);
+ 
++    /// Ask the host to open its own context menu for a parameter. Create a [`ParamSetter`] and use
++    /// [`ParamSetter::open_context_menu()`] instead for a safe, user friendly API. Does nothing
++    /// when the plugin API or the host has no such menu.
++    ///
++    /// Implementations must not open the menu from within this call, see
++    /// [`ParamSetter::open_context_menu()`].
++    ///
++    /// # Safety
++    ///
++    /// The implementing function still needs to check if `param` actually exists. This function is
++    /// mostly marked as unsafe for API reasons.
++    unsafe fn raw_open_context_menu(&self, _param: ParamPtr, _x: i32, _y: i32) {}
++
+     /// Serialize the plugin's current state to a serde-serializable object. Useful for implementing
+     /// preset handling within a plugin's GUI.
+     fn get_state(&self) -> PluginState;
+@@ -276,4 +289,16 @@ impl<'a> ParamSetter<'a> {
+     pub fn end_set_parameter<P: Param>(&self, param: &P) {
+         unsafe { self.raw_context.raw_end_set_parameter(param.as_ptr()) };
+     }
++
++    /// Ask the host to open its own context menu for a parameter, for instance to create an
++    /// automation clip or to link a controller. `x` and `y` are relative to the top left corner of
++    /// the editor's window, in the platform's native units: physical pixels on Windows and Linux,
++    /// logical points on macOS.
++    ///
++    /// The menu is opened later from the host's main thread, never from within this call. The host
++    /// may run a nested event loop for as long as the menu is open, and that loop may call back
++    /// into the editor. Nothing happens if the host does not support this.
++    pub fn open_context_menu<P: Param>(&self, param: &P, x: i32, y: i32) {
++        unsafe { self.raw_context.raw_open_context_menu(param.as_ptr(), x, y) };
++    }
+ }

@@ -19,7 +19,10 @@ bindings for the [CLAP](https://github.com/free-audio/clap) plugin API (MIT).
 ## nice-plug
 
 Plugin framework: [nice-plug](https://codeberg.org/RustAudio/nice-plug) (ISC), a fork of
-nih-plug.
+nih-plug. Copyright (c) 2022-2024 Robbert van der Helm. `vendor/` holds modified copies of
+`nice-plug` and `nice-plug-core`; the changes are described in
+[`vendor/README.md`](vendor/README.md), the licence text is in
+[`vendor/nice-plug/LICENSE`](vendor/nice-plug/LICENSE).
 
 ## Silkscreen font
 

@@ -44,6 +44,11 @@ jobs:
           mkdir -p "$stage"
           cp -R "target/bundled/$BUNDLE_NAME.vst3" "target/bundled/$BUNDLE_NAME.clap" "$stage/"
           cp LICENSE THIRD_PARTY_NOTICES.md README.md "$stage/"
+          # Licence texts at the paths THIRD_PARTY_NOTICES.md links to.
+          mkdir -p "$stage/vendor/nice-plug" "$stage/assets/fonts"
+          cp vendor/README.md "$stage/vendor/"
+          cp vendor/nice-plug/LICENSE "$stage/vendor/nice-plug/"
+          cp assets/fonts/OFL.txt "$stage/assets/fonts/"
           echo "STAGE=$stage" >> "$GITHUB_ENV"
 
       - name: Zip (Linux)
