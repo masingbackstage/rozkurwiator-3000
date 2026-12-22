@@ -223,14 +223,16 @@ impl ScopeTrigger {
     /// Feeds one input sample (`[left, right]`); returns `Some(over_ceiling)` when a capture
     /// should start here. The ceiling crossing is detected per channel, since the clipper
     /// works on each channel; the transient follower uses the larger magnitude. `ceiling` is
-    /// linear; `None` selects the transient trigger.
-    fn detect(&mut self, input: [f32; 2], ceiling: Option<f32>) -> Option<bool> {
+    /// linear and always tracked, so switching to the ceiling trigger while the signal is
+    /// already over does not count as a crossing; `over_mode` selects the ceiling trigger.
+    fn detect(&mut self, input: [f32; 2], ceiling: f32, over_mode: bool) -> Option<bool> {
         let a = input[0].abs().max(input[1].abs());
         self.fast = a.max(self.fast * self.fast_release);
         self.slow += self.slow_coeff * (a - self.slow);
         self.since = self.since.saturating_add(1);
         // The channel that rose over the ceiling at this sample, if any.
-        let crossed = ceiling.and_then(|c| {
+        let crossed = {
+            let c = ceiling;
             let mut rising = None;
             for (ch, (x, was)) in input.iter().zip(&mut self.was_over).enumerate() {
                 let over = x.abs() > c;
@@ -243,19 +245,18 @@ impl ScopeTrigger {
                 *was = over;
             }
             rising
-        });
+        };
         if self.capture.is_some() || self.since < self.min_gap {
             return None;
         }
-        match ceiling {
-            Some(_) => crossed.map(|ch| {
+        if over_mode {
+            crossed.map(|ch| {
                 self.over_ch = ch;
                 true
-            }),
-            None => {
-                let transient = self.fast > 2.0 * self.slow && a > 0.01;
-                (transient || self.since >= self.max_gap).then_some(false)
-            }
+            })
+        } else {
+            let transient = self.fast > 2.0 * self.slow && a > 0.01;
+            (transient || self.since >= self.max_gap).then_some(false)
         }
     }
 
@@ -437,11 +438,10 @@ impl AudioTelemetry {
             .min(pushed_r.len())
             .min(out_l.len())
             .min(out_r.len());
-        let ceiling = match trigger_mode_from_u8(s.scope_trigger.load(Ordering::Relaxed)) {
-            ScopeTriggerMode::Transient => None,
-            // The plain value (an atomic read): the ceiling the engine works towards.
-            ScopeTriggerMode::OverCeiling => Some(10f32.powf(self.params.ceiling.value() / 20.0)),
-        };
+        let over_mode = trigger_mode_from_u8(s.scope_trigger.load(Ordering::Relaxed))
+            == ScopeTriggerMode::OverCeiling;
+        // The plain value (an atomic read): the ceiling the engine works towards.
+        let ceiling = 10f32.powf(self.params.ceiling.value() / 20.0);
         let sample_rate = s.sample_rate.load(Ordering::Relaxed);
         for i in 0..len {
             // Input delayed by the engine latency, so it lines up with the output. `pushed`
@@ -453,12 +453,12 @@ impl AudioTelemetry {
             let delayed = self.delay[self.delay_pos];
             let peak = delayed[0].abs().max(delayed[1].abs());
 
-            let trigger = self.trigger.detect(delayed, ceiling);
+            let trigger = self.trigger.detect(delayed, ceiling, over_mode);
             if self.trigger.record(delayed, [out_l[i], out_r[i]], trigger) {
                 let snap = self.scope.input_buffer_mut();
                 self.trigger.copy_to(snap, sample_rate);
                 snap.delta = self.params.delta.value();
-                snap.ceiling = 10f32.powf(self.params.ceiling.value() / 20.0);
+                snap.ceiling = ceiling;
                 self.scope.publish();
             }
 
@@ -710,6 +710,26 @@ mod tests {
         let (over, at_trigger) = captured.expect("per-channel crossings must capture");
         assert!(over);
         assert!(at_trigger.abs() > ceiling);
+    }
+
+    #[test]
+    fn switching_to_the_ceiling_trigger_while_over_is_not_a_crossing() {
+        let params = Arc::new(RkParams::default());
+        let ceiling = 10f32.powf(params.ceiling.value() / 20.0);
+        let (mut audio, mut gui) = channel(params);
+        audio.prepare(48000.0, 32);
+        let m = meter(0.5, 0.5, 0.0, 0.0);
+        // A steady level over the ceiling in transient mode (free-running captures).
+        let over = [1.5 * ceiling; FRAME_SAMPLES];
+        for _ in 0..(2 * 48000 / FRAME_SAMPLES) {
+            audio.publish(&over, &over, &over, &over, &m, true);
+        }
+        while gui.new_scope().is_some() {}
+        gui.set_scope_trigger(ScopeTriggerMode::OverCeiling);
+        for _ in 0..(48000 / FRAME_SAMPLES) {
+            audio.publish(&over, &over, &over, &over, &m, true);
+        }
+        assert!(gui.new_scope().is_none(), "no rising edge, no capture");
     }
 
     #[test]
