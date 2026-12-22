@@ -2039,6 +2039,7 @@ dependencies = [
  "ebur128",
  "hound",
  "rozkurwiator-dsp",
+ "rustfft",
 ]
 
 [[package]]

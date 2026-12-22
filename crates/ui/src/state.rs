@@ -333,6 +333,28 @@ mod tests {
         assert_eq!(ParamId::SatAmt.unnormalize(t.get(ParamId::SatAmt)), 55.0);
     }
 
+    /// A slot stores DETAIL, so one saved at the old default (#28) keeps 100%, whatever the
+    /// live value and however old the slot is.
+    #[test]
+    fn old_ab_slot_keeps_its_detail() {
+        let mut old = Snapshot::default();
+        old.set(ParamId::ClipDetail, 1.0);
+        for missing in [
+            &[][..],
+            &["sat_freq"],
+            &["sat_freq", "clip_mode", "balance"],
+        ] {
+            let mut map = old.to_param_map();
+            for key in missing {
+                map.remove(*key).unwrap();
+            }
+            let mut s = Snapshot::default();
+            assert!(s.get(ParamId::ClipDetail) < 1.0);
+            s.apply_param_map(&map);
+            assert_eq!(s.get(ParamId::ClipDetail), 1.0, "without {missing:?}");
+        }
+    }
+
     /// A slot saved before #29 keeps the clipper offset it had at its Push.
     #[test]
     fn old_ab_slot_keeps_its_clipper_offset() {

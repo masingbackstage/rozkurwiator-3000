@@ -402,6 +402,35 @@ mod tests {
         }
     }
 
+    /// DETAIL saved at the old default (#28) stays at 100%, from every generation of states,
+    /// also when it is missing; a running instance's value never leaks in.
+    #[test]
+    fn old_detail_is_kept() {
+        for newer in [&[][..], &["clip_mode"], &["clip_mode", "sat_freq"]] {
+            for (saved, want) in [(Some(100.0_f32), 100.0), (Some(60.0), 60.0), (None, 100.0)] {
+                let mut map = BTreeMap::from([("push".to_owned(), ParamValue::F32(12.0))]);
+                for id in newer {
+                    let value = match *id {
+                        "clip_mode" => ParamValue::String("clip".into()),
+                        _ => ParamValue::F32(0.0),
+                    };
+                    map.insert((*id).to_owned(), value);
+                }
+                if let Some(saved) = saved {
+                    map.insert("clip_detail".to_owned(), ParamValue::F32(saved));
+                }
+                let mut state = PluginState {
+                    version: "0.1.0".into(),
+                    params: map,
+                    fields: BTreeMap::new(),
+                };
+                let params = busy_instance();
+                load(&params, &mut state);
+                assert_eq!(params.clip_detail.value(), want, "{newer:?} {saved:?}");
+            }
+        }
+    }
+
     /// EVEN/ODD saved before #32 loads with the saturation curve it had, from both earlier
     /// generations (DRIVE is rescaled first in the older one), also with saturation off.
     #[test]

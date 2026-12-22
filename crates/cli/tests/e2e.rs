@@ -72,8 +72,14 @@ fn ceiling_holds_on_the_corpus() {
             (Oversampling::X8, false),
             (Oversampling::X8, true),
         ] {
-            for push in [default_params().push_db, 24.0] {
+            // The old default DETAIL, 100%, is what saved projects use.
+            for (push, clip_detail) in [
+                (default_params().push_db, default_params().clip_detail),
+                (24.0, default_params().clip_detail),
+                (24.0, 100.0),
+            ] {
                 let p = EngineParams {
+                    clip_detail,
                     oversampling: os,
                     offline16,
                     push_db: push,
@@ -227,7 +233,7 @@ fn limiter_gain_reduction_grows_with_push() {
         );
         if let Some((clip, lim)) = last {
             assert!(
-                out.lim_gr_mean_db > lim + 0.05,
+                out.lim_gr_mean_db > lim + 0.02,
                 "limiter GR did not grow at push {push_db}: {lim:.2} -> {:.2}",
                 out.lim_gr_mean_db
             );

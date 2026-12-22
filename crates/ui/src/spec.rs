@@ -226,9 +226,9 @@ static SPECS: [ParamSpec; PARAM_COUNT] = [
         key: "clip_detail",
         label: "DETAIL",
         kind: float(0.0, 100.0, "%", 0, false, false),
-        default: 100.0,
+        default: rozkurwiator_dsp::params::DEFAULT_DETAIL,
         color: theme::CLIP,
-        hint: "How much quiet detail passes through clipped peaks. 0% is a standard clipper.",
+        hint: "How much quiet detail passes through clipped peaks. 0% is a standard clipper, high settings sound brighter.",
     },
     ParamSpec {
         key: "clip_sym",

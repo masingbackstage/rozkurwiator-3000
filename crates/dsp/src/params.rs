@@ -146,6 +146,12 @@ impl ClipMode {
     }
 }
 
+/// DETAIL's default, percent (#28): the highs rise less against the body than at the old
+/// default, and hits lose less.
+pub const DEFAULT_DETAIL: f32 = 50.0;
+/// DETAIL's default before #28: what a value missing from an older preset or state meant.
+pub const LEGACY_DEFAULT_DETAIL: f32 = 100.0;
+
 /// Default SPEED of the transparent clip, percent.
 pub const DEFAULT_CLIP_SPEED: f32 = 50.0;
 
@@ -376,7 +382,7 @@ impl Default for EngineParams {
             clip_on: true,
             clip_mode: ClipMode::Clip,
             clip_shape: 75.0,
-            clip_detail: 100.0,
+            clip_detail: DEFAULT_DETAIL,
             clip_symmetry: 0.0,
             clip_speed: DEFAULT_CLIP_SPEED,
             balance: DEFAULT_BALANCE,

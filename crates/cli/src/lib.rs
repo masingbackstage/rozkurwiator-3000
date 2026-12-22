@@ -3,6 +3,7 @@
 //! tests in `tests/` use them directly.
 
 pub mod analyze;
+pub mod bands;
 pub mod bench;
 pub mod corpus;
 pub mod render;
