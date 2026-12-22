@@ -3,8 +3,9 @@
 //! Normalized biased tanh: `f(u) = (tanh(g·u + a) − t) / (g·(1 − t²))`, `t = tanh(a)`,
 //! `u = x / T`, so `f(0) = 0` and `f'(0) = 1` ([`curve`]). Tape-style: Drive is calibrated
 //! by THD at the level the signal actually reaches after Push (a sine peaking at `u = 4`):
-//! 10% × drive^1.5, so 1.6% at the default 30% and 10% at 100%; Even/Odd sets
-//! `t = 0.577 · EO` and the default 50% keeps the 2nd harmonic 20–50 dB above the 3rd. A
+//! 10% × drive^1.5, so 1.6% at the default 30% and 10% at 100%. Even/Odd turns that
+//! distortion from the 3rd harmonic (0%) through both equal (50%) to the 2nd (100%) at a
+//! constant THD ([`curve::solve`]). The default 96.86% keeps the 2nd 26 dB above the 3rd. A
 //! fixed 2 dB pair of exactly reciprocal pre/de-emphasis shelves ([`filters`]) keeps the
 //! highs a little cleaner.
 //!
@@ -38,14 +39,15 @@
 //! # Smoothing, bypass and switching
 //!
 //! Audio is processed in sub-blocks of [`SUB_BLOCK`] samples. Drive (as its nominal THD),
-//! Even/Odd (`t`), ceiling `T` and mix follow their targets through
-//! one-pole smoothers ([`SMOOTH_MS`] time constant) updated once per sub-block; `g` is then
-//! solved from the smoothed THD and `t` ([`curve::g_for_thd`]), so automating Even/Odd at a
-//! fixed Drive keeps the nominal THD constant instead of passing through a mix of the old
-//! and new `g`. Drive, ceiling and the wet weight `w` are interpolated linearly per sample
+//! Even/Odd, ceiling `T` and mix follow their targets through
+//! one-pole smoothers ([`SMOOTH_MS`] time constant) updated once per sub-block; `g` and
+//! the bias `t` are then solved from the smoothed THD and Even/Odd ([`curve::solve`]), so
+//! automating Even/Odd at a fixed Drive keeps the nominal THD constant instead of passing
+//! through a mix of the old and new `g`. Drive, ceiling and the wet weight `w` are interpolated linearly per sample
 //! (drive and ceiling at the oversampled rate), so drive automation has no zipper steps.
-//! Even/Odd steps once per sub-block; a new Even/Odd re-bases the ADAA state on the
-//! new antiderivative.
+//! `t` moves with both Drive and Even/Odd and changes the shape itself, so in a sub-block
+//! where it moves the old and the new shape both run (the new one with the ADAA state re-based
+//! on its antiderivative) and the output crossfades from one to the other.
 //!
 //! The module handles its own click-free bypass: `on = false` fades `w` to 0 over
 //! [`FADE_MS`] (linear), after which the wet path is skipped entirely and the output is
@@ -61,9 +63,9 @@
 //!
 //! | | |
 //! |---|---|
-//! | Drive → nominal THD at `u = 4` | `10% · drive^1.5` ([`curve::drive_thd`]), `g` from the closed-form low-order THD ([`curve::drive_to_g`]), for every Even/Odd |
-//! | `g` at 10/30/50/100%, EO 50% | 0.0055 / 0.028 / 0.061 / 0.167 |
-//! | Even/Odd | `t = 0.577 · EO` |
+//! | Drive → nominal THD at `u = 4` | `10% · drive^1.5` ([`curve::drive_thd`]), `g` and `t` in closed form ([`curve::solve`]), for every Even/Odd |
+//! | `g` at 10/30/50/100%, EO 50% | 0.041 / 0.094 / 0.138 / 0.238 |
+//! | Even/Odd | `H2/H3 = tan(EO · 90°)` at `u = 4` |
 //! | Emphasis shelf | 2 dB, first order, centred on 3 kHz ([`filters::EMPHASIS_SHELF_HZ`]) |
 //! | DC blocker | first-order high-pass at 5 Hz on the residual |
 //! | Smoothing | 20 ms one-pole, sub-blocks of 32 samples; on/off and reconfiguration fade 10 ms |
@@ -103,7 +105,8 @@ pub struct SaturationParams {
     /// Drive, percent, `0..=100`. Nominal THD of a sine 12 dB over the ceiling is
     /// `10% · drive^1.5` ([`curve::drive_thd`]).
     pub drive: f32,
-    /// Even/odd balance, percent, `0..=100`.
+    /// Even/Odd, percent, `0..=100`: 3rd harmonic only, both equal at 50, 2nd only
+    /// ([`curve::solve`]).
     pub even_odd: f32,
     /// Dry/wet, percent, `0..=100`.
     pub mix: f32,
@@ -206,6 +209,8 @@ struct Channel {
     /// Oversampled `v = g·x/T` and `Ψ(v)` of one sub-block.
     v: Vec<f64>,
     p: Vec<f64>,
+    /// `Ψ(v)` of the shape being faded in.
+    p_next: Vec<f64>,
 }
 
 impl Channel {
@@ -224,7 +229,9 @@ impl Channel {
 struct Controls {
     /// Nominal THD of the Drive setting ([`curve::drive_thd`]).
     thd: f64,
-    /// Drive of the curve: always `g_for_thd(thd, t)`.
+    /// Even/Odd, `0..=1`.
+    even_odd: f64,
+    /// Drive and bias of the curve: always `solve(thd, even_odd)`.
     g: f64,
     t: f64,
     /// Ceiling, linear.
@@ -236,6 +243,7 @@ impl Controls {
     /// No drive, no mix; replaced by the first `set_params`.
     const NEUTRAL: Self = Self {
         thd: 0.0,
+        even_odd: 0.0,
         g: 0.0,
         t: 0.0,
         ceiling: 1.0,
@@ -256,13 +264,14 @@ impl Controls {
                 *v += coef * d;
             }
         }
-        let (thd, t) = (self.thd, self.t);
+        let before = (self.thd, self.even_odd);
         step(&mut self.thd, target.thd, coef, 1e-9);
-        step(&mut self.t, target.t, coef, 1e-7);
-        if (self.thd, self.t) == (target.thd, target.t) {
-            self.g = target.g;
-        } else if (self.thd, self.t) != (thd, t) {
-            self.g = curve::g_for_thd(self.thd, self.t);
+        step(&mut self.even_odd, target.even_odd, coef, 1e-7);
+        let now = (self.thd, self.even_odd);
+        if now == (target.thd, target.even_odd) {
+            (self.g, self.t) = (target.g, target.t);
+        } else if now != before {
+            (self.g, self.t) = curve::solve(self.thd, self.even_odd);
         }
         step(&mut self.ceiling, target.ceiling, coef, 1e-7);
         step(&mut self.mix, target.mix, coef, 1e-7);
@@ -340,8 +349,8 @@ pub struct Saturation {
     /// Per-sample decay of the one-pole smoothers, and gate increment per sample.
     smooth_decay: f64,
     gate_step: f64,
-    /// Cache of the (drive, Even/Odd) → (THD, g) solve.
-    drive_cache: (f32, f32, f64, f64),
+    /// The Drive and Even/Odd that `target` was last solved for.
+    solved: (f32, f32),
 }
 
 impl Saturation {
@@ -362,6 +371,7 @@ impl Saturation {
             dry: Delay::new(latency),
             v: vec![0.0; SUB_BLOCK << MAX_FACTOR_LOG2],
             p: vec![0.0; SUB_BLOCK << MAX_FACTOR_LOG2],
+            p_next: vec![0.0; SUB_BLOCK << MAX_FACTOR_LOG2],
         };
         let defaults = SaturationParams::default();
         let mut s = Self {
@@ -381,7 +391,7 @@ impl Saturation {
             warmup: 0,
             smooth_decay: (-1.0 / (SMOOTH_MS * 1e-3 * fs)).exp(),
             gate_step: 1.0 / (FADE_MS * 1e-3 * fs),
-            drive_cache: (f32::NAN, f32::NAN, 0.0, 0.0),
+            solved: (f32::NAN, f32::NAN),
         };
         s.set_params(&defaults);
         s
@@ -409,7 +419,7 @@ impl Saturation {
         self.factor
     }
 
-    /// Sets the targets. Cheap and real-time safe: `g` is recomputed only when Drive or
+    /// Sets the targets. Cheap and real-time safe: the curve is solved only when Drive or
     /// Even/Odd change.
     pub fn set_params(&mut self, p: &SaturationParams) {
         let finite = |v: f32, fallback: f64| {
@@ -419,19 +429,16 @@ impl Saturation {
                 fallback
             }
         };
-        let t = curve::even_odd_to_t(finite(p.even_odd, 0.0));
-        let (drive, eo, ..) = self.drive_cache;
+        let (drive, eo) = self.solved;
         if p.drive.to_bits() != drive.to_bits() || p.even_odd.to_bits() != eo.to_bits() {
-            let thd = curve::drive_thd(finite(p.drive, 0.0));
-            self.drive_cache = (p.drive, p.even_odd, thd, curve::g_for_thd(thd, t));
+            self.solved = (p.drive, p.even_odd);
+            let target = &mut self.target;
+            target.thd = curve::drive_thd(finite(p.drive, 0.0));
+            target.even_odd = (finite(p.even_odd, 0.0) / 100.0).clamp(0.0, 1.0);
+            (target.g, target.t) = curve::solve(target.thd, target.even_odd);
         }
-        self.target = Controls {
-            thd: self.drive_cache.2,
-            g: self.drive_cache.3,
-            t,
-            ceiling: 10f64.powf(finite(p.ceiling_db, 0.0).clamp(-60.0, 24.0) / 20.0),
-            mix: (finite(p.mix, 0.0) / 100.0).clamp(0.0, 1.0),
-        };
+        self.target.ceiling = 10f64.powf(finite(p.ceiling_db, 0.0).clamp(-60.0, 24.0) / 20.0);
+        self.target.mix = (finite(p.mix, 0.0) / 100.0).clamp(0.0, 1.0);
         self.crossover.target =
             (p.freq_hz > SAT_FREQ_MIN_HZ).then(|| f64::from(p.freq_hz.min(SAT_FREQ_MAX_HZ)));
         self.on = p.on;
@@ -475,20 +482,6 @@ impl Saturation {
             ch.reset_wet();
         }
         self.wet_live = false;
-        self.apply_controls();
-    }
-
-    /// Pushes the smoothed Even/Odd into the shapes, re-basing ADAA when the shape changes. Drive and ceiling are applied per oversampled sample in
-    /// `process_sub_block`.
-    fn apply_controls(&mut self) {
-        let c = self.current;
-        let shape = Shape::new(c.t);
-        for ch in &mut self.ch {
-            if shape != ch.shape {
-                ch.shape = shape;
-                ch.adaa.retune(&shape);
-            }
-        }
     }
 
     /// Processes a stereo block in place. The output is delayed by
@@ -505,8 +498,7 @@ impl Saturation {
         self.fresh = false;
     }
 
-    /// Advances the fade and the smoothers by `n` samples and pushes changed controls into
-    /// the wet path.
+    /// Advances the fade and the smoothers by `n` samples.
     fn advance_controls(&mut self, n: usize, gate_on: bool) {
         let step = self.gate_step * n as f64;
         self.gate = if gate_on {
@@ -514,12 +506,8 @@ impl Saturation {
         } else {
             (self.gate - step).max(0.0)
         };
-        let previous = self.current;
         let coef = 1.0 - self.smooth_decay.powi(n as i32);
         self.current.smooth_towards(&self.target, coef);
-        if self.current.t != previous.t {
-            self.apply_controls();
-        }
     }
 
     /// FREQ: takes the lows out of the saturation's input. Does nothing when OFF.
@@ -582,8 +570,10 @@ impl Saturation {
             // Start from a clean state. The first `latency` output samples of the wet path
             // only carry the filters' response to that start, so the residual stays muted
             // and the controls stay frozen until real output arrives; then the fade starts.
+            let shape = Shape::new(self.current.t);
             for ch in &mut self.ch {
                 ch.reset_wet();
+                ch.shape = shape;
             }
             self.crossover.snap();
             self.wet_live = true;
@@ -609,6 +599,8 @@ impl Saturation {
         }
 
         self.high_pass(&mut input, n);
+        // The shape at the end of the sub-block, when the bias moves.
+        let next_shape = (end.t != start.t).then(|| Shape::new(end.t));
         let mut residual = [[0.0f32; SUB_BLOCK]; 2];
         for (c, ch) in self.ch.iter_mut().enumerate() {
             let Channel {
@@ -620,6 +612,7 @@ impl Saturation {
                 shape,
                 v,
                 p,
+                p_next,
                 ..
             } = ch;
             let x = &mut input[c][..n];
@@ -633,7 +626,7 @@ impl Saturation {
             let (t0, t1) = (start.ceiling, end.ceiling);
             let m = up.len();
             let (v, p) = (&mut v[..m], &mut p[..m]);
-            if g0 == g1 && t0 == t1 {
+            if g0 == g1 && t0 == t1 && next_shape.is_none() {
                 let g = g0.max(G_FLOOR);
                 let (gain_in, gain_out) = (g / t0, t0 / g);
                 for (v, &s) in v.iter_mut().zip(up.iter()) {
@@ -655,9 +648,26 @@ impl Saturation {
                     *v = f64::from(s) * g / ceiling;
                 }
                 shape.big_psi_block(v, p);
-                for (i, ((s, &v), &p)) in up.iter_mut().zip(v.iter()).zip(p.iter()).enumerate() {
-                    let (g, ceiling) = at(i);
-                    *s = (adaa.process_with(shape, v, p, g) * ceiling / g) as f32;
+                if let Some(next_shape) = &next_shape {
+                    let p_next = &mut p_next[..m];
+                    next_shape.big_psi_block(v, p_next);
+                    let mut next_adaa = *adaa;
+                    next_adaa.retune(next_shape);
+                    for (i, s) in up.iter_mut().enumerate() {
+                        let (g, ceiling) = at(i);
+                        let old = adaa.process_with(shape, v[i], p[i], g);
+                        let new = next_adaa.process_with(next_shape, v[i], p_next[i], g);
+                        let frac = (i + 1) as f64 * step;
+                        *s = ((old + (new - old) * frac) * ceiling / g) as f32;
+                    }
+                    *adaa = next_adaa;
+                    *shape = *next_shape;
+                } else {
+                    for (i, ((s, &v), &p)) in up.iter_mut().zip(v.iter()).zip(p.iter()).enumerate()
+                    {
+                        let (g, ceiling) = at(i);
+                        *s = (adaa.process_with(shape, v, p, g) * ceiling / g) as f32;
+                    }
                 }
             }
             let r = &mut residual[c][..n];
@@ -689,7 +699,7 @@ mod tests {
     }
 
     /// Automating Even/Odd at a fixed Drive keeps the nominal THD: `g` is solved from the
-    /// smoothed THD and `t`, not smoothed on its own (which bumped the THD mid-transition).
+    /// smoothed THD and Even/Odd, not smoothed on its own (which bumped the THD mid-transition).
     #[test]
     fn even_odd_automation_keeps_the_drive_thd() {
         let mut sat = Saturation::new(48_000.0, 512);

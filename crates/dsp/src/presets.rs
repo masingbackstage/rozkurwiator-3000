@@ -43,7 +43,7 @@ pub const FACTORY: &[FactoryPreset] = &[
             ("push", 17.0),
             ("balance", 100.0),
             ("sat_amt", 45.0),
-            ("sat_char", 40.0),
+            ("sat_char", 90.092),
             ("clip_shape", 90.0),
             ("clip_detail", 85.0),
             ("lim_rel", 60.0),
@@ -56,7 +56,7 @@ pub const FACTORY: &[FactoryPreset] = &[
             ("push", 10.0),
             ("balance", 66.67),
             ("sat_amt", 7.0),
-            ("sat_char", 60.0),
+            ("sat_char", 99.79),
             ("clip_shape", 55.0),
             ("clip_detail", 100.0),
             ("lim_rel", 120.0),
@@ -69,7 +69,7 @@ pub const FACTORY: &[FactoryPreset] = &[
             ("push", 12.0),
             ("balance", 86.0),
             ("sat_amt", 60.0),
-            ("sat_char", 80.0),
+            ("sat_char", 98.306),
             ("clip_shape", 50.0),
             ("clip_sym", 30.0),
             ("clip_detail", 90.0),
@@ -83,6 +83,7 @@ pub const FACTORY: &[FactoryPreset] = &[
             ("push", 6.0),
             ("balance", 85.0),
             ("sat_amt", 9.0),
+            ("sat_char", 99.484),
             ("clip_shape", 40.0),
             ("clip_detail", 100.0),
             ("lim_rel", 150.0),
@@ -176,6 +177,31 @@ mod tests {
             let p = preset.params();
             let offset = crate::params::clip_offset_db(p.push_db, p.balance);
             assert!((offset - want).abs() < 1e-3, "{}: {offset}", preset.name);
+        }
+    }
+
+    /// Every factory preset keeps the saturation curve it had before #32.
+    #[test]
+    fn presets_keep_their_saturation() {
+        use crate::params::legacy_even_odd;
+        use crate::saturation::SaturationParams;
+        let old = [50.0, 40.0, 60.0, 80.0, 50.0, 50.0];
+        for (preset, old) in FACTORY.iter().zip(old) {
+            let p = SaturationParams::from(&preset.params());
+            let want = SaturationParams {
+                even_odd: legacy_even_odd(p.drive, old),
+                ..p
+            };
+            let (is, was) = (p.curve(), want.curve());
+            let mut peak = 0.0_f64;
+            let mut err = 0.0_f64;
+            for i in -50..=50 {
+                let u = f64::from(i) * 0.1;
+                peak = peak.max(was.h(u).abs());
+                err = err.max((is.h(u) - was.h(u)).abs());
+            }
+            // Below 0.1 dB of what the saturation adds.
+            assert!(err <= 0.01 * peak, "{}: {err} of {peak}", preset.name);
         }
     }
 

@@ -402,6 +402,60 @@ mod tests {
         }
     }
 
+    /// EVEN/ODD saved before #32 loads with the saturation curve it had, from both earlier
+    /// generations (DRIVE is rescaled first in the older one), also with saturation off.
+    #[test]
+    fn old_even_odd_keeps_its_curve() {
+        use rozkurwiator_dsp::params::{legacy_drive, legacy_even_odd};
+        use rozkurwiator_dsp::saturation::{SaturationParams, curve};
+        for clip_mode in [None, Some("clip")] {
+            for sat_on in [true, false] {
+                for (drive, old) in [
+                    (30.0_f32, 50.0_f32),
+                    (100.0, 80.0),
+                    (45.0, 0.0),
+                    (0.0, 50.0),
+                ] {
+                    let mut map = BTreeMap::from([
+                        ("push".to_owned(), ParamValue::F32(12.0)),
+                        ("sat_amt".to_owned(), ParamValue::F32(drive)),
+                        ("sat_char".to_owned(), ParamValue::F32(old)),
+                        ("sat_on".to_owned(), ParamValue::Bool(sat_on)),
+                    ]);
+                    let mut now = legacy_drive(drive);
+                    if let Some(mode) = clip_mode {
+                        map.insert("clip_mode".to_owned(), ParamValue::String(mode.into()));
+                        now = drive;
+                    }
+                    let mut state = PluginState {
+                        version: "0.1.0".into(),
+                        params: map,
+                        fields: BTreeMap::new(),
+                    };
+                    let params = busy_instance();
+                    load(&params, &mut state);
+                    let once = format!("{:?}", state.params);
+                    params::migrate_state(&mut state.params);
+                    assert_eq!(once, format!("{:?}", state.params), "not idempotent");
+
+                    let p = params.engine_params();
+                    assert_eq!(p.sat_amount, if sat_on { now } else { 0.0 });
+                    assert!((p.sat_character - legacy_even_odd(now, old)).abs() < 1e-4);
+                    let is = SaturationParams::from(&p).curve();
+                    if sat_on && drive > 0.0 {
+                        // The mapping before #32.
+                        let t = 0.577 * f64::from(old) / 100.0;
+                        let g = curve::g_for_thd(curve::drive_thd(f64::from(now)), t);
+                        assert!((is.g() / g - 1.0).abs() < 1e-3, "{} {g}", is.g());
+                        assert!((is.t() - t).abs() < 1e-3, "{} {t}", is.t());
+                    } else {
+                        assert!(is.is_identity());
+                    }
+                }
+            }
+        }
+    }
+
     /// Saturation that was on keeps its drive; current state is left alone.
     #[test]
     fn current_state_is_not_migrated() {
@@ -428,6 +482,7 @@ mod tests {
                 ("push".to_owned(), ParamValue::F32(10.0)),
                 ("balance".to_owned(), ParamValue::F32(70.0)),
                 ("sat_amt".to_owned(), ParamValue::F32(30.0)),
+                ("sat_char".to_owned(), ParamValue::F32(50.0)),
                 ("sat_freq".to_owned(), ParamValue::F32(2.0)),
                 (
                     "clip_mode".to_owned(),
@@ -443,6 +498,7 @@ mod tests {
         let p = params.engine_params();
         assert_eq!(p.balance, 70.0);
         assert_eq!(p.sat_amount, 30.0);
+        assert_eq!(p.sat_character, 50.0);
         assert_eq!(p.sat_freq_hz, 80.0);
         assert_eq!(p.clip_mode, rozkurwiator_dsp::ClipMode::Transparent);
         assert_eq!(p.clip_speed, 80.0);

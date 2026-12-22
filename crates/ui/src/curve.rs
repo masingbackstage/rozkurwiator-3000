@@ -17,7 +17,7 @@ pub struct CurveParams {
     pub sat_on: bool,
     /// Saturation drive, 0–100 %.
     pub sat_amount: f32,
-    /// Even/odd balance, 0–100 %.
+    /// EVEN/ODD, 0–100 %: odd only, equal at 50, even only.
     pub sat_character: f32,
     /// Saturation mix, 0–100 %.
     pub sat_mix: f32,

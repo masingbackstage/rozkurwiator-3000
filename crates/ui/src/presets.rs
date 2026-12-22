@@ -10,7 +10,7 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use rozkurwiator_dsp::params::LEGACY_DEFAULT_BALANCE;
+use rozkurwiator_dsp::params::{LEGACY_DEFAULT_BALANCE, LEGACY_DEFAULT_EVEN_ODD};
 use serde::{Deserialize, Serialize};
 
 use crate::spec::ParamId;
@@ -18,7 +18,7 @@ use crate::state::{DEFAULT_TARGET_LUFS, Legacy, Snapshot};
 
 /// Version written into preset files. 2 added BALANCE (#15) and dropped the module switches
 /// (#9). 3 has the larger DRIVE range (#30) and the clip mode (#27). 4 added FREQ (#34)
-/// and has the BALANCE scale of #29.
+/// and has the BALANCE scale of #29 and the EVEN/ODD scale of #32.
 /// Older files are brought up to date when they load.
 pub const PRESET_FORMAT: u32 = 4;
 
@@ -89,10 +89,12 @@ impl Preset {
         }
         if self.format < 4 {
             // A value missing from an old file meant the default of its time.
-            snapshot.set(
-                ParamId::Balance,
-                ParamId::Balance.normalize(LEGACY_DEFAULT_BALANCE),
-            );
+            for (id, old) in [
+                (ParamId::Balance, LEGACY_DEFAULT_BALANCE),
+                (ParamId::SatChar, LEGACY_DEFAULT_EVEN_ODD),
+            ] {
+                snapshot.set(id, id.normalize(old));
+            }
         }
         for (key, &plain) in &self.params {
             if let Some(id) = ParamId::from_key(key).filter(|id| id.in_snapshot())
@@ -382,6 +384,49 @@ mod tests {
                 assert!((again.get(ParamId::Balance) - s.get(ParamId::Balance)).abs() < 1e-6);
             }
         }
+    }
+
+    /// A user preset saved before #32 keeps its saturation curve; missing values mean the
+    /// defaults of its time (DRIVE 30%, EVEN/ODD 50%).
+    #[test]
+    fn old_user_preset_keeps_its_even_odd() {
+        use rozkurwiator_dsp::params::{legacy_drive, legacy_even_odd};
+        for format in [1, 2, 3] {
+            for (params, drive, old) in [
+                (r#""sat_amt":60,"sat_char":80"#, 60.0, 80.0),
+                (r#""sat_amt":60"#, 60.0, 50.0),
+                (r#""sat_char":20"#, 30.0, 20.0),
+                ("", 30.0, 50.0),
+                (r#""sat_amt":0,"sat_char":20"#, 0.0, 20.0),
+            ] {
+                let json = format!(r#"{{"name":"x","format":{format},"params":{{{params}}}}}"#);
+                let s = Preset::from_json(&json)
+                    .unwrap()
+                    .snapshot(&Snapshot::default());
+                let drive = if format < 3 {
+                    legacy_drive(drive)
+                } else {
+                    drive
+                };
+                let want = legacy_even_odd(drive, old);
+                let got = ParamId::SatChar.unnormalize(s.get(ParamId::SatChar));
+                assert!((got - want).abs() < 1e-3, "{json}: {got}% {want}%");
+                let again = Preset::from_snapshot("y", &s).snapshot(&Snapshot::default());
+                assert!((again.get(ParamId::SatChar) - s.get(ParamId::SatChar)).abs() < 1e-6);
+            }
+        }
+        let new =
+            Preset::from_json(r#"{"name":"x","format":4,"params":{"sat_char":50,"balance":50}}"#)
+                .unwrap()
+                .snapshot(&Snapshot::default());
+        assert_eq!(
+            ParamId::SatChar.unnormalize(new.get(ParamId::SatChar)),
+            50.0
+        );
+        assert_eq!(
+            ParamId::Balance.unnormalize(new.get(ParamId::Balance)),
+            50.0
+        );
     }
 
     #[test]

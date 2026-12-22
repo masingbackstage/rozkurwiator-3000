@@ -13,8 +13,8 @@ use std::collections::BTreeMap;
 
 use nice_plug::plugin::ParamValue;
 use rozkurwiator_dsp::params::{
-    DEFAULT_CLIP_SPEED, SAT_FREQ_OCTAVES, format_sat_freq, legacy_balance, legacy_drive,
-    parse_sat_freq, sat_freq_from_octaves, sat_freq_to_octaves,
+    DEFAULT_CLIP_SPEED, DEFAULT_EVEN_ODD, SAT_FREQ_OCTAVES, format_sat_freq, legacy_balance,
+    legacy_drive, legacy_even_odd, parse_sat_freq, sat_freq_from_octaves, sat_freq_to_octaves,
 };
 use rozkurwiator_dsp::{
     ClipMode, Compare, DEFAULT_BALANCE, DeltaSolo, DitherMode, EngineParams, LEGACY_BALANCE,
@@ -220,7 +220,8 @@ pub const RETIRED_IDS: &[&str] = &[
 ///
 /// - `sat_freq` (#34): OFF, the whole band is saturated. States without it also predate the
 ///   BALANCE scale of #29, so `balance` is converted to the same clipper offset at the saved
-///   `push` ([`legacy_balance`]).
+///   `push` ([`legacy_balance`]), and the EVEN/ODD scale of #32, so `sat_char` is converted to
+///   the same curve at the saved drive ([`legacy_even_odd`]).
 ///
 /// Every rule adds the ID it looks for, so migrating twice changes nothing.
 ///
@@ -248,6 +249,12 @@ pub fn migrate_state(params: &mut BTreeMap<String, ParamValue>) {
             }
         }
         if !params.contains_key("sat_freq") {
+            // After the DRIVE conversion above, which it builds on, and before `sat_on` below.
+            if let Some(&ParamValue::F32(drive)) = params.get("sat_amt")
+                && let Some(ParamValue::F32(even_odd)) = params.get_mut("sat_char")
+            {
+                *even_odd = legacy_even_odd(drive, *even_odd);
+            }
             params.insert("sat_freq".to_owned(), ParamValue::F32(0.0));
             if let Some(&ParamValue::F32(push)) = params.get("push")
                 && let Some(ParamValue::F32(balance)) = params.get_mut("balance")
@@ -286,7 +293,7 @@ pub struct RkParams {
     /// Saturation drive.
     #[id = "sat_amt"]
     pub sat_amt: FloatParam,
-    /// Even/odd balance.
+    /// EVEN/ODD: 3rd harmonic only at 0%, equal at 50%, 2nd only at 100%.
     #[id = "sat_char"]
     pub sat_char: FloatParam,
     /// Saturation mix.
@@ -420,7 +427,14 @@ impl Default for RkParams {
             ),
 
             sat_amt: float("Sat Drive", 30.0, linear(0.0, 100.0), PCT, 0, false),
-            sat_char: float("Sat Even/Odd", 50.0, linear(0.0, 100.0), PCT, 0, false),
+            sat_char: float(
+                "Sat Even/Odd",
+                DEFAULT_EVEN_ODD,
+                linear(0.0, 100.0),
+                PCT,
+                0,
+                false,
+            ),
             sat_mix: float("Sat Mix", 100.0, linear(0.0, 100.0), PCT, 0, false),
             sat_freq: FloatParam::new("Sat Freq", 0.0, linear(0.0, SAT_FREQ_OCTAVES))
                 .with_value_to_string(Arc::new(|octaves| {

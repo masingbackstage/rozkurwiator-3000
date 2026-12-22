@@ -139,7 +139,7 @@ struct ParamArgs {
     /// Saturation drive, %, 0 to 100.
     #[arg(long)]
     sat_drive: Option<f32>,
-    /// Saturation even/odd character, %, 0 to 100.
+    /// Saturation EVEN/ODD, %: 0 adds odd harmonics only, 50 both equally, 100 even only.
     #[arg(long)]
     sat_char: Option<f32>,
     /// Saturation mix, %, 0 to 100.

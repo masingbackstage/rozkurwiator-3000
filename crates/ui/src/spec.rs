@@ -164,7 +164,7 @@ static SPECS: [ParamSpec; PARAM_COUNT] = [
         kind: float(0.0, 100.0, "%", 0, false, false),
         default: rozkurwiator_dsp::params::DEFAULT_BALANCE,
         color: theme::CLIP,
-        hint: "How gain reduction is shared: towards CLIP the clipper takes more (denser, edgier), towards LIM the limiter does (cleaner, may pump). 50% is about even. Both work harder as Push rises.",
+        hint: "How gain reduction is shared: the clipper takes more towards CLIP (denser, edgier), the limiter towards LIM (cleaner, may pump). 50% is about even.",
     },
     ParamSpec {
         key: "sat_amt",
@@ -178,9 +178,9 @@ static SPECS: [ParamSpec; PARAM_COUNT] = [
         key: "sat_char",
         label: "EVEN/ODD",
         kind: float(0.0, 100.0, "%", 0, false, false),
-        default: 50.0,
+        default: rozkurwiator_dsp::params::DEFAULT_EVEN_ODD,
         color: theme::SAT,
-        hint: "Harmonic character. Higher is warmer and more tape-like (2nd harmonic), 0% is odd only.",
+        hint: "ODD: only the 3rd harmonic (edgy). 50%: 3rd and 2nd equal. EVEN: only the 2nd (warm). The clipper adds its own odd harmonics; DELTA SOLO SAT plays only what the saturation adds.",
     },
     ParamSpec {
         key: "sat_mix",

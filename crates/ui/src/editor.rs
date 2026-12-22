@@ -206,6 +206,10 @@ impl Draw<'_> {
     }
 }
 
+/// Distance of the outer edges of the ODD and EVEN labels from the knob's centre, px. They
+/// stay inside the knob's 91.75-px cell and clear of the widest value ("100 %").
+const EVEN_ODD_LABELS: f32 = 44.0;
+
 /// Button look.
 #[derive(Debug, Clone, Copy)]
 struct Look {
@@ -1558,6 +1562,11 @@ impl EditorUi {
                 now,
             );
         }
+
+        // EVEN/ODD: what its two ends mean, in the value row (#32).
+        let (cx, y) = (sat_col(1), 534.0 + 8.0 + 4.0 + 52.0 + 4.0);
+        draw.text((cx - EVEN_ODD_LABELS).round(), y, "ODD", 8.0, theme::DIM);
+        draw.text_right((cx + EVEN_ODD_LABELS).round(), y, "EVEN", 8.0, theme::DIM);
 
         // Clipper: the mode in the top right corner, below it that mode's knobs (#27).
         let transparent = ParamId::is_on(host.normalized(ParamId::ClipMode));

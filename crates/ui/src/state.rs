@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 
 use rozkurwiator_dsp::LEGACY_BALANCE;
-use rozkurwiator_dsp::params::{legacy_balance, legacy_drive};
+use rozkurwiator_dsp::params::{legacy_balance, legacy_drive, legacy_even_odd};
 use serde::{Deserialize, Serialize};
 
 use crate::host::ParamHost;
@@ -216,6 +216,9 @@ impl Snapshot {
         if legacy.before_freq {
             let balance = legacy_balance(plain(self, ParamId::Push), plain(self, ParamId::Balance));
             set(self, ParamId::Balance, balance);
+            let even_odd =
+                legacy_even_odd(plain(self, ParamId::SatAmt), plain(self, ParamId::SatChar));
+            set(self, ParamId::SatChar, even_odd);
         }
         if legacy.sat_off {
             set(self, ParamId::SatAmt, 0.0);
@@ -233,7 +236,8 @@ pub struct Legacy {
     pub sat_off: bool,
     /// DRIVE was saved in the smaller range before #30.
     pub old_drive: bool,
-    /// Saved before FREQ (#34), and so on the BALANCE scale before #29.
+    /// Saved before FREQ (#34), and so on the BALANCE and EVEN/ODD scales before #29 and
+    /// #32.
     pub before_freq: bool,
 }
 
@@ -349,6 +353,35 @@ mod tests {
                 let mut again = Snapshot::default();
                 again.apply_param_map(&t.to_param_map());
                 assert_eq!(again.get(ParamId::Balance), t.get(ParamId::Balance));
+            }
+        }
+    }
+
+    /// A slot saved before #32 keeps its saturation curve; the older generation's DRIVE is
+    /// rescaled first, and saturation switched off does not change the conversion.
+    #[test]
+    fn old_ab_slot_keeps_its_even_odd() {
+        for clip_mode in [false, true] {
+            for sat_on in [1.0, 0.0] {
+                let mut s = Snapshot::default();
+                s.set(ParamId::SatAmt, ParamId::SatAmt.normalize(60.0));
+                s.set(ParamId::SatChar, ParamId::SatChar.normalize(50.0));
+                let mut map = s.to_param_map();
+                map.remove("sat_freq");
+                map.insert("sat_on".into(), sat_on);
+                let mut drive = 60.0;
+                if !clip_mode {
+                    map.remove("clip_mode");
+                    drive = legacy_drive(drive);
+                }
+                let mut t = Snapshot::default();
+                t.apply_param_map(&map);
+                let got = ParamId::SatChar.unnormalize(t.get(ParamId::SatChar));
+                let want = legacy_even_odd(drive, 50.0);
+                assert!((got - want).abs() < 1e-3, "{got} {want}");
+                let mut again = Snapshot::default();
+                again.apply_param_map(&t.to_param_map());
+                assert_eq!(again.get(ParamId::SatChar), t.get(ParamId::SatChar));
             }
         }
     }
