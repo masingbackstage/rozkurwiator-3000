@@ -340,6 +340,8 @@ pub struct EditorUi {
     drag_value: Option<(ParamId, f32)>,
     /// A parameter that was right-clicked in this frame, and where, in physical pixels.
     host_menu: Option<(ParamId, i32, i32)>,
+    /// Time of the last right click on a control, seconds.
+    right_clicked_at: f64,
     /// The dragged knob was drawn and is still held this frame.
     drag_alive: bool,
     menu_anchors: [Option<Rect>; 3],
@@ -379,6 +381,7 @@ impl EditorUi {
             grip_start: None,
             drag_value: None,
             host_menu: None,
+            right_clicked_at: f64::NEG_INFINITY,
             drag_alive: false,
             menu_anchors: [None; 3],
             learn: LearnStatus::Idle,
@@ -576,7 +579,10 @@ impl EditorUi {
         if let Some(p) = clicked_at
             && self.drag_value.is_none()
             && resp.contains_pointer()
+            // egui also counts widgets just behind the edge of an open list.
+            && ui.ctx().layer_id_at(p).is_none_or(|l| l == resp.layer_id)
         {
+            self.right_clicked_at = ui.input(|i| i.time);
             let px = |v: f32| (v * ui.ctx().pixels_per_point()).round() as i32;
             self.host_menu = Some((id, px(p.x), px(p.y)));
         }
@@ -827,7 +833,11 @@ impl EditorUi {
             self.param_hint(id, spec.label);
         }
         let fine = ui.input(|i| i.modifiers.shift);
-        let reset = resp.double_clicked() || (resp.clicked() && ui.input(|i| i.modifiers.alt));
+        // egui counts a right click and a left click as a double click, too.
+        let after_right = ui.input(|i| i.time) - self.right_clicked_at
+            <= ui.ctx().options(|o| o.input_options.max_double_click_delay);
+        let reset = (resp.double_clicked() && !after_right)
+            || (resp.clicked() && ui.input(|i| i.modifiers.alt));
         if reset {
             self.set_param(host, id, id.default_normalized(), now);
             value = host.normalized(id);
@@ -2787,6 +2797,53 @@ mod tests {
         assert_eq!(host.menus, []);
         let push = ParamId::Push;
         assert_eq!(host.log, [("begin", push), ("end", push)]);
+        host.log.clear();
+
+        // A left click right after a right click is not a double click (which resets).
+        for _ in 0..60 {
+            run(&mut editor, &mut host, vec![]);
+        }
+        let p = center(push.key()).unwrap();
+        run(&mut editor, &mut host, vec![Event::PointerMoved(p)]);
+        for event in [
+            right(p, true),
+            right(p, false),
+            left(p, true),
+            left(p, false),
+        ] {
+            run(&mut editor, &mut host, vec![event]);
+        }
+        assert_eq!(host.log, []);
+        host.menus.clear();
+
+        // Nothing behind an open list is reached, not even at its edge.
+        let dither = center("dither").unwrap();
+        let mut tried = 0;
+        for x in (0..60).map(|i| dither.x - 90.0 + 3.0 * i as f32) {
+            for y in (0..50).map(|i| dither.y - 150.0 + 3.0 * i as f32) {
+                if editor.menu.is_none() {
+                    run(&mut editor, &mut host, vec![Event::PointerMoved(dither)]);
+                    run(&mut editor, &mut host, vec![left(dither, true)]);
+                    run(&mut editor, &mut host, vec![left(dither, false)]);
+                    run(&mut editor, &mut host, vec![]);
+                    run(&mut editor, &mut host, vec![]);
+                    assert!(editor.menu.is_some());
+                }
+                let p = pos2(x, y);
+                if ctx
+                    .layer_id_at(p)
+                    .is_none_or(|l| l.order != egui::Order::Foreground)
+                {
+                    continue;
+                }
+                tried += 1;
+                run(&mut editor, &mut host, vec![Event::PointerMoved(p)]);
+                run(&mut editor, &mut host, vec![right(p, true)]);
+                run(&mut editor, &mut host, vec![right(p, false)]);
+                assert_eq!(host.menus, [], "{p:?}");
+            }
+        }
+        assert!(tried > 100, "{tried}");
     }
 
     /// SAVE asks for a name (#49): typing replaces the suggestion, Enter saves, RENAME renames
