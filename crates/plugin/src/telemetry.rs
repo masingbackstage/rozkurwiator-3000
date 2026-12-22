@@ -170,8 +170,10 @@ struct ScopeTrigger {
     slow: f32,
     fast_release: f32,
     slow_coeff: f32,
-    /// The previous input sample was above the ceiling.
-    was_over: bool,
+    /// The previous input sample of each channel was above the ceiling.
+    was_over: [bool; 2],
+    /// The channel whose crossing started the current over-ceiling capture.
+    over_ch: usize,
     /// Samples since the last capture started.
     since: u32,
     min_gap: u32,
@@ -210,7 +212,7 @@ impl ScopeTrigger {
     fn reset(&mut self) {
         self.fast = 0.0;
         self.slow = 0.0;
-        self.was_over = false;
+        self.was_over = [false; 2];
         self.since = 0;
         self.ring_in.fill([0.0; 2]);
         self.ring_out.fill([0.0; 2]);
@@ -218,25 +220,38 @@ impl ScopeTrigger {
         self.capture = None;
     }
 
-    /// Feeds one input sample's peak (the larger of the two channels' magnitudes, since the
-    /// clipper works on each channel); returns `Some(over_ceiling)` when a capture should
-    /// start here. `ceiling` is linear; `None` selects the transient trigger.
-    fn detect(&mut self, peak: f32, ceiling: Option<f32>) -> Option<bool> {
-        let a = peak.abs();
+    /// Feeds one input sample (`[left, right]`); returns `Some(over_ceiling)` when a capture
+    /// should start here. The ceiling crossing is detected per channel, since the clipper
+    /// works on each channel; the transient follower uses the larger magnitude. `ceiling` is
+    /// linear; `None` selects the transient trigger.
+    fn detect(&mut self, input: [f32; 2], ceiling: Option<f32>) -> Option<bool> {
+        let a = input[0].abs().max(input[1].abs());
         self.fast = a.max(self.fast * self.fast_release);
         self.slow += self.slow_coeff * (a - self.slow);
         self.since = self.since.saturating_add(1);
-        let crossed = ceiling.is_some_and(|c| {
-            let over = a > c;
-            let rising = over && !self.was_over;
-            self.was_over = over;
+        // The channel that rose over the ceiling at this sample, if any.
+        let crossed = ceiling.and_then(|c| {
+            let mut rising = None;
+            for (ch, (x, was)) in input.iter().zip(&mut self.was_over).enumerate() {
+                let over = x.abs() > c;
+                if over && !*was {
+                    // Both rising: show the louder one.
+                    if rising.is_none_or(|r: usize| x.abs() > input[r].abs()) {
+                        rising = Some(ch);
+                    }
+                }
+                *was = over;
+            }
             rising
         });
         if self.capture.is_some() || self.since < self.min_gap {
             return None;
         }
         match ceiling {
-            Some(_) => crossed.then_some(true),
+            Some(_) => crossed.map(|ch| {
+                self.over_ch = ch;
+                true
+            }),
             None => {
                 let transient = self.fast > 2.0 * self.slow && a > 0.01;
                 (transient || self.since >= self.max_gap).then_some(false)
@@ -271,13 +286,12 @@ impl ScopeTrigger {
     /// capture. No allocation.
     /// Shows one channel's input and output, so a peak that only one channel takes over the
     /// ceiling is shown as the clipper sees it: for an over-ceiling capture the channel that
-    /// is louder at the trigger sample, otherwise the one whose input went highest.
+    /// crossed the ceiling at the trigger, otherwise the one whose input went highest.
     fn copy_to(&mut self, snap: &mut ScopeSnapshot, sample_rate: f32) {
         let n = self.ring_in.len();
         let over = self.capture.is_some_and(|(_, over)| over);
         let ch = if over {
-            let s = self.ring_in[(self.pos + self.pre) % n];
-            usize::from(s[1].abs() > s[0].abs())
+            self.over_ch
         } else {
             let peak = |c: usize| self.ring_in.iter().fold(0.0_f32, |m, s| m.max(s[c].abs()));
             usize::from(peak(1) > peak(0))
@@ -437,10 +451,9 @@ impl AudioTelemetry {
             self.delay[self.delay_pos] = [finite(pushed_l[i]), finite(pushed_r[i])];
             self.delay_pos = (self.delay_pos + 1) % self.delay.len();
             let delayed = self.delay[self.delay_pos];
-            // Per channel, like the clipper: a peak over the ceiling in one channel counts.
             let peak = delayed[0].abs().max(delayed[1].abs());
 
-            let trigger = self.trigger.detect(peak, ceiling);
+            let trigger = self.trigger.detect(delayed, ceiling);
             if self.trigger.record(delayed, [out_l[i], out_r[i]], trigger) {
                 let snap = self.scope.input_buffer_mut();
                 self.trigger.copy_to(snap, sample_rate);
@@ -666,6 +679,38 @@ mod tests {
 
     /// OVER CEILING: captures start where the input after Push crosses the ceiling, never
     /// free-running (#12).
+    #[test]
+    fn scope_triggers_when_the_channels_take_turns_over() {
+        // 100 Hz sine / cosine at 1.6 × the ceiling: the larger of the two never drops below
+        // the ceiling, but each channel crosses it on its own every half period.
+        let params = Arc::new(RkParams::default());
+        let ceiling = 10f32.powf(params.ceiling.value() / 20.0);
+        let (mut audio, mut gui) = channel(params);
+        audio.prepare(48000.0, 32);
+        gui.set_scope_trigger(ScopeTriggerMode::OverCeiling);
+        let m = meter(0.5, 0.5, 0.0, 0.0);
+        let w = std::f32::consts::TAU * 100.0 / 48000.0;
+        let mut t = 0usize;
+        let mut captured = None;
+        for _ in 0..(2 * 48000 / FRAME_SAMPLES) {
+            let l: Vec<f32> = (t..t + FRAME_SAMPLES)
+                .map(|i| 1.6 * ceiling * (w * i as f32).sin())
+                .collect();
+            let r: Vec<f32> = (t..t + FRAME_SAMPLES)
+                .map(|i| 1.6 * ceiling * (w * i as f32).cos())
+                .collect();
+            t += FRAME_SAMPLES;
+            audio.publish(&l, &r, &l, &r, &m, true);
+            if let Some(scope) = gui.new_scope() {
+                captured = Some((scope.over_ceiling, scope.input()[scope.trigger]));
+                break;
+            }
+        }
+        let (over, at_trigger) = captured.expect("per-channel crossings must capture");
+        assert!(over);
+        assert!(at_trigger.abs() > ceiling);
+    }
+
     #[test]
     fn scope_triggers_on_a_one_sided_over() {
         // A hard-panned over must trigger even though the mono sum stays below the ceiling,
