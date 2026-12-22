@@ -13,8 +13,9 @@ use std::collections::BTreeMap;
 
 use nice_plug::plugin::ParamValue;
 use rozkurwiator_dsp::params::{
-    DEFAULT_CLIP_SPEED, DEFAULT_EVEN_ODD, SAT_FREQ_OCTAVES, format_sat_freq, legacy_balance,
-    legacy_drive, legacy_even_odd, parse_sat_freq, sat_freq_from_octaves, sat_freq_to_octaves,
+    DEFAULT_CLIP_SPEED, DEFAULT_DETAIL, DEFAULT_EVEN_ODD, LEGACY_DEFAULT_DETAIL, SAT_FREQ_OCTAVES,
+    format_sat_freq, legacy_balance, legacy_drive, legacy_even_odd, parse_sat_freq,
+    sat_freq_from_octaves, sat_freq_to_octaves,
 };
 use rozkurwiator_dsp::{
     ClipMode, Compare, DEFAULT_BALANCE, DeltaSolo, DitherMode, EngineParams, LEGACY_BALANCE,
@@ -223,6 +224,9 @@ pub const RETIRED_IDS: &[&str] = &[
 ///   `push` ([`legacy_balance`]), and the EVEN/ODD scale of #32, so `sat_char` is converted to
 ///   the same curve at the saved drive ([`legacy_even_odd`]).
 ///
+/// - `clip_detail`: every version saved it, so a new default (#28) changes no saved project. A
+///   damaged state without it gets [`LEGACY_DEFAULT_DETAIL`].
+///
 /// Every rule adds the ID it looks for, so migrating twice changes nothing.
 ///
 /// Retired IDs ([`RETIRED_IDS`]) are removed. The missing-ID rule applies only to a state
@@ -232,6 +236,9 @@ pub fn migrate_state(params: &mut BTreeMap<String, ParamValue>) {
         params
             .entry("balance".to_owned())
             .or_insert(ParamValue::F32(LEGACY_BALANCE));
+        params
+            .entry("clip_detail".to_owned())
+            .or_insert(ParamValue::F32(LEGACY_DEFAULT_DETAIL));
         params
             .entry("compare".to_owned())
             .or_insert(ParamValue::String("off".to_owned()));
@@ -446,7 +453,14 @@ impl Default for RkParams {
 
             clip_mode: EnumParam::new("Clip Mode", ClipModeChoice::Clip),
             clip_shape: float("Clip Shape", 75.0, linear(0.0, 100.0), PCT, 0, false),
-            clip_detail: float("Clip Detail", 100.0, linear(0.0, 100.0), PCT, 0, false),
+            clip_detail: float(
+                "Clip Detail",
+                DEFAULT_DETAIL,
+                linear(0.0, 100.0),
+                PCT,
+                0,
+                false,
+            ),
             clip_sym: float("Clip Symmetry", 0.0, linear(-100.0, 100.0), PCT, 0, true),
             clip_speed: float(
                 "Clip Speed",

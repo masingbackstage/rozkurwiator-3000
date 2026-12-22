@@ -181,6 +181,48 @@ fn gen_then_analyze() {
     assert_eq!(String::from_utf8_lossy(&out.stdout).lines().count(), 9);
 }
 
+/// `bands` lines up a delayed copy, prints both tables and refuses another sample rate.
+#[test]
+fn bands_compares_files() {
+    let (input, late, other) = (
+        tmp("bands_in.wav"),
+        tmp("bands_late.wav"),
+        tmp("bands_44k.wav"),
+    );
+    // A tone with a click in it, so the delay is unambiguous.
+    let x: Vec<f32> = (0..48_000)
+        .map(|n| 0.1 * (n as f32 * 0.13).sin() + if n == 20_000 { 0.8 } else { 0.0 })
+        .collect();
+    let mut y = vec![0.0f32; 480];
+    y.extend(x[..x.len() - 480].iter().map(|v| 0.5 * v));
+    let write = |path: &Path, sr: u32, x: &[f32]| {
+        rozkurwiator_cli::wav::write_stereo_f32(path, sr, x, x).unwrap();
+    };
+    write(&input, 48_000, &x);
+    write(&late, 48_000, &y);
+    write(&other, 44_100, &x);
+    let path = |p: &PathBuf| p.to_str().unwrap().to_owned();
+    let out = rk3k(&["bands", &path(&input), &path(&late), &path(&input)]);
+    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+    let rows: Vec<Vec<&str>> = stdout
+        .lines()
+        .filter(|l| l.starts_with("bands_"))
+        .map(|l| l.split_whitespace().collect())
+        .collect();
+    assert_eq!(rows.len(), 4, "{stdout}");
+    assert!(rows.iter().all(|r| r.len() == 8), "{stdout}");
+    assert_eq!((rows[0][2], rows[1][2]), ("480", "0"), "{stdout}");
+    for v in rows.iter().flat_map(|r| &r[3..]) {
+        assert!(v.parse::<f64>().unwrap().abs() < 0.1, "{stdout}");
+    }
+    let bad = Command::new(env!("CARGO_BIN_EXE_rk3k"))
+        .args(["bands", &path(&input), &path(&other)])
+        .output()
+        .unwrap();
+    assert!(!bad.status.success());
+    assert!(String::from_utf8_lossy(&bad.stderr).contains("44100 Hz"));
+}
+
 /// `--preset` and `--target` (Learn on the whole file), and `render-corpus`.
 #[test]
 fn presets_learn_and_render_corpus() {

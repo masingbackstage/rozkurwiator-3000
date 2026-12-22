@@ -6,6 +6,7 @@
 //! - `rk3k render-corpus in_dir out_dir` renders every WAV in a folder with the Default preset
 //!   after Learn and prints an input/output table.
 //! - `rk3k analyze file.wav...` prints sample peak, true peak, loudness and LRA.
+//! - `rk3k bands in.wav out.wav...` prints how much each frequency band changed.
 //! - `rk3k gen out_dir` writes the synthetic test corpus.
 //! - `rk3k bench` times the engine and the oversampling cascade.
 
@@ -14,7 +15,7 @@ use std::process::ExitCode;
 
 use clap::{Parser, Subcommand, ValueEnum};
 use rozkurwiator_cli::analyze::{self, Analysis};
-use rozkurwiator_cli::{bench, corpus, render, wav};
+use rozkurwiator_cli::{bands, bench, corpus, render, wav};
 use rozkurwiator_dsp::params::{SAT_FREQ_MAX_HZ, SAT_FREQ_MIN_HZ, parse_sat_freq};
 use rozkurwiator_dsp::{ClipMode, DeltaSolo, DitherMode, EngineParams, Oversampling, presets};
 
@@ -69,6 +70,16 @@ enum Command {
         /// Print JSON (an object for one file, an array for several).
         #[arg(long)]
         json: bool,
+    },
+    /// Compare the level of each frequency band in one or more processed files with the input:
+    /// is the master brighter or duller? The files can come from any plugin; they are lined up
+    /// first (up to 1 s of delay). Match the loudness of the files you compare.
+    Bands {
+        /// The unprocessed WAV file (mono or stereo).
+        input: PathBuf,
+        /// Processed versions of it, at the same sample rate.
+        #[arg(required = true)]
+        outputs: Vec<PathBuf>,
     },
     /// Write the synthetic test corpus (stereo 32-bit float WAV, deterministic).
     Gen {
@@ -381,6 +392,7 @@ fn main() -> ExitCode {
             realtime,
         } => render_corpus(&input_dir, &output_dir, &preset, target, !realtime),
         Command::Analyze { inputs, json } => analyze(&inputs, json),
+        Command::Bands { input, outputs } => bands(&input, &outputs),
         Command::Gen {
             out_dir,
             sample_rate,
@@ -581,6 +593,62 @@ fn analyze(inputs: &[PathBuf], json: bool) -> Result<(), String> {
             }
         }
     }
+    Ok(())
+}
+
+fn bands(input: &Path, outputs: &[PathBuf]) -> Result<(), String> {
+    let x = wav::read_stereo(input)?;
+    let mut rows = Vec::with_capacity(outputs.len());
+    for path in outputs {
+        let y = wav::read_stereo(path)?;
+        if y.sample_rate != x.sample_rate {
+            return Err(format!(
+                "{}: {} Hz, but the input has {} Hz",
+                path.display(),
+                y.sample_rate,
+                x.sample_rate
+            ));
+        }
+        let change = bands::compare(x.sample_rate, [&x.left, &x.right], [&y.left, &y.right])
+            .map_err(|e| format!("{}: {e}", path.display()))?;
+        let lufs = Analysis::measure(y.sample_rate, &[&y.left, &y.right])?.integrated;
+        let name = path
+            .file_name()
+            .map_or_else(String::new, |f| f.to_string_lossy().into_owned());
+        rows.push((name, lufs, change));
+    }
+    let table = |title: &str, values: fn(&bands::BandChange) -> [f64; 5]| {
+        println!("{title}");
+        print!("{:<28} {:>8} {:>7}", "file", "LUFS", "delay");
+        for name in bands::BAND_NAMES {
+            print!(" {name:>8}");
+        }
+        println!();
+        for (name, lufs, change) in &rows {
+            print!("{name:<28} {:>8} {:>7}", analyze::fmt(*lufs, 2), change.lag);
+            for v in values(change) {
+                print!(
+                    " {:>8}",
+                    if v.is_nan() {
+                        "-".to_owned()
+                    } else {
+                        format!("{v:+.2}")
+                    }
+                );
+            }
+            println!();
+        }
+    };
+    println!("input: {}", input.display());
+    table(
+        "band level change, input and output at the same RMS, dB",
+        bands::BandChange::re_rms,
+    );
+    println!();
+    table(
+        "band level change relative to 0.5-2k, dB",
+        bands::BandChange::re_mid,
+    );
     Ok(())
 }
 

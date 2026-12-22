@@ -10,7 +10,9 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use rozkurwiator_dsp::params::{LEGACY_DEFAULT_BALANCE, LEGACY_DEFAULT_EVEN_ODD};
+use rozkurwiator_dsp::params::{
+    LEGACY_DEFAULT_BALANCE, LEGACY_DEFAULT_DETAIL, LEGACY_DEFAULT_EVEN_ODD,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::spec::ParamId;
@@ -18,9 +20,9 @@ use crate::state::{DEFAULT_TARGET_LUFS, Legacy, Snapshot};
 
 /// Version written into preset files. 2 added BALANCE (#15) and dropped the module switches
 /// (#9). 3 has the larger DRIVE range (#30) and the clip mode (#27). 4 added FREQ (#34)
-/// and has the BALANCE scale of #29 and the EVEN/ODD scale of #32.
+/// and has the BALANCE scale of #29 and the EVEN/ODD scale of #32. 5 has the lower default DETAIL (#28).
 /// Older files are brought up to date when they load.
-pub const PRESET_FORMAT: u32 = 4;
+pub const PRESET_FORMAT: u32 = 5;
 
 /// A preset: a name, a target loudness and plain parameter values.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -140,6 +142,10 @@ impl Preset {
         let defaults = Snapshot::default();
         for id in ParamId::ALL.into_iter().filter(|id| id.in_snapshot()) {
             snapshot.set(id, defaults.get(id));
+        }
+        if self.format < 5 {
+            let detail = ParamId::ClipDetail.normalize(LEGACY_DEFAULT_DETAIL);
+            snapshot.set(ParamId::ClipDetail, detail);
         }
         if self.format < 4 {
             // A value missing from an old file meant the default of its time (EVEN/ODD was 20%
@@ -602,6 +608,29 @@ mod tests {
             ParamId::Balance.unnormalize(new.get(ParamId::Balance)),
             50.0
         );
+    }
+
+    /// DETAIL in a user preset from before #28 stays: a stored value, and a missing one,
+    /// which meant 100%. A current preset without it gets the new default.
+    #[test]
+    fn old_user_preset_keeps_its_detail() {
+        use rozkurwiator_dsp::params::DEFAULT_DETAIL;
+        let detail = |format: u32, params: &str| {
+            let json = format!(r#"{{"name":"x","format":{format},"params":{{{params}}}}}"#);
+            let s = Preset::from_json(&json)
+                .unwrap()
+                .snapshot(&Snapshot::default());
+            let again = Preset::from_snapshot("y", &s).snapshot(&Snapshot::default());
+            assert!((again.get(ParamId::ClipDetail) - s.get(ParamId::ClipDetail)).abs() < 1e-6);
+            ParamId::ClipDetail.unnormalize(s.get(ParamId::ClipDetail))
+        };
+        for format in 1..5 {
+            assert_eq!(detail(format, r#""push":12"#), 100.0, "format {format}");
+            assert_eq!(detail(format, r#""clip_detail":100"#), 100.0);
+            assert!((detail(format, r#""clip_detail":60"#) - 60.0).abs() < 1e-4);
+        }
+        assert_eq!(detail(PRESET_FORMAT, r#""push":12"#), DEFAULT_DETAIL);
+        assert_eq!(detail(PRESET_FORMAT, r#""clip_detail":100"#), 100.0);
     }
 
     #[test]

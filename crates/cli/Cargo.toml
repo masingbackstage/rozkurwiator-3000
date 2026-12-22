@@ -20,7 +20,7 @@ path = "src/main.rs"
 rozkurwiator-dsp.workspace = true
 clap.workspace = true
 hound.workspace = true
-
+rustfft.workspace = true
 
 [dev-dependencies]
 ebur128.workspace = true
