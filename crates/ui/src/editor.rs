@@ -95,7 +95,7 @@ const HINT_AUTO_FREEZE: Hint = (
 const HINT_SCOPE_ZOOM: Hint = ("ZOOM", "Time shown around the trigger.");
 const HINT_TAB_CURVE: Hint = (
     "CURVE",
-    "Signal path step by step: saturation, then the clipper it feeds. Red marks clip thresholds, blue the ceiling.",
+    "Red is the clipper threshold. BALANCE can put it above the blue ceiling: the limiter brings that part down to the ceiling.",
 );
 const HINT_M_IN: Hint = ("IN", "Input peak level.");
 const HINT_M_OUT: Hint = ("OUT", "Output peak level.");
