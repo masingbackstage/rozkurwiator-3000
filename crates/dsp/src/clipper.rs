@@ -50,8 +50,16 @@
 //! [`trim::Trim`] follows the clipper: a 0.5 ms additive lookahead correction driven by the
 //! BS.1770 4x true-peak detector, with a gain fallback, removes the overshoot (Gibbs ripple,
 //! and the `¼·Δ²x` above) that the decimation filter leaves. Target: [`TRIM_MARGIN_DB`]
-//! below `T`. Sample peaks never exceed it; the 4x true peak stays within 0.03 dB of it at
-//! every oversampling factor, 1x included.
+//! below `T`. Sample peaks never exceed it; the 4x true peak stays within 0.035 dB of it at
+//! every oversampling factor, 1x included (up to [`trim::INTERP_TOLERANCE_DB`] is left alone
+//! on purpose).
+//!
+//! # Oversampling switch
+//!
+//! Each channel has two oversampled paths. One runs; a change of the factor restarts the
+//! other one at the new factor and runs both until the new one's start-up transient is over,
+//! then crossfades their errors. Split, dry delay and trim are shared and never stop, so the
+//! signal stays clipped and the limiter does not see the switch (#42).
 //!
 //! # Latency
 //!
@@ -100,8 +108,8 @@ pub const TRIM_MARGIN_DB: f32 = 0.0001;
 pub const SHAPE_FADE_MS: f64 = 10.0;
 /// σ change that triggers a table rebuild in [`DetailClipper::set_params`].
 pub const SHAPE_REBUILD_STEP: f64 = 0.005;
-/// Fade of the clip error when the module is switched on or off or the oversampling factor
-/// changes, ms.
+/// Fade of the clip error when the module is switched on or off, and crossfade between the
+/// old and the new path when the oversampling factor changes, ms.
 pub const FADE_MS: f64 = 10.0;
 /// Below this step (in the signal's units) ADAA1 falls back to the midpoint value.
 const ADAA_EPS: f64 = 1e-6;
@@ -582,20 +590,59 @@ struct DcBlock {
     step: f64,
 }
 
-/// One channel of the clipper (without the trim).
+/// One oversampled path of a channel: resamplers and the clip between them. Two exist per
+/// channel, so an oversampling switch can run the old and the new factor side by side.
 #[derive(Debug, Clone)]
-struct Channel {
-    split: Split,
+struct Wet {
     /// Upsamples `xd` and decimates the clip error.
     os_x: Oversampler,
     /// Upsamples `H`.
     os_h: Oversampler,
+    os: OsPath,
+    err: Vec<f32>,
+}
+
+impl Wet {
+    fn reset(&mut self) {
+        self.os_x.reset();
+        self.os_h.reset();
+        self.os.reset();
+    }
+
+    /// Clips one block of the delayed input and its high band (empty when the ride is off)
+    /// at `factor`; the decimated error goes to `err`.
+    fn process(
+        &mut self,
+        xd: &[f32],
+        high: &[f32],
+        factor: u32,
+        d: &Derived,
+        fade: Fade,
+        rt: &RideTable,
+    ) {
+        let xu = self.os_x.process_up(xd, factor);
+        let hu: &[f32] = if high.is_empty() {
+            &[]
+        } else {
+            self.os_h.process_up(high, factor)
+        };
+        self.os.run(xu, hu, d, fade, rt);
+        self.os_x.process_down(&mut self.err[..xd.len()]);
+    }
+}
+
+/// An oversampled path to run: slot, factor and the table crossfade at that factor.
+type PathRun<'a> = (usize, u32, Fade<'a>);
+
+/// One channel of the clipper (without the trim).
+#[derive(Debug, Clone)]
+struct Channel {
+    split: Split,
+    wet: [Wet; 2],
     /// Input delayed by the clipper's latency.
     dry: DelayLine,
     xd: Vec<f32>,
     high: Vec<f32>,
-    err: Vec<f32>,
-    os: OsPath,
     /// DC estimate of the decimated error (two one-pole low-passes) and the weight it is
     /// subtracted with.
     dc: [f64; 2],
@@ -612,38 +659,39 @@ impl Channel {
         let lat = split.delay() + env_base + latency_samples(family);
         dry.allocate(lat);
         dry.set_delay(lat);
-        Self {
-            split,
+        let wet = || Wet {
             os_x: Oversampler::new(family, MAX_FACTOR_LOG2, max_block),
             os_h: Oversampler::new(family, MAX_FACTOR_LOG2, max_block),
+            os: OsPath::new(max_os),
+            err: vec![0.0; max_block],
+        };
+        Self {
+            split,
+            wet: [wet(), wet()],
             dry,
             xd: vec![0.0; max_block],
             high: vec![0.0; max_block],
-            err: vec![0.0; max_block],
-            os: OsPath::new(max_os),
             dc: [0.0; 2],
             dc_w: 0.0,
             ride_on: false,
         }
     }
 
-    /// Sets the oversampled envelope window (`env_os = ENV_MS` in oversampled samples) and
-    /// clears the oversampled state.
+    /// Sets the oversampled envelope window (`env_os = ENV_MS` in oversampled samples) of path
+    /// `slot` and clears its state.
     ///
     /// Delays at the oversampled rate: the ride's averaged ADAA1 is centred one sample back,
     /// `b` is delayed by `env_os − 2`, and the clip's averaged ADAA1 one more sample, so the
     /// error lines up with the input delayed by exactly `env_os` (`ENV_MS` at base rate).
     /// The envelope (hold `env_os + 1`, box `env_os − 1`) then covers the ride at the three
     /// body samples each error sample uses.
-    fn configure(&mut self, env_os: usize) {
-        self.os.configure(env_os);
-        self.reset_os_state();
+    fn configure(&mut self, slot: usize, env_os: usize) {
+        self.wet[slot].os.configure(env_os);
+        self.wet[slot].reset();
     }
 
     fn reset_os_state(&mut self) {
-        self.os_x.reset();
-        self.os_h.reset();
-        self.os.reset();
+        self.wet.iter_mut().for_each(Wet::reset);
         self.dc = [0.0; 2];
     }
 
@@ -661,14 +709,15 @@ impl Channel {
         }
     }
 
-    /// Clips one block (at most `max_block` frames) in place.
+    /// Clips one block (at most `max_block` frames) in place on path `run`. During an
+    /// oversampling switch `next` is the path at the new factor and its weight per sample.
     #[allow(clippy::too_many_arguments)]
     fn process(
         &mut self,
         x: &mut [f32],
-        factor: u32,
+        run: PathRun,
+        next: Option<(PathRun, &[f32])>,
         d: &Derived,
-        fade: Fade,
         dc: DcBlock,
         rt: &RideTable,
         weights: &[f32],
@@ -678,8 +727,10 @@ impl Channel {
         if ride != self.ride_on {
             // The ride's state is stale (or about to be unused): start it from silence.
             self.ride_on = ride;
-            self.os_h.reset();
-            self.os.reset_ride();
+            for wet in &mut self.wet {
+                wet.os_h.reset();
+                wet.os.reset_ride();
+            }
         }
         let high = if ride {
             Some(&mut self.high[..n])
@@ -688,16 +739,20 @@ impl Channel {
         };
         self.split.process(x, &mut self.xd[..n], high);
 
-        let xu = self.os_x.process_up(&self.xd[..n], factor);
-        let hu: &[f32] = if ride {
-            self.os_h.process_up(&self.high[..n], factor)
-        } else {
-            &[]
-        };
-        self.os.run(xu, hu, d, fade, rt);
-        self.os_x.process_down(&mut self.err[..n]);
+        let xd = &self.xd[..n];
+        let high = if ride { &self.high[..n] } else { &[][..] };
+        let (slot, factor, fade) = run;
+        self.wet[slot].process(xd, high, factor, d, fade, rt);
+        if let Some(((next, factor, fade), mix)) = next {
+            self.wet[next].process(xd, high, factor, d, fade, rt);
+            let [a, b] = &mut self.wet;
+            let (cur, new) = if slot == 0 { (a, b) } else { (b, a) };
+            for ((e, &e_new), &m) in cur.err[..n].iter_mut().zip(&new.err).zip(mix) {
+                *e += m * (e_new - *e);
+            }
+        }
 
-        for ((s, &e), &w) in x.iter_mut().zip(&self.err[..n]).zip(weights) {
+        for ((s, &e), &w) in x.iter_mut().zip(&self.wet[slot].err[..n]).zip(weights) {
             let e = f64::from(e);
             self.dc[0] = flush_denormal_f64(self.dc[0] + dc.a * (e - self.dc[0]));
             self.dc[1] = flush_denormal_f64(self.dc[1] + dc.a * (self.dc[0] - self.dc[1]));
@@ -719,6 +774,18 @@ impl Channel {
     }
 }
 
+/// A running change of the oversampling factor: the spare path has been restarted at `factor`
+/// and runs next to the active one. Once its start-up transient has passed, the clip error
+/// crossfades to it over [`FADE_MS`].
+#[derive(Debug, Clone, Copy)]
+struct OsSwitch {
+    factor: u32,
+    /// Samples left before the new path's error is valid.
+    warmup: usize,
+    /// Weight of the new path, `0..=1`.
+    mix: f64,
+}
+
 /// Stereo detail clipper with trim.
 ///
 /// Lifecycle: [`DetailClipper::new`] allocates everything (all oversampling factors up to
@@ -729,7 +796,10 @@ impl Channel {
 pub struct DetailClipper {
     sample_rate: f32,
     max_block: usize,
+    /// Factor and slot of the active oversampled path.
     factor: u32,
+    path: usize,
+    switch: Option<OsSwitch>,
     env_base: usize,
     channels: [Channel; 2],
     trims: [Trim; 2],
@@ -749,7 +819,7 @@ pub struct DetailClipper {
     /// Nothing processed since `new` or `reset`: parameter changes apply without a fade.
     fresh: bool,
     trim_on: bool,
-    /// Requested oversampling factor; `factor` follows it once the error has faded out.
+    /// Requested oversampling factor; `factor` follows it at the end of the [`OsSwitch`].
     factor_target: u32,
     /// Weight of the clip error and of the trim's correction, `0..=1`.
     gate: f64,
@@ -757,8 +827,9 @@ pub struct DetailClipper {
     /// Samples left before a restarted oversampled path produces valid error.
     warmup: usize,
     warmup_len: usize,
-    /// Per-sample gate values of the current chunk.
+    /// Per-sample gate values and [`OsSwitch`] weights of the current chunk.
     weights: Vec<f32>,
+    switch_mix: Vec<f32>,
     /// Tables are built by the caller ([`DetailClipper::set_external_tables`]).
     external_tables: bool,
     wanted_sigma: f64,
@@ -793,6 +864,8 @@ impl DetailClipper {
             sample_rate,
             max_block,
             factor: 1,
+            path: 0,
+            switch: None,
             env_base,
             channels,
             trims,
@@ -812,10 +885,14 @@ impl DetailClipper {
             gate: if params.on { 1.0 } else { 0.0 },
             gate_step: 1.0 / (FADE_MS * 1e-3 * f64::from(sample_rate)),
             warmup: 0,
-            // The restarted path's start-up transient reaches the output within the
-            // oversampling round trip plus the envelope delay.
-            warmup_len: latency_samples(RateFamily::from_sample_rate(sample_rate)) + env_base + 4,
+            // The restarted path sees a step at its input. That is over at the output after the
+            // whole impulse response of the oversampling round trip (twice its latency) plus
+            // the envelope delay.
+            warmup_len: 2 * latency_samples(RateFamily::from_sample_rate(sample_rate))
+                + env_base
+                + 4,
             weights: vec![0.0; max_block],
+            switch_mix: vec![0.0; max_block],
             external_tables: false,
             wanted_sigma: sigma,
             dc_a: 1.0 - (-2.0 * std::f64::consts::PI * DC_BLOCK_HZ / f64::from(sample_rate)).exp(),
@@ -823,15 +900,50 @@ impl DetailClipper {
             latency,
             gr_db: 0.0,
         };
-        clipper.configure();
+        clipper.configure(0, 1);
         clipper
     }
 
-    fn configure(&mut self) {
-        let env_os = self.env_base * self.factor as usize;
+    /// Restarts path `slot` at `factor`.
+    fn configure(&mut self, slot: usize, factor: u32) {
+        let env_os = self.env_base * factor as usize;
         for ch in &mut self.channels {
-            ch.configure(env_os);
+            ch.configure(slot, env_os);
         }
+    }
+
+    /// Applies the requested factor at once (while nothing is heard of the oversampled path).
+    fn apply_factor(&mut self) {
+        self.switch = None;
+        if self.factor_target != self.factor {
+            self.factor = self.factor_target;
+            self.configure(self.path, self.factor);
+        }
+    }
+
+    /// Advances the oversampling switch over `n` samples into `self.switch_mix`. Returns
+    /// whether the new path runs in this chunk.
+    fn advance_switch(&mut self, n: usize) -> bool {
+        if self.switch.is_none() && self.factor_target != self.factor {
+            self.configure(1 - self.path, self.factor_target);
+            self.switch = Some(OsSwitch {
+                factor: self.factor_target,
+                warmup: self.warmup_len,
+                mix: 0.0,
+            });
+        }
+        let Some(sw) = &mut self.switch else {
+            return false;
+        };
+        for m in &mut self.switch_mix[..n] {
+            if sw.warmup > 0 {
+                sw.warmup -= 1;
+            } else {
+                sw.mix = (sw.mix + self.gate_step).min(1.0);
+            }
+            *m = sw.mix as f32;
+        }
+        true
     }
 
     /// The sample rate this instance was built for.
@@ -942,16 +1054,16 @@ impl DetailClipper {
 
     /// Sets the effective oversampling factor (1, 2, 4, 8 or 16; see
     /// [`Oversampling::effective_factor`](crate::Oversampling::effective_factor)). Other
-    /// values round down to a power of two. A change fades the clip error out over
-    /// [`FADE_MS`], restarts the oversampled path at the new factor, waits until its start-up
-    /// transient has passed and fades the error back in; the dry path is never interrupted.
+    /// values round down to a power of two. A change runs the old and the new factor side by
+    /// side until the new path's start-up transient has passed, then crossfades their errors
+    /// over [`FADE_MS`], so the signal stays clipped throughout (#42). A further change waits
+    /// for the running one.
     /// Right after [`DetailClipper::new`] or [`DetailClipper::reset`] the factor applies at
     /// once. Latency does not change.
     pub fn set_oversampling(&mut self, factor: u32) {
         self.factor_target = 1u32 << factor.clamp(1, 1 << MAX_FACTOR_LOG2).ilog2();
-        if self.fresh && self.factor_target != self.factor {
-            self.factor = self.factor_target;
-            self.configure();
+        if self.fresh {
+            self.apply_factor();
         }
     }
 
@@ -962,8 +1074,8 @@ impl DetailClipper {
         self.trim_on = enabled;
     }
 
-    /// The effective oversampling factor in use (a requested change takes effect after the
-    /// fade-out).
+    /// The effective oversampling factor in use (a requested change takes effect at the end
+    /// of the crossfade).
     pub fn oversampling(&self) -> u32 {
         self.factor
     }
@@ -987,10 +1099,7 @@ impl DetailClipper {
         if self.fade.take().is_some() {
             self.cur = 1 - self.cur;
         }
-        if self.factor_target != self.factor {
-            self.factor = self.factor_target;
-            self.configure();
-        }
+        self.apply_factor();
         self.fresh = true;
         self.warmup = 0;
         self.gr_db = 0.0;
@@ -1004,8 +1113,8 @@ impl DetailClipper {
         self.gr_db
     }
 
-    /// Whether the clipper is on and its output is fully clipped: no start-up, fade or
-    /// oversampling switch in progress.
+    /// Whether the clipper is on and its output is fully clipped: no start-up or fade in
+    /// progress. (An oversampling switch keeps the output clipped.)
     pub(crate) fn is_settled(&self) -> bool {
         self.params.on && self.gate >= 1.0 && self.warmup == 0
     }
@@ -1031,7 +1140,7 @@ impl DetailClipper {
         self.gr_db = 20.0 * max_ratio.log10();
     }
 
-    /// Advances the on/off and reconfiguration gate over `n` samples into `self.weights`.
+    /// Advances the on/off gate over `n` samples into `self.weights`.
     fn advance_gate(&mut self, n: usize) {
         let on = self.params.on;
         if self.fresh {
@@ -1041,15 +1150,10 @@ impl DetailClipper {
             self.running = on;
             self.warmup = 0;
         }
-        if self.factor_target != self.factor && self.gate == 0.0 {
-            self.factor = self.factor_target;
-            self.configure();
-            if self.running {
-                self.warmup = self.warmup_len;
-            }
+        if !self.running {
+            self.apply_factor();
         }
-        let gate_on = on && self.factor_target == self.factor;
-        if gate_on && !self.running {
+        if on && !self.running {
             // Turning on: the oversampled path restarts from silence; its output is muted
             // until the start-up transient has passed, then the error fades in.
             for ch in &mut self.channels {
@@ -1061,7 +1165,7 @@ impl DetailClipper {
         for w in &mut self.weights[..n] {
             if self.warmup > 0 {
                 self.warmup -= 1;
-            } else if gate_on {
+            } else if on {
                 self.gate = (self.gate + self.gate_step).min(1.0);
             } else {
                 self.gate = (self.gate - self.gate_step).max(0.0);
@@ -1079,6 +1183,7 @@ impl DetailClipper {
         // Still live while any sample of the chunk carries error (the gate may have reached 0
         // inside it) or while warming up.
         let on = self.running || self.weights[..n].iter().any(|&w| w > 0.0);
+        let switching = on && self.advance_switch(n);
         self.start_pending_fade();
         let dc = DcBlock {
             a: self.dc_a,
@@ -1096,13 +1201,19 @@ impl DetailClipper {
         }
         self.fresh = false;
 
-        let os_len = (n * self.factor as usize) as f64;
-        let step = 1.0 / (SHAPE_FADE_MS * 1e-3 * f64::from(self.sample_rate) * self.factor as f64);
-        let fade = Fade {
+        let step = 1.0 / (SHAPE_FADE_MS * 1e-3 * f64::from(self.sample_rate));
+        let fade = |factor: u32| Fade {
             cur: &self.tables[self.cur],
-            next: self.fade.map(|pos| (&self.tables[1 - self.cur], pos, step)),
+            next: self
+                .fade
+                .map(|pos| (&self.tables[1 - self.cur], pos, step / f64::from(factor))),
             cur_slot: self.cur,
         };
+        let run = (self.path, self.factor, fade(self.factor));
+        let next = self
+            .switch
+            .filter(|_| switching)
+            .map(|sw| (1 - self.path, sw.factor, fade(sw.factor)));
         let target = self.derived.trim_target;
         let half = 0.5 * self.derived.t as f32;
         let mut max_ratio: f32 = 1.0;
@@ -1121,9 +1232,9 @@ impl DetailClipper {
             if on {
                 ch.process(
                     x,
-                    self.factor,
+                    run,
+                    next.map(|run| (run, &self.switch_mix[..n])),
                     &self.derived,
-                    fade,
                     dc,
                     &self.ride_table,
                     weights,
@@ -1141,13 +1252,18 @@ impl DetailClipper {
             }
         }
         if let Some(pos) = self.fade {
-            let pos = pos + os_len * step;
+            let pos = pos + n as f64 * step;
             if pos >= 1.0 {
                 self.fade = None;
                 self.cur = 1 - self.cur;
             } else {
                 self.fade = Some(pos);
             }
+        }
+        if let Some(sw) = self.switch.filter(|sw| sw.mix >= 1.0) {
+            self.factor = sw.factor;
+            self.path = 1 - self.path;
+            self.switch = None;
         }
         max_ratio
     }

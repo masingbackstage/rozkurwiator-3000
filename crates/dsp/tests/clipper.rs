@@ -839,6 +839,49 @@ fn latency_is_constant() {
     }
 }
 
+/// Oversampling changes at any moment, also during a running switch or with the module being
+/// toggled: the output stays at or below T while the clipper is on, and the last requested
+/// factor ends up in use (#42).
+#[test]
+fn oversampling_switches_stay_clipped() {
+    for fs in [44_100.0f32, 48_000.0, 96_000.0] {
+        let mut c = DetailClipper::new(fs, 128);
+        let p = params(75.0, 60.0, 0.0);
+        let t = db_to_lin(p.ceiling_db);
+        c.set_params(&p);
+        c.set_oversampling(8);
+        let x = to_f32(&sine(f64::from(fs), 97.0, 8.0, 3 * fs as usize));
+        let (mut l, mut r) = (x.clone(), x);
+        let blocks = l.len() / 128;
+        for (i, (a, b)) in l.chunks_mut(128).zip(r.chunks_mut(128)).enumerate() {
+            if i < blocks / 2 {
+                // Every 1 to 7 blocks, mostly before the last switch is done.
+                if i % (1 + i / 64 % 7) == 0 {
+                    c.set_oversampling([4, 16, 1, 2, 8][i % 5]);
+                }
+            } else {
+                c.set_oversampling(2);
+            }
+            c.process(a, b);
+            assert!(peak(a) <= t, "{fs} Hz, block {i}: {}", peak(a) / t);
+        }
+        assert_eq!(c.oversampling(), 2);
+        // A switch while the module fades out and in again.
+        let tail = to_f32(&sine(f64::from(fs), 97.0, 8.0, fs as usize));
+        let (mut l, mut r) = (tail.clone(), tail);
+        for (i, (a, b)) in l.chunks_mut(128).zip(r.chunks_mut(128)).enumerate() {
+            c.set_params(&ClipperParams {
+                on: !(4..6).contains(&i) && !(20..40).contains(&i),
+                ..p
+            });
+            c.set_oversampling(if (3..21).contains(&i) { 8 } else { 4 });
+            c.process(a, b);
+            assert!(i < 60 || peak(a) <= t);
+        }
+        assert_eq!(c.oversampling(), 4);
+    }
+}
+
 #[test]
 fn transfer_curve() {
     let p = params(100.0, 100.0, 0.0);

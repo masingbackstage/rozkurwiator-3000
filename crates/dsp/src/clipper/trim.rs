@@ -28,10 +28,11 @@
 //! other polarity past it, the gain takes out the rest. Because `P±` and `E±` bound the signal
 //! at every sample they cover, the sample peak never exceeds the target. Between samples the
 //! shift and gain move, so the 4x reading can exceed the target by an amount that grows with
-//! the size of the correction: at most 0.03 dB measured at 1x–16x (`tests/clipper.rs`).
+//! the size of the correction, on top of the [`INTERP_TOLERANCE_DB`] it leaves alone: at most
+//! 0.034 dB together, measured at 1x–16x (`tests/clipper.rs`).
 //!
-//! Anything at or below the target everywhere in the window passes unchanged (`s = 0`,
-//! `g = 1` exactly).
+//! Anything at or below the target everywhere in the window (between samples: up to
+//! [`INTERP_TOLERANCE_DB`] above it) passes unchanged (`s = 0`, `g = 1` exactly).
 //!
 //! On steady high tones the gain follows the detector's reading, which beats slowly against
 //! the sample grid, so it adds small sidebands (-38 dB re the tone on a clipped 12 kHz sine,
@@ -43,6 +44,15 @@ use crate::true_peak::{BS1770_PHASES, TruePeakDetector};
 
 /// Lookahead (and ramp length) of the correction, ms.
 pub const TRIM_MS: f64 = 0.5;
+
+/// Interpolated values may pass the target by this much before the trim acts, dB; sample peaks
+/// may not. The BS.1770 filter's phases have DC gains up to 1.0019, so a clean flat top at the
+/// target reads up to +0.018 dB. Correcting that put a small bump on every flat top, placed on
+/// the sample grid instead of the signal's own period: inharmonic products at -95 dB on a bass
+/// note at Push +24 dB that no oversampling factor could lower (#20). The limiter takes these
+/// 0.02 dB with a steady gain instead. The tolerance closes between this and twice this much
+/// overshoot: a larger one is corrected in full.
+pub const INTERP_TOLERANCE_DB: f64 = 0.025;
 
 /// Samples per internal pass of [`Trim::process_block`].
 const TRIM_CHUNK: usize = 64;
@@ -68,6 +78,8 @@ pub struct Trim {
     /// Smallest and largest DC gain over the detector's phases (and the sample itself).
     dc_min: f64,
     dc_max: f64,
+    /// [`INTERP_TOLERANCE_DB`] as a fraction of the target.
+    tolerance: f32,
 }
 
 impl Trim {
@@ -91,6 +103,7 @@ impl Trim {
         Self {
             dc_min,
             dc_max,
+            tolerance: (10f64.powf(INTERP_TOLERANCE_DB / 20.0) - 1.0) as f32,
             detector,
             excess: [env(), env()],
             peak: [env(), env()],
@@ -152,6 +165,7 @@ impl Trim {
     fn process_chunk(&mut self, x: &mut [f32], target: f32, weights: &[f32], active: bool) {
         let m = x.len();
         let t = f64::from(target);
+        let tolerance = target * self.tolerance;
         let len = self.ring.len();
         let past = |ring: &[f32], pos: usize, age: usize| {
             let i = pos + len - age;
@@ -176,7 +190,16 @@ impl Trim {
             // zero, and once the shift lifts the other side that crossing becomes the peak.
             let a = tp_s[k];
             let b = past(&self.ring, self.pos, self.det_latency + 1);
-            let (mut pp, mut pn) = (tp_hi[k].max(a), tp_lo[k].max(-a));
+            let forgive = |v: f32| {
+                let over = v - target;
+                if over <= 0.0 || over >= 2.0 * tolerance {
+                    v
+                } else {
+                    target + 2.0 * (over - tolerance).max(0.0)
+                }
+            };
+            let (hi, lo) = (forgive(tp_hi[k]), forgive(tp_lo[k]));
+            let (mut pp, mut pn) = (hi.max(a), lo.max(-a));
             // Across a sign change the peak counts for both sides. That is not needed for the
             // bound, but the gain it brings covers the shift's variation under the
             // interpolator's side lobes (without it, 48 kHz 8x/16x read 0.036 dB instead of

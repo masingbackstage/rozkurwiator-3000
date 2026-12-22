@@ -1823,6 +1823,70 @@ mod tests {
         }
     }
 
+    /// Switching OS runs the old and the new factor side by side (#42): the clipper never lets
+    /// the unclipped signal through, so the limiter's gain stays where it was, and the output
+    /// has no click. Forward and back, saturation off and at its default.
+    #[test]
+    fn oversampling_switch_does_not_dip() {
+        use crate::params::Oversampling::{X1, X2, X4, X8};
+        let fs = 48_000.0;
+        const BLOCK: usize = 64;
+        for push_db in [14.0, 24.0] {
+            for sat_amount in [0.0, EngineParams::default().sat_amount] {
+                for (a, b) in [(X8, X4), (X8, X1), (X4, X2), (X2, X8), (X1, X4)] {
+                    let p = |oversampling| EngineParams {
+                        push_db,
+                        sat_amount,
+                        oversampling,
+                        ..quiet_params()
+                    };
+                    let mut e = Engine::new();
+                    e.prepare(fs, BLOCK, false);
+                    let x: Vec<f32> = (0..4 * 48_000)
+                        .map(|i| (std::f64::consts::TAU * 200.0 * i as f64 / 48e3).sin() as f32)
+                        .collect();
+                    // Second 1 is the steady state at `a`, 2 starts with the switch to `b`, 3
+                    // with the switch back.
+                    let mut gr = [(f32::MAX, 0.0f32); 4];
+                    let mut kink = [0.0f32; 4];
+                    let mut rms = [(f64::MAX, 0.0f64); 4];
+                    let mut out = Vec::new();
+                    for (i, c) in x.chunks(BLOCK).enumerate() {
+                        let sec = i * BLOCK / 48_000;
+                        out.extend(run(&mut e, c, &p(if sec == 2 { b } else { a })));
+                        let g = e.meter().lim_gr_db;
+                        gr[sec] = (gr[sec].0.min(g), gr[sec].1.max(g));
+                        assert_eq!(e.meter().clamp_count, 0);
+                    }
+                    for sec in 1..4 {
+                        let y = &out[sec * 48_000..(sec + 1) * 48_000];
+                        for w in y.array_windows::<4>() {
+                            let d = w[3] - 3.0 * w[2] + 3.0 * w[1] - w[0];
+                            kink[sec] = kink[sec].max(d.abs());
+                        }
+                        for w in y.as_chunks::<240>().0 {
+                            let ms = w.iter().map(|&v| f64::from(v).powi(2)).sum::<f64>() / 240.0;
+                            let db = 10.0 * ms.log10();
+                            rms[sec] = (rms[sec].0.min(db), rms[sec].1.max(db));
+                        }
+                    }
+                    println!(
+                        "Push {push_db} sat {sat_amount} {a:?}->{b:?}->{a:?}: GR {:.3?} RMS {:.3?} kink {:.4?}",
+                        &gr[1..],
+                        &rms[1..],
+                        &kink[1..]
+                    );
+                    for sec in [2, 3] {
+                        assert!(gr[sec].1 < gr[1].1 + 0.1, "{gr:?}");
+                        assert!(gr[sec].0 > gr[1].0 - 0.1, "{gr:?}");
+                        assert!(rms[sec].0 > rms[1].0 - 0.1, "{rms:?}");
+                        assert!(kink[sec] < 1.1 * kink[1].max(kink[2]), "{kink:?}");
+                    }
+                }
+            }
+        }
+    }
+
     /// COMPARE pressed right after playback starts: the match is not frozen on the first
     /// 100 ms block. It follows the live estimate (never boosting) until 3 s of gated audio
     /// have been measured, then freezes and holds.

@@ -55,6 +55,36 @@ fn thd_db(x: &[f32], cycles: usize) -> f64 {
     10.0 * (harm / fund).log10()
 }
 
+/// Flat tops 1 dB over the target that sag by 0.02 dB and peak 0.001 dB differently every time
+/// (clipped bass on the sample grid, #20): the gain stays put. Once they are over it releases
+/// all the way back to exactly 1.
+#[test]
+fn ripple_hold_keeps_the_gain_still() {
+    let n = 48_000;
+    let top = db_to_lin_f64(1.0);
+    let x: Vec<f32> = (0..3 * n)
+        .map(|i| {
+            let (half, at) = (i / 254, i % 254);
+            let sag = if at < 8 { 0.0 } else { -0.02 };
+            let jitter = -0.001 * (half % 3) as f64;
+            let sign = if half % 2 == 0 { 1.0 } else { -1.0 };
+            let level = if i < n { top } else { 0.5 };
+            (sign * level * db_to_lin_f64(sag + jitter)) as f32
+        })
+        .collect();
+    for auto_release in [true, false] {
+        let p = params(|p| p.auto_release = auto_release);
+        let (_, gain) = limit_with_probe(48_000.0, &p, &x);
+        let steady = &gain[n / 4..n - 480];
+        let lo = steady.iter().fold(f32::MAX, |m, &g| m.min(g));
+        let hi = steady.iter().fold(0.0f32, |m, &g| m.max(g));
+        let ripple = db(f64::from(hi / lo));
+        println!("auto {auto_release}: ripple {ripple:.6} dB");
+        assert!(ripple < 1e-5, "{ripple} dB");
+        assert_eq!(gain.last(), Some(&1.0));
+    }
+}
+
 /// 30/40/60 Hz sines driven 1–3 dB into the limiter: bass THD with and without LF hold.
 #[test]
 fn lf_hold_keeps_bass_clean() {
