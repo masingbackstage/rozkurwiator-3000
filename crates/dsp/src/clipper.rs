@@ -1004,6 +1004,18 @@ impl DetailClipper {
         self.gr_db
     }
 
+    /// Whether the clipper is on and its output is fully clipped: no start-up, fade or
+    /// oversampling switch in progress.
+    pub(crate) fn is_settled(&self) -> bool {
+        self.params.on && self.gate >= 1.0 && self.warmup == 0
+    }
+
+    /// The input of the last [`DetailClipper::process`] call, delayed to line up with its
+    /// output. Only for calls of at most `max_block` frames.
+    pub(crate) fn aligned_input(&self) -> [&[f32]; 2] {
+        [&self.meter_buf[0], &self.meter_buf[1]]
+    }
+
     /// Clips and trims a stereo block in place. The output is delayed by
     /// [`DetailClipper::latency_samples`].
     pub fn process(&mut self, left: &mut [f32], right: &mut [f32]) {

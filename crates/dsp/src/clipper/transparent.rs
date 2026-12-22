@@ -23,9 +23,12 @@
 //! so the sides get steep and the tops stay rounded: closer to a clipper, denser and louder.
 //!
 //! The stage works at the base rate and
-//! fits inside the detail clipper's latency `L`, which does not change. While it runs, the
-//! detail clipper is off and only delays; both cross over in [`FADE_MS`](super::FADE_MS). What
-//! an inter-sample peak leaves above `T` is up to the limiter and TP safety.
+//! fits inside the detail clipper's latency `L`, which does not change. While it runs alone,
+//! the detail clipper is off and only delays. Switching modes runs both side by side and mixes
+//! their finished outputs over [`FADE_MS`](super::FADE_MS), each at `T` or below, so the limiter
+//! never sees the unclipped signal in between; the engine keeps the outgoing stage running until
+//! the incoming one is ready. What an inter-sample peak leaves above `T` is up to the limiter
+//! and TP safety.
 
 use super::FADE_MS;
 use super::envelope::HoldBox;
@@ -63,7 +66,7 @@ fn speed_share(speed: f32) -> f64 {
 }
 
 /// The gain ride. [`TransparentClip::gains`] looks at the input, [`TransparentClip::apply`]
-/// turns down the same block after the clipper's delay.
+/// turns down the same block of the delayed input and mixes it with the detail clipper's output.
 #[derive(Debug, Clone)]
 pub struct TransparentClip {
     sample_rate: f64,
@@ -79,7 +82,8 @@ pub struct TransparentClip {
     mix_target: f64,
     mix_coef: f64,
     gain: Vec<f32>,
-    /// Weight of the ride, `0..=1` (fade between the modes).
+    weights: Vec<f32>,
+    /// Weight of the ride against the detail clipper, `0..=1` (fade between the modes).
     weight: f32,
     weight_step: f32,
     on: bool,
@@ -116,6 +120,7 @@ impl TransparentClip {
             mix_target: 0.0,
             mix_coef: 1.0 - (-1.0 / (SMOOTH_MS * 1e-3 * fs)).exp(),
             gain: vec![1.0; max_block.max(1)],
+            weights: vec![0.0; max_block.max(1)],
             weight: 0.0,
             weight_step: (1.0 / (FADE_MS * 1e-3 * fs)) as f32,
             on: false,
@@ -135,6 +140,12 @@ impl TransparentClip {
             self.mix_target = speed_share(speed);
             self.decay = (-1.0 / (release_ms(speed) * 1e-3 * self.sample_rate)).exp();
         }
+    }
+
+    /// Weight of the ride after the last block: 0 when only the detail clipper is heard, 1 when
+    /// only the ride is.
+    pub fn weight(&self) -> f32 {
+        self.weight
     }
 
     /// Clears the state; the next setting applies without a fade. Real-time safe.
@@ -182,7 +193,10 @@ impl TransparentClip {
             self.env[0].process_block(&level[..len], &mut slow[..len]);
             self.env[1].process_block(&level[..len], &mut fast[..len]);
             let env = slow.iter().zip(&fast);
-            for (g, (&slow, &fast)) in self.gain[start..start + len].iter_mut().zip(env) {
+            let out = self.gain[start..start + len]
+                .iter_mut()
+                .zip(&mut self.weights[start..start + len]);
+            for ((g, w), (&slow, &fast)) in out.zip(env) {
                 let slow = f64::from(self.align[0].process(slow as f32));
                 let fast = f64::from(self.align[1].process(fast as f32));
                 let d = self.mix_target - self.mix;
@@ -191,32 +205,36 @@ impl TransparentClip {
                 } else {
                     self.mix + self.mix_coef * d
                 };
-                let ride = (1.0 / (slow + self.mix * (fast - slow))) as f32;
+                *g = (1.0 / (slow + self.mix * (fast - slow))) as f32;
                 self.weight = if self.weight < target {
                     (self.weight + self.weight_step).min(target)
                 } else {
                     (self.weight - self.weight_step).max(target)
                 };
-                *g = if self.weight == 1.0 {
-                    ride
-                } else {
-                    1.0 + self.weight * (ride - 1.0)
-                };
+                *w = self.weight;
             }
             start += len;
         }
     }
 
-    /// Applies the gains of the last [`TransparentClip::gains`] call to the delayed block.
-    /// Returns the largest gain reduction, dB, positive.
-    pub fn apply(&self, left: &mut [f32], right: &mut [f32]) -> f32 {
+    /// Mixes the ride into the detail clipper's output `left`, `right`. `dry` is the clipper's
+    /// input delayed by its latency; the gains are those of the last
+    /// [`TransparentClip::gains`] call. Returns the ride's largest gain reduction, dB, positive.
+    pub fn apply(&self, left: &mut [f32], right: &mut [f32], dry: [&[f32]; 2]) -> f32 {
         let mut lowest = 1.0f32;
-        for ((l, r), &g) in left.iter_mut().zip(right.iter_mut()).zip(&self.gain) {
-            if g != 1.0 {
-                *l *= g;
-                *r *= g;
-                lowest = lowest.min(g);
+        for (i, (l, r)) in left.iter_mut().zip(right.iter_mut()).enumerate() {
+            let (g, w) = (self.gain[i], self.weights[i]);
+            if w == 0.0 {
+                continue;
             }
+            let (ride_l, ride_r) = (dry[0][i] * g, dry[1][i] * g);
+            if w == 1.0 {
+                (*l, *r) = (ride_l, ride_r);
+            } else {
+                *l += w * (ride_l - *l);
+                *r += w * (ride_r - *r);
+            }
+            lowest = lowest.min(g);
         }
         -20.0 * lowest.max(1e-6).log10()
     }
@@ -244,7 +262,8 @@ mod tests {
             .zip(right.chunks_mut(256))
         {
             t.gains(i, i, 1.0);
-            t.apply(l, r);
+            let dry = l.to_vec();
+            t.apply(l, r, [&dry, &dry]);
         }
         assert_eq!(delayed, right);
         delayed.split_off(LATENCY)
@@ -305,17 +324,17 @@ mod tests {
         let mut t = TransparentClip::new(FS, 256, LATENCY);
         t.set_params(false, 50.0);
         t.gains(&x[..256], &x[..256], 1.0);
-        assert!(t.gain.iter().all(|&g| g == 1.0));
+        assert_eq!(t.weight(), 0.0);
         t.set_params(true, 50.0);
-        let mut last = 1.0f32;
+        let mut last = 0.0f32;
         for c in x[256..].as_chunks::<256>().0 {
             t.gains(c, c, 1.0);
-            for &g in &t.gain {
-                assert!((g - last).abs() < 0.03, "{last} -> {g}");
-                last = g;
+            for &w in &t.weights {
+                assert!((w - last).abs() < 0.003, "{last} -> {w}");
+                last = w;
             }
         }
-        assert!(last < 0.5);
+        assert_eq!(last, 1.0);
     }
 
     #[test]

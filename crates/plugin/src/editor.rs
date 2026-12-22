@@ -308,6 +308,12 @@ impl NiceEguiApp for EditorApp {
     }
 
     fn editor_closed(&mut self) {
+        if let Some(gui) = &self.gui {
+            self.ui.end_drag(&mut PluginHost {
+                params: &self.params,
+                setter: gui.param_setter(),
+            });
+        }
         self.ui.closed();
     }
 }
