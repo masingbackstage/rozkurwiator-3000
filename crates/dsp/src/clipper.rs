@@ -51,7 +51,7 @@
 //! BS.1770 4x true-peak detector, with a gain fallback, removes the overshoot (Gibbs ripple,
 //! and the `¼·Δ²x` above) that the decimation filter leaves. Target: [`TRIM_MARGIN_DB`]
 //! below `T`. Sample peaks never exceed it; the 4x true peak stays within 0.03 dB of it at
-//! 2x–16x and 0.25 dB at 1x.
+//! every oversampling factor, 1x included.
 //!
 //! # Latency
 //!

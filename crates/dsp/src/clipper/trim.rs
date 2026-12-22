@@ -2,10 +2,11 @@
 //! leaves behind (PLAN.md §3).
 //!
 //! A BS.1770 4x [`TruePeakDetector`] reports, for each inter-sample interval, the largest
-//! magnitude of the reconstructed signal. The value goes to the positive side when both of
-//! the interval's samples are `≥ 0`, to the negative side when both are `≤ 0`, and to both
-//! across a sign change (the detector gives no sign). A sample's own value always counts for
-//! its own side. Four hold + box envelopes ([`TRIM_MS`] lookahead) follow, per side, the
+//! value of the reconstructed signal on each side: positive peaks go to the positive side,
+//! negative ones to the negative side, whatever the signs of the interval's two samples (the
+//! reconstruction can cross zero between samples of one sign). Across a sign change the
+//! larger of the two counts for both sides. A sample's own value always counts for its own
+//! side. Four hold + box envelopes ([`TRIM_MS`] lookahead) follow, per side, the
 //! excess over the target `E±` and the peak magnitude `P±`. Their plateau spans the two
 //! intervals that touch the output sample plus one more on each side, so the correction is
 //! flat across the interpolator's main lobe. With the signal delayed by the detector latency
@@ -27,8 +28,7 @@
 //! other polarity past it, the gain takes out the rest. Because `P±` and `E±` bound the signal
 //! at every sample they cover, the sample peak never exceeds the target. Between samples the
 //! shift and gain move, so the 4x reading can exceed the target by an amount that grows with
-//! the size of the correction: at most 0.03 dB measured at 2x–16x and 0.25 dB at 1x, where
-//! the clipper leaves large overshoots on transients (`tests/clipper.rs`).
+//! the size of the correction: at most 0.03 dB measured at 1x–16x (`tests/clipper.rs`).
 //!
 //! Anything at or below the target everywhere in the window passes unchanged (`s = 0`,
 //! `g = 1` exactly).
@@ -160,32 +160,32 @@ impl Trim {
         // Envelope inputs: excess over the target and peak, per side; and the delayed input.
         let mut env_in = [[0.0f64; TRIM_CHUNK]; 4];
         let mut delayed = [0.0f32; TRIM_CHUNK];
-        let (mut tp_s, mut tp_i) = ([0.0f32; TRIM_CHUNK], [0.0f32; TRIM_CHUNK]);
+        let mut tp = [[0.0f32; TRIM_CHUNK]; 3];
+        let [tp_s, tp_hi, tp_lo] = &mut tp;
         self.detector
-            .process_block_split(x, &mut tp_s[..m], &mut tp_i[..m]);
+            .process_block_signed(x, &mut tp_s[..m], &mut tp_hi[..m], &mut tp_lo[..m]);
         for (k, &xk) in x.iter().enumerate() {
             self.pos += 1;
             if self.pos == len {
                 self.pos = 0;
             }
             self.ring[self.pos] = xk;
-            let tp = f64::from(tp_s[k].max(tp_i[k]));
-            // The detector's value covers the interval (n − lat − 1, n − lat].
-            let a = f64::from(past(&self.ring, self.pos, self.det_latency));
-            let b = f64::from(past(&self.ring, self.pos, self.det_latency + 1));
-            // The detector reports magnitudes only. An interval between samples of one sign
-            // peaks with that sign; across a sign change the peak may have either sign, so it
-            // counts for both sides (the gain then takes it out).
-            let (mut pp, mut pn) = if a >= 0.0 && b >= 0.0 {
-                (tp, 0.0)
-            } else if a <= 0.0 && b <= 0.0 {
-                (0.0, tp)
-            } else {
-                (tp, tp)
-            };
-            // A sample's own value always goes by its sign.
-            pp = pp.max(a);
-            pn = pn.max(-a);
+            // The detector's values cover the interval (n − lat − 1, n − lat]: the sample
+            // `x[n − lat]` and the largest interpolated value of each sign. Samples of one sign
+            // do not make the interval one-signed: between them the reconstruction can cross
+            // zero, and once the shift lifts the other side that crossing becomes the peak.
+            let a = tp_s[k];
+            let b = past(&self.ring, self.pos, self.det_latency + 1);
+            let (mut pp, mut pn) = (tp_hi[k].max(a), tp_lo[k].max(-a));
+            // Across a sign change the peak counts for both sides. That is not needed for the
+            // bound, but the gain it brings covers the shift's variation under the
+            // interpolator's side lobes (without it, 48 kHz 8x/16x read 0.036 dB instead of
+            // 0.017 dB over T on the full matrix in `tests/clipper.rs`).
+            if a * b < 0.0 {
+                pp = pp.max(pn);
+                pn = pp;
+            }
+            let (pp, pn) = (f64::from(pp), f64::from(pn));
             // A shift `s` moves a detector phase by `G·s`, with `G` its DC gain (0.973 to 1.002
             // for the BS.1770 filter). Excess is scaled by `1/G_min` so every phase comes down
             // by at least the excess.

@@ -4,9 +4,10 @@
 //! seconds. The full matrices are `#[ignore]`d; run them with
 //! `cargo test --release -p rozkurwiator-dsp --test clipper -- --ignored --nocapture`.
 
+use std::f32::consts::PI;
 use std::f64::consts::{FRAC_PI_2, FRAC_PI_4, TAU};
 
-use rozkurwiator_dsp::clipper::{ClipperParams, DetailClipper, ShapeTables, transfer};
+use rozkurwiator_dsp::clipper::{ClipperParams, DetailClipper, ShapeTables, Trim, transfer};
 use rozkurwiator_dsp::oversampling::{MAX_FACTOR_LOG2, Oversampler, RateFamily, latency_samples};
 use rozkurwiator_dsp::true_peak::TruePeakDetector;
 use rozkurwiator_dsp::util::{db_to_lin, lin_to_db};
@@ -467,12 +468,8 @@ fn ceiling_case(fs: f32, factor: u32, p: &ClipperParams, drives: &[f32], secs: f
 
 /// Allowed 4x true peak over T after the trim, dB. The trim's shift and gain move between
 /// samples, so the detector reads slightly more than it predicted; the error grows with the
-/// size of the correction. At 1x the clipper leaves much larger overshoots on transients
-/// (the residual-form ADAA passes `¼·Δ²b`), hence the looser bound there. The limiter after
-/// the trim (M4) owns the final true-peak ceiling.
-fn tp_tolerance_db(factor: u32) -> f32 {
-    if factor == 1 { 0.3 } else { 0.05 }
-}
+/// size of the correction. The limiter after the trim (M4) owns the final true-peak ceiling.
+const TP_TOLERANCE_DB: f32 = 0.05;
 
 #[test]
 fn ceiling_holds() {
@@ -487,7 +484,7 @@ fn ceiling_holds() {
             let p = params(shape, detail, symmetry);
             let (sp, tp) = ceiling_case(48_000.0, factor, &p, &[0.0, 12.0], 0.3);
             println!("ceiling {factor}x {shape}/{detail}/{symmetry}: SP {sp:+.4} TP {tp:+.4} dB");
-            worst = worst.max(tp - tp_tolerance_db(factor));
+            worst = worst.max(tp - TP_TOLERANCE_DB);
         }
     }
     assert!(worst <= 0.0, "true peak {worst:+.4} dB over the tolerance");
@@ -511,10 +508,47 @@ fn ceiling_holds_full_matrix() {
                 }
             }
             println!("ceiling {fs} Hz {factor}x: worst SP {wsp:+.4} dB, TP {wtp:+.4} dB re T");
-            worst = worst.max(wtp - tp_tolerance_db(factor));
+            worst = worst.max(wtp - TP_TOLERANCE_DB);
         }
     }
     assert!(worst <= 0.0, "true peak {worst:+.4} dB over the tolerance");
+}
+
+/// Two samples raised out of a deep negative overshoot: every sample stays negative, but the
+/// reconstruction between the two raised ones crosses zero. Once the trim lifts the overshoot
+/// to −T that hidden crossing becomes a positive peak, which a magnitude-only detector cannot
+/// see (the trim read +0.69 to +2.9 dB here; on the full matrix the drum loop at 1x read
+/// +0.48 dB at 44.1 kHz).
+#[test]
+fn trim_sees_zero_crossings_between_same_sign_samples() {
+    let fs = 44_100.0f32;
+    let t = db_to_lin(CEILING_DB);
+    let mut worst = f32::NEG_INFINITY;
+    for (level, raised) in [(1.6f32, -0.05f32), (1.9, -0.3), (1.9, -0.05)] {
+        let x: Vec<f32> = (0..600)
+            .map(|i| {
+                if i == 300 || i == 301 {
+                    return raised * t;
+                }
+                // Raised-cosine fades, so the plateau's edges do not overshoot themselves.
+                let w = match i {
+                    0..100 => 0.5 - 0.5 * (PI * i as f32 / 100.0).cos(),
+                    500.. => 0.5 + 0.5 * (PI * (i - 500) as f32 / 100.0).cos(),
+                    _ => 1.0,
+                };
+                -level * t * w
+            })
+            .chain(std::iter::repeat_n(0.0, 64))
+            .collect();
+        let mut y = x.clone();
+        let weights = vec![1.0; y.len()];
+        Trim::new(fs).process_block(&mut y, t, &weights, true);
+        let (sp, tp) = (lin_to_db(peak(&y) / t), lin_to_db(true_peak(&y) / t));
+        println!("plateau {level} raised {raised}: SP {sp:+.4} TP {tp:+.4} dB re T");
+        assert!(sp <= 0.0);
+        worst = worst.max(tp);
+    }
+    assert!(worst <= TP_TOLERANCE_DB, "true peak {worst:+.4} dB over T");
 }
 
 // ---------------------------------------------------------------------------------------------
