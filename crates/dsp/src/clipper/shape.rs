@@ -41,9 +41,14 @@ const FRAC_1_SQRT_2PI: f64 = 0.398_942_280_401_432_7;
 const FRAC_2_SQRT_PI: f64 = std::f64::consts::FRAC_2_SQRT_PI;
 
 /// σ for a SHAPE setting in percent (`0..=100`), by linear interpolation in the measured
-/// table (`tools/clipper/shape_sigma.py`). Values below [`SIGMA_MIN`] return exactly 0.
+/// table (`tools/clipper/shape_sigma.py`). Values below [`SIGMA_MIN`] return exactly 0. NaN
+/// reads as 100 (a hard clip), so a broken value cannot reach the output.
 pub fn sigma_for_shape(shape_pct: f32) -> f64 {
-    let s = f64::from(shape_pct).clamp(0.0, 100.0);
+    let s = if shape_pct.is_nan() {
+        100.0
+    } else {
+        f64::from(shape_pct).clamp(0.0, 100.0)
+    };
     let i = (s.floor() as usize).min(SIGMA_BY_SHAPE.len() - 2);
     let t = s - i as f64;
     let sigma = SIGMA_BY_SHAPE[i] + t * (SIGMA_BY_SHAPE[i + 1] - SIGMA_BY_SHAPE[i]);
@@ -463,6 +468,7 @@ mod tests {
     #[test]
     fn sigma_table_endpoints() {
         assert_eq!(sigma_for_shape(100.0), 0.0);
+        assert_eq!(sigma_for_shape(f32::NAN), 0.0);
         assert!((sigma_for_shape(75.0) - 0.2219).abs() < 1e-3);
         assert!((sigma_for_shape(0.0) - 0.98).abs() < 0.01);
         // Monotone: smoother at lower SHAPE.

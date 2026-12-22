@@ -95,7 +95,11 @@ const HINT_AUTO_FREEZE: Hint = (
 const HINT_SCOPE_ZOOM: Hint = ("ZOOM", "Time shown around the trigger.");
 const HINT_TAB_CURVE: Hint = (
     "CURVE",
-    "Signal path step by step: saturation, then the clipper it feeds. Red marks clip thresholds, blue the ceiling.",
+    "Red is the clipper threshold. BALANCE can put it above the blue ceiling: the limiter brings that part down to the ceiling.",
+);
+const HINT_TAB_CURVE_TRANSPARENT: Hint = (
+    "CURVE",
+    "TRANSPARENT CLIP has no fixed curve: it turns peaks down instead. Red shows only where they are held.",
 );
 const HINT_M_IN: Hint = ("IN", "Input peak level.");
 const HINT_M_OUT: Hint = ("OUT", "Output peak level.");
@@ -205,6 +209,10 @@ impl Draw<'_> {
         self.text(right - w, y, text, size, color);
     }
 }
+
+/// Distance of the outer edges of the ODD and EVEN labels from the knob's centre, px. They
+/// stay inside the knob's 91.75-px cell and clear of the widest value ("100 %").
+const EVEN_ODD_LABELS: f32 = 44.0;
 
 /// Button look.
 #[derive(Debug, Clone, Copy)]
@@ -1152,7 +1160,7 @@ impl EditorUi {
             self.hint = Some((
                 "CLIP THRESHOLD".to_owned(),
                 format!(
-                    "The clipper starts {offset:.1} dB above the ceiling: (100% - BALANCE) of Push, at most {MAX_CLIP_OFFSET_DB:.0} dB. The limiter brings the rest down."
+                    "The clipper starts {offset:.1} dB above the ceiling: (100% - BALANCE) of {MAX_CLIP_OFFSET_DB:.0} dB, or of Push while that is lower. The limiter brings the rest down."
                 ),
             ));
         }
@@ -1164,10 +1172,15 @@ impl EditorUi {
         draw.fill(140.0, 46.0, 788.0, 22.0, theme::EDGE);
         draw.fill(140.0, 46.0, 788.0, 20.0, theme::STRIP);
         let tab_w = 788.0 / 3.0;
+        let curve_hint = if ParamId::is_on(host.normalized(ParamId::ClipMode)) {
+            HINT_TAB_CURVE_TRANSPARENT
+        } else {
+            HINT_TAB_CURVE
+        };
         for (i, (tab, label, hint)) in [
             (Tab::History, "HISTORY", HINT_TAB_HIST),
             (Tab::Scope, "SCOPE", HINT_TAB_SCOPE),
-            (Tab::Curve, "CURVE", HINT_TAB_CURVE),
+            (Tab::Curve, "CURVE", curve_hint),
         ]
         .into_iter()
         .enumerate()
@@ -1549,14 +1562,20 @@ impl EditorUi {
     }
 
     fn modules(&mut self, ui: &Ui, draw: &Draw, host: &mut dyn ParamHost, now: f64) {
-        // Saturation: three medium knobs in 123.67-px cells with a 4-px gap, centred
-        // vertically.
+        // Saturation: four medium knobs in 91.75-px cells with a 4-px gap, centred
+        // vertically. Clipper: three in 123.67-px cells.
         Self::module_header(draw, 10.0, 399.0, "SATURATION");
         let cell = 371.0 / 3.0;
         let col = |x0: f32, i: usize| x0 + i as f32 * (cell + 4.0) + cell / 2.0;
-        for (i, id) in [ParamId::SatAmt, ParamId::SatChar, ParamId::SatMix]
-            .into_iter()
-            .enumerate()
+        let sat_col = |i: usize| 20.0 + i as f32 * (91.75 + 4.0) + 91.75 / 2.0;
+        for (i, id) in [
+            ParamId::SatAmt,
+            ParamId::SatChar,
+            ParamId::SatFreq,
+            ParamId::SatMix,
+        ]
+        .into_iter()
+        .enumerate()
         {
             self.knob(
                 ui,
@@ -1564,12 +1583,17 @@ impl EditorUi {
                 host,
                 id,
                 KnobSize::Medium,
-                col(20.0, i),
+                sat_col(i),
                 534.0,
                 false,
                 now,
             );
         }
+
+        // EVEN/ODD: what its two ends mean, in the value row (#32).
+        let (cx, y) = (sat_col(1), 534.0 + 8.0 + 4.0 + 52.0 + 4.0);
+        draw.text((cx - EVEN_ODD_LABELS).round(), y, "ODD", 8.0, theme::DIM);
+        draw.text_right((cx + EVEN_ODD_LABELS).round(), y, "EVEN", 8.0, theme::DIM);
 
         // Clipper: the mode in the top right corner, below it that mode's knobs (#27).
         let transparent = ParamId::is_on(host.normalized(ParamId::ClipMode));

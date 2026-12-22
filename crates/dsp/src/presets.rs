@@ -2,7 +2,7 @@
 //!
 //! The editor (`crates/ui`) and the CLI share this table. Values are plain, keyed by the stable
 //! parameter IDs of the plugin (`push`, `sat_amt`, ...): dB, %, ms, toggles 0/1, choices by
-//! index (oversampling 1x/2x/4x/8x, dither Off/24-bit/16-bit TPDF/16-bit shaped). Parameters a
+//! index, `sat_freq` in Hz with 0 for OFF (oversampling 1x/2x/4x/8x, dither Off/24-bit/16-bit TPDF/16-bit shaped). Parameters a
 //! preset does not list load at their defaults.
 
 use crate::params::{ClipMode, Compare, DeltaSolo, DitherMode, EngineParams, Oversampling};
@@ -43,7 +43,7 @@ pub const FACTORY: &[FactoryPreset] = &[
             ("push", 17.0),
             ("balance", 100.0),
             ("sat_amt", 45.0),
-            ("sat_char", 40.0),
+            ("sat_char", 90.092),
             ("clip_shape", 90.0),
             ("clip_detail", 85.0),
             ("lim_rel", 60.0),
@@ -54,9 +54,9 @@ pub const FACTORY: &[FactoryPreset] = &[
         target_lufs: -6.0,
         values: &[
             ("push", 10.0),
-            ("balance", 80.0),
+            ("balance", 66.67),
             ("sat_amt", 7.0),
-            ("sat_char", 60.0),
+            ("sat_char", 99.79),
             ("clip_shape", 55.0),
             ("clip_detail", 100.0),
             ("lim_rel", 120.0),
@@ -67,8 +67,9 @@ pub const FACTORY: &[FactoryPreset] = &[
         target_lufs: -5.0,
         values: &[
             ("push", 12.0),
+            ("balance", 86.0),
             ("sat_amt", 60.0),
-            ("sat_char", 80.0),
+            ("sat_char", 98.306),
             ("clip_shape", 50.0),
             ("clip_sym", 30.0),
             ("clip_detail", 90.0),
@@ -82,6 +83,7 @@ pub const FACTORY: &[FactoryPreset] = &[
             ("push", 6.0),
             ("balance", 85.0),
             ("sat_amt", 9.0),
+            ("sat_char", 99.484),
             ("clip_shape", 40.0),
             ("clip_detail", 100.0),
             ("lim_rel", 150.0),
@@ -124,6 +126,7 @@ impl EngineParams {
             "sat_amt" => self.sat_amount = value,
             "sat_char" => self.sat_character = value,
             "sat_mix" => self.sat_mix = value,
+            "sat_freq" => self.sat_freq_hz = value,
             "clip_shape" => self.clip_shape = value,
             "clip_detail" => self.clip_detail = value,
             "clip_sym" => self.clip_symmetry = value,
@@ -165,6 +168,42 @@ impl EngineParams {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every factory preset keeps the clipper offset it had before #29.
+    #[test]
+    fn presets_keep_their_clipper_offset() {
+        let offsets = [0.98, 0.0, 2.0, 0.84, 0.9, 0.0];
+        for (preset, want) in FACTORY.iter().zip(offsets) {
+            let p = preset.params();
+            let offset = crate::params::clip_offset_db(p.push_db, p.balance);
+            assert!((offset - want).abs() < 1e-3, "{}: {offset}", preset.name);
+        }
+    }
+
+    /// Every factory preset keeps the saturation curve it had before #32.
+    #[test]
+    fn presets_keep_their_saturation() {
+        use crate::params::legacy_even_odd;
+        use crate::saturation::SaturationParams;
+        let old = [50.0, 40.0, 60.0, 80.0, 50.0, 50.0];
+        for (preset, old) in FACTORY.iter().zip(old) {
+            let p = SaturationParams::from(&preset.params());
+            let want = SaturationParams {
+                even_odd: legacy_even_odd(p.drive, old),
+                ..p
+            };
+            let (is, was) = (p.curve(), want.curve());
+            let mut peak = 0.0_f64;
+            let mut err = 0.0_f64;
+            for i in -50..=50 {
+                let u = f64::from(i) * 0.1;
+                peak = peak.max(was.h(u).abs());
+                err = err.max((is.h(u) - was.h(u)).abs());
+            }
+            // Below 0.1 dB of what the saturation adds.
+            assert!(err <= 0.01 * peak, "{}: {err} of {peak}", preset.name);
+        }
+    }
 
     #[test]
     fn presets_apply() {

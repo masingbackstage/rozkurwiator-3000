@@ -825,8 +825,11 @@ fn main() {
         Shot {
             name: "curve-driven",
             tab: Tab::Curve,
+            // EVEN/ODD's hint, with the widest value next to its ODD and EVEN labels (#32).
+            hover: Some((162.0, 570.0)),
             params: &[
                 (ParamId::SatAmt, 90.0),
+                (ParamId::SatChar, 100.0),
                 (ParamId::ClipShape, 20.0),
                 (ParamId::ClipSym, 40.0),
             ],
@@ -838,6 +841,14 @@ fn main() {
             tab: Tab::Curve,
             hover: Some((72.0, 580.0)),
             params: &[(ParamId::ClipMode, 1.0), (ParamId::SatAmt, 70.0)],
+            ..Shot::DEFAULT
+        },
+        // The CURVE hint while the transparent clip runs.
+        Shot {
+            name: "curve-transparent",
+            tab: Tab::Curve,
+            hover: Some((795.0, 56.0)),
+            params: &[(ParamId::ClipMode, 1.0), (ParamId::Balance, 0.0)],
             ..Shot::DEFAULT
         },
         Shot {
@@ -858,6 +869,30 @@ fn main() {
             name: "curve-balance-0",
             tab: Tab::Curve,
             params: &[(ParamId::Balance, 0.0)],
+            ..Shot::DEFAULT
+        },
+        // BALANCE 100: the threshold and the ceiling coincide.
+        Shot {
+            name: "curve-balance-100",
+            tab: Tab::Curve,
+            params: &[(ParamId::Balance, 100.0)],
+            ..Shot::DEFAULT
+        },
+        // The lowest ceiling (#37), and the highest threshold the CURVE scale has to hold.
+        Shot {
+            name: "curve-ceiling-low",
+            tab: Tab::Curve,
+            params: &[(ParamId::Ceiling, -3.0)],
+            ..Shot::DEFAULT
+        },
+        Shot {
+            name: "curve-extreme",
+            tab: Tab::Curve,
+            params: &[
+                (ParamId::Ceiling, 0.0),
+                (ParamId::Balance, 0.0),
+                (ParamId::ClipSym, -100.0),
+            ],
             ..Shot::DEFAULT
         },
         Shot {
@@ -910,6 +945,21 @@ fn main() {
         Display {
             window: None,
             pixels_per_point: 1.5,
+        },
+    );
+    // The smallest crisp size: one physical pixel per art pixel.
+    let smallest = Shot {
+        name: "curve-smallest",
+        tab: Tab::Curve,
+        ..Shot::DEFAULT
+    };
+    render(
+        &out,
+        &smallest,
+        15.0,
+        Display {
+            window: Some((550.0, 355.0)),
+            pixels_per_point: 1.0,
         },
     );
 }

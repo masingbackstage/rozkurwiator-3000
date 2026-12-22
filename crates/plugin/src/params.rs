@@ -12,7 +12,10 @@ use nice_plug::prelude::*;
 use std::collections::BTreeMap;
 
 use nice_plug::plugin::ParamValue;
-use rozkurwiator_dsp::params::{DEFAULT_CLIP_SPEED, legacy_drive};
+use rozkurwiator_dsp::params::{
+    DEFAULT_CLIP_SPEED, DEFAULT_EVEN_ODD, SAT_FREQ_OCTAVES, format_sat_freq, legacy_balance,
+    legacy_drive, legacy_even_odd, parse_sat_freq, sat_freq_from_octaves, sat_freq_to_octaves,
+};
 use rozkurwiator_dsp::{
     ClipMode, Compare, DEFAULT_BALANCE, DeltaSolo, DitherMode, EngineParams, LEGACY_BALANCE,
     Oversampling,
@@ -215,6 +218,13 @@ pub const RETIRED_IDS: &[&str] = &[
 /// - `clip_mode` (#27): the detail clipper. States without it also predate the larger DRIVE
 ///   range (#30), so `sat_amt` is rescaled ([`legacy_drive`]) to sound as it did.
 ///
+/// - `sat_freq` (#34): OFF, the whole band is saturated. States without it also predate the
+///   BALANCE scale of #29, so `balance` is converted to the same clipper offset at the saved
+///   `push` ([`legacy_balance`]), and the EVEN/ODD scale of #32, so `sat_char` is converted to
+///   the same curve at the saved drive ([`legacy_even_odd`]).
+///
+/// Every rule adds the ID it looks for, so migrating twice changes nothing.
+///
 /// Retired IDs ([`RETIRED_IDS`]) are removed. The missing-ID rule applies only to a state
 /// that holds parameters at all (`push` exists in every version).
 pub fn migrate_state(params: &mut BTreeMap<String, ParamValue>) {
@@ -236,6 +246,20 @@ pub fn migrate_state(params: &mut BTreeMap<String, ParamValue>) {
             params.insert("clip_speed".to_owned(), ParamValue::F32(DEFAULT_CLIP_SPEED));
             if let Some(ParamValue::F32(drive)) = params.get_mut("sat_amt") {
                 *drive = legacy_drive(*drive);
+            }
+        }
+        if !params.contains_key("sat_freq") {
+            // After the DRIVE conversion above, which it builds on, and before `sat_on` below.
+            if let Some(&ParamValue::F32(drive)) = params.get("sat_amt")
+                && let Some(ParamValue::F32(even_odd)) = params.get_mut("sat_char")
+            {
+                *even_odd = legacy_even_odd(drive, *even_odd);
+            }
+            params.insert("sat_freq".to_owned(), ParamValue::F32(0.0));
+            if let Some(&ParamValue::F32(push)) = params.get("push")
+                && let Some(ParamValue::F32(balance)) = params.get_mut("balance")
+            {
+                *balance = legacy_balance(push, *balance);
             }
         }
     }
@@ -261,7 +285,7 @@ pub struct RkParams {
     /// Output trim after the limiter.
     #[id = "out_trim"]
     pub out_trim: FloatParam,
-    /// BALANCE: the share of Push the clipper takes (100%) versus the limiter (0%).
+    /// BALANCE: how gain reduction is shared between the limiter (0%) and the clipper (100%).
     #[id = "balance"]
     pub balance: FloatParam,
 
@@ -269,12 +293,17 @@ pub struct RkParams {
     /// Saturation drive.
     #[id = "sat_amt"]
     pub sat_amt: FloatParam,
-    /// Even/odd balance.
+    /// EVEN/ODD: 3rd harmonic only at 0%, equal at 50%, 2nd only at 100%.
     #[id = "sat_char"]
     pub sat_char: FloatParam,
     /// Saturation mix.
     #[id = "sat_mix"]
     pub sat_mix: FloatParam,
+    /// FREQ (#34): the saturation works only above it. The host value is in octaves above
+    /// 20 Hz, so that every generic host control is logarithmic too; 0 is OFF. Shown and
+    /// typed in Hz.
+    #[id = "sat_freq"]
+    pub sat_freq: FloatParam,
 
     // Clipper
     /// Detail clipper or transparent clip.
@@ -398,8 +427,22 @@ impl Default for RkParams {
             ),
 
             sat_amt: float("Sat Drive", 30.0, linear(0.0, 100.0), PCT, 0, false),
-            sat_char: float("Sat Even/Odd", 50.0, linear(0.0, 100.0), PCT, 0, false),
+            sat_char: float(
+                "Sat Even/Odd",
+                DEFAULT_EVEN_ODD,
+                linear(0.0, 100.0),
+                PCT,
+                0,
+                false,
+            ),
             sat_mix: float("Sat Mix", 100.0, linear(0.0, 100.0), PCT, 0, false),
+            sat_freq: FloatParam::new("Sat Freq", 0.0, linear(0.0, SAT_FREQ_OCTAVES))
+                .with_value_to_string(Arc::new(|octaves| {
+                    format_sat_freq(sat_freq_from_octaves(octaves))
+                }))
+                .with_string_to_value(Arc::new(|text| {
+                    parse_sat_freq(text).map(sat_freq_to_octaves)
+                })),
 
             clip_mode: EnumParam::new("Clip Mode", ClipModeChoice::Clip),
             clip_shape: float("Clip Shape", 75.0, linear(0.0, 100.0), PCT, 0, false),
@@ -449,6 +492,7 @@ impl RkParams {
             sat_amount: self.sat_amt.value(),
             sat_character: self.sat_char.value(),
             sat_mix: self.sat_mix.value(),
+            sat_freq_hz: sat_freq_from_octaves(self.sat_freq.value()),
             sat_on: true,
             clip_shape: self.clip_shape.value(),
             clip_detail: self.clip_detail.value(),
@@ -486,6 +530,7 @@ mod tests {
         "sat_amt",
         "sat_char",
         "sat_mix",
+        "sat_freq",
         "clip_mode",
         "clip_shape",
         "clip_detail",
@@ -540,6 +585,11 @@ mod tests {
         assert_eq!(s(&p.lim_rel), "80 ms");
         assert_eq!(s(&p.sat_amt), "30%");
         assert_eq!(p.push.string_to_normalized_value("+12 dB"), Some(0.5));
+        assert_eq!(s(&p.sat_freq), "OFF");
+        assert_eq!(p.sat_freq.normalized_value_to_string(0.5, true), "200 Hz");
+        let half = p.sat_freq.string_to_normalized_value("200 Hz").unwrap();
+        assert!((half - 0.5).abs() < 1e-5, "{half}");
+        assert_eq!(p.sat_freq.string_to_normalized_value("off"), Some(0.0));
     }
 
     #[test]

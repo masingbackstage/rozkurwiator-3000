@@ -7,6 +7,10 @@
 //! and convert preset values.
 
 use egui::Color32;
+use rozkurwiator_dsp::params::{
+    SAT_FREQ_MAX_HZ, SAT_FREQ_OCTAVES, SAT_FREQ_OFF, format_sat_freq, sat_freq_from_octaves,
+    sat_freq_to_octaves,
+};
 
 use crate::theme;
 
@@ -21,6 +25,7 @@ pub enum ParamId {
     SatAmt,
     SatChar,
     SatMix,
+    SatFreq,
     ClipMode,
     ClipShape,
     ClipDetail,
@@ -41,7 +46,7 @@ pub enum ParamId {
 }
 
 /// Number of parameters.
-pub const PARAM_COUNT: usize = 24;
+pub const PARAM_COUNT: usize = 25;
 
 /// How a normalized value maps to the plain value of a float parameter.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -50,6 +55,8 @@ pub enum Mapping {
     Linear,
     /// nice-plug's `FloatRange::Skewed`, with the factor chosen so that `center` sits at 0.5.
     SkewedCenter(f32),
+    /// The saturation's FREQ (#34): logarithmic in Hz, with OFF (plain value 0) at the bottom.
+    SatFreq,
 }
 
 /// The kind of control a parameter gets.
@@ -157,7 +164,7 @@ static SPECS: [ParamSpec; PARAM_COUNT] = [
         kind: float(0.0, 100.0, "%", 0, false, false),
         default: rozkurwiator_dsp::params::DEFAULT_BALANCE,
         color: theme::CLIP,
-        hint: "How Push is shared: towards CLIP the clipper takes more (denser, edgier), towards LIM the limiter does (cleaner, may pump). Both work harder as Push rises.",
+        hint: "How gain reduction is shared: the clipper takes more towards CLIP (denser, edgier), the limiter towards LIM (cleaner, may pump). 50% is about even.",
     },
     ParamSpec {
         key: "sat_amt",
@@ -171,9 +178,9 @@ static SPECS: [ParamSpec; PARAM_COUNT] = [
         key: "sat_char",
         label: "EVEN/ODD",
         kind: float(0.0, 100.0, "%", 0, false, false),
-        default: 50.0,
+        default: rozkurwiator_dsp::params::DEFAULT_EVEN_ODD,
         color: theme::SAT,
-        hint: "Harmonic character. Higher is warmer and more tape-like (2nd harmonic), 0% is odd only.",
+        hint: "ODD: only the 3rd harmonic (edgy). 50%: 3rd and 2nd equal. EVEN: only the 2nd (warm). The clipper adds its own odd harmonics; DELTA SOLO SAT plays only what the saturation adds.",
     },
     ParamSpec {
         key: "sat_mix",
@@ -182,6 +189,22 @@ static SPECS: [ParamSpec; PARAM_COUNT] = [
         default: 100.0,
         color: theme::SAT,
         hint: "Dry/wet mix of the saturation.",
+    },
+    ParamSpec {
+        key: "sat_freq",
+        label: "FREQ",
+        kind: Kind::Float {
+            min: SAT_FREQ_OFF,
+            max: SAT_FREQ_MAX_HZ,
+            mapping: Mapping::SatFreq,
+            unit: "Hz",
+            decimals: 0,
+            signed: false,
+            bipolar: false,
+        },
+        default: SAT_FREQ_OFF,
+        color: theme::SAT,
+        hint: "Saturates only what lies above this frequency, so kick and bass stay clean. The dry sound is never filtered. OFF saturates the whole band.",
     },
     ParamSpec {
         key: "clip_mode",
@@ -340,6 +363,7 @@ impl ParamId {
         ParamId::SatAmt,
         ParamId::SatChar,
         ParamId::SatMix,
+        ParamId::SatFreq,
         ParamId::ClipMode,
         ParamId::ClipShape,
         ParamId::ClipDetail,
@@ -415,6 +439,7 @@ impl ParamId {
                 match mapping {
                     Mapping::Linear => t,
                     Mapping::SkewedCenter(center) => t.powf(skew_factor(min, max, center)),
+                    Mapping::SatFreq => sat_freq_to_octaves(plain) / SAT_FREQ_OCTAVES,
                 }
             }
             Kind::Toggle => {
@@ -443,6 +468,7 @@ impl ParamId {
                 min, max, mapping, ..
             } => {
                 let t = match mapping {
+                    Mapping::SatFreq => return sat_freq_from_octaves(n * SAT_FREQ_OCTAVES),
                     Mapping::Linear => n,
                     Mapping::SkewedCenter(center) => n.powf(skew_factor(min, max, center).recip()),
                 };
@@ -465,6 +491,10 @@ impl ParamId {
     pub fn format(self, normalized: f32) -> String {
         let plain = self.unnormalize(normalized);
         match self.spec().kind {
+            Kind::Float {
+                mapping: Mapping::SatFreq,
+                ..
+            } => format_sat_freq(plain),
             Kind::Float {
                 unit,
                 decimals,
@@ -532,6 +562,20 @@ mod tests {
         assert!((r.unnormalize(0.5) - (10.0_f32 * 500.0).sqrt()).abs() < 0.01);
         assert!((r.unnormalize(r.normalize(80.0)) - 80.0).abs() < 1e-3);
         assert_eq!(r.unnormalize(0.0), 10.0);
+    }
+
+    #[test]
+    fn sat_freq_is_logarithmic_with_off_at_the_bottom() {
+        let f = ParamId::SatFreq;
+        assert_eq!(f.default_normalized(), 0.0);
+        assert_eq!(f.unnormalize(0.0), SAT_FREQ_OFF);
+        assert_eq!(f.format(0.0), "OFF");
+        assert_eq!(f.format(0.5), "200 Hz");
+        assert_eq!(f.format(1.0), "2.00 kHz");
+        for i in 1..=20 {
+            let n = i as f32 / 20.0;
+            assert!((f.normalize(f.unnormalize(n)) - n).abs() < 1e-5, "{n}");
+        }
     }
 
     #[test]

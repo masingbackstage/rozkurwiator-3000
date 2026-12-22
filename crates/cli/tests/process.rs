@@ -325,3 +325,27 @@ fn analyze_refuses_unknown_layouts() {
         "{stderr}"
     );
 }
+
+/// `--sat-freq` (#34): 0, `off` and leaving it out are the same render; 2 kHz is not.
+#[test]
+fn sat_freq_flag() {
+    let input = tmp("freq_in.wav");
+    write_sine(&input, 2, 48_000, 9600, 0.5);
+    let render = |name: &str, args: &[&str]| {
+        let output = tmp(name);
+        let mut all = vec![
+            "process",
+            input.to_str().unwrap(),
+            output.to_str().unwrap(),
+            "--sat-drive",
+            "80",
+        ];
+        all.extend(args);
+        rk3k(&all);
+        read_f32(&output).1
+    };
+    let base = render("freq_base.wav", &[]);
+    assert_eq!(render("freq_off.wav", &["--sat-freq", "off"]), base);
+    assert_eq!(render("freq_0.wav", &["--sat-freq", "0"]), base);
+    assert_ne!(render("freq_2000.wav", &["--sat-freq", "2000"]), base);
+}

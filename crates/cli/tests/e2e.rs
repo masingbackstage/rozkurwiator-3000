@@ -198,7 +198,7 @@ fn learn_reaches_the_target() {
 
 /// BALANCE (#15): with the Default preset, the limiter's share of the work grows with Push.
 /// On the drum-and-bass loop the limiter's mean gain reduction rises at every step from
-/// Push 6 to 18 dB (and the clipper's too), and the ceiling holds.
+/// Push 6 to 24 dB (and the clipper's too), and the ceiling holds.
 #[test]
 fn limiter_gain_reduction_grows_with_push() {
     let sr = 48_000u32;
@@ -208,7 +208,7 @@ fn limiter_gain_reduction_grows_with_push() {
         .find(|s| s.file_name.contains("dnb"))
         .unwrap();
     let mut last: Option<(f32, f32)> = None;
-    for push_db in [6.0, 9.0, 12.0, 15.0, 18.0] {
+    for push_db in [6.0, 9.0, 12.0, 15.0, 18.0, 21.0, 24.0] {
         let p = EngineParams {
             push_db,
             ..default_params()
@@ -237,6 +237,53 @@ fn limiter_gain_reduction_grows_with_push() {
             );
         }
         last = Some((out.clip_gr_mean_db, out.lim_gr_mean_db));
+    }
+}
+
+/// BALANCE feels linear (#29): on pink noise at Push +14 dB, 50% splits the mean gain
+/// reduction evenly between clipper and limiter (within 1 dB), and every 10% of the travel
+/// moves both at Push 14 and 24 dB. At Push 6 pink noise barely reaches the threshold, so the
+/// drum loop shows there that the clipper moves.
+#[test]
+fn balance_splits_evenly_and_has_no_dead_zone() {
+    let sr = 48_000u32;
+    let signals = corpus::corpus(sr, 3.0);
+    let pink = signals
+        .iter()
+        .find(|s| s.file_name.contains("pink"))
+        .unwrap();
+    let dnb = signals
+        .iter()
+        .find(|s| s.file_name.contains("dnb"))
+        .unwrap();
+    for (sig, push_db) in [(dnb, 6.0), (pink, 14.0), (pink, 24.0)] {
+        let mut last: Option<(f32, f32)> = None;
+        for step in (0..=10).rev() {
+            let balance = 10.0 * step as f32;
+            let p = EngineParams {
+                push_db,
+                balance,
+                oversampling: Oversampling::X2,
+                ..default_params()
+            };
+            let out = render::render(&sig.left, &sig.right, sr as f32, &p, 1024, false);
+            let (clip, lim) = (out.clip_gr_mean_db, out.lim_gr_mean_db);
+            println!(
+                "push {push_db:>4.1} dB, BALANCE {balance:>3.0}%: clip {clip:.2} / lim {lim:.2} dB"
+            );
+            assert_eq!(out.clamp_count, 0);
+            if push_db == 14.0 && balance == 50.0 {
+                assert!((clip - lim).abs() < 1.0, "50%: {clip:.2} / {lim:.2} dB");
+            }
+            if let Some((c, l)) = last {
+                let least = if push_db == 6.0 { 0.0 } else { 0.05 };
+                assert!(
+                    lim > l + least && clip + least < c,
+                    "dead at push {push_db}, {balance}%: {c:.3}/{l:.3} -> {clip:.3}/{lim:.3}"
+                );
+            }
+            last = Some((clip, lim));
+        }
     }
 }
 

@@ -1,5 +1,6 @@
-//! Base-rate filters of the saturation: the pre/de-emphasis pair and the 5 Hz DC
-//! blocker. All first order, bilinear transform, `f64` coefficients and state.
+//! Base-rate filters of the saturation: the pre/de-emphasis pair and the 5 Hz DC blocker
+//! (first order), and FREQ's 12 dB/oct high-pass. Bilinear transform, `f64` coefficients and
+//! state.
 
 use crate::util::flush_denormal_f64;
 
@@ -108,9 +109,70 @@ impl FirstOrder {
     }
 }
 
+/// FREQ's high-pass on the saturation's input (#34): 12 dB/oct Butterworth, minimum phase.
+///
+/// A trapezoidal state-variable filter: its two states are the integrators of the analog
+/// prototype, so the cutoff can move from sample to sample without a transient.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct HighPass {
+    s1: f64,
+    s2: f64,
+}
+
+impl HighPass {
+    /// Damping `1/Q` of a Butterworth response.
+    const K: f64 = std::f64::consts::SQRT_2;
+
+    /// The coefficient for a cutoff in Hz: `tan(π·fc/fs)`.
+    pub fn coefficient(cutoff_hz: f64, sample_rate: f64) -> f64 {
+        (std::f64::consts::PI * cutoff_hz.min(0.45 * sample_rate) / sample_rate).tan()
+    }
+
+    /// Clears the state.
+    pub fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    /// One sample, with `g` from [`HighPass::coefficient`].
+    #[inline]
+    pub fn process(&mut self, x: f64, g: f64) -> f64 {
+        let hp = (x - (Self::K + g) * self.s1 - self.s2) / (1.0 + g * (Self::K + g));
+        let bp = g * hp + self.s1;
+        let lp = g * bp + self.s2;
+        self.s1 = flush_denormal_f64(g * hp + bp);
+        self.s2 = flush_denormal_f64(g * bp + lp);
+        hp
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// -3 dB at the cutoff, 12 dB per octave below it, flat above.
+    #[test]
+    fn high_pass_slope() {
+        let fs = 48_000.0;
+        let gain_db = |f: f64, fc: f64| {
+            let g = HighPass::coefficient(fc, fs);
+            let mut hp = HighPass::default();
+            let w = std::f64::consts::TAU * f / fs;
+            let (mut c, mut s) = (0.0, 0.0);
+            let period = (fs / f).round() as usize;
+            for n in 0..96_000 + 10 * period {
+                let y = hp.process((w * n as f64).sin(), g);
+                if n >= 96_000 {
+                    c += y * (w * n as f64).cos();
+                    s += y * (w * n as f64).sin();
+                }
+            }
+            20.0 * (2.0 * f64::hypot(c, s) / (10 * period) as f64).log10()
+        };
+        assert!((gain_db(200.0, 200.0) + 3.01).abs() < 0.02);
+        assert!((gain_db(50.0, 200.0) + 24.1).abs() < 0.1);
+        assert!((gain_db(25.0, 200.0) + 36.1).abs() < 0.1);
+        assert!(gain_db(2000.0, 200.0).abs() < 0.01);
+    }
 
     #[test]
     fn shelf_gains() {

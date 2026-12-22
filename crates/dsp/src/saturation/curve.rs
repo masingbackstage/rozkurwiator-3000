@@ -31,10 +31,6 @@
 
 use super::math::{exp_m1, ln_1p};
 
-/// Even/Odd scale: `t = EVEN_ODD_SCALE · EO`. At EO = 100% `t ≈ 1/√3`, which cancels the
-/// cubic term of the curve.
-pub const EVEN_ODD_SCALE: f64 = 0.577;
-
 /// Reference level of the Drive calibration: a sine peaking at `u = 4`, 12 dB over the
 /// ceiling. That is where a −2 dBFS sine lands at the default Push (+14 dB), and the middle of
 /// the `u ≈ 3–5` the peaks of dense material reach there.
@@ -48,9 +44,9 @@ pub const MAX_DRIVE_THD: f64 = 0.10;
 /// 100%, about 10 dB of THD per doubling of the knob.
 pub const DRIVE_EXPONENT: f64 = 1.5;
 
-/// Below this `g` the curve counts as the identity. The residual is about `t·g·u²` there
-/// (-125 dB at `u = 1`, -101 dB at `u = 4`); the smallest drive that maps above it is about
-/// 0.1%. Down to it the anti-aliased residual stays exact (see [`SERIES_V`]).
+/// Below this `g` the curve counts as the identity. The residual is at most `t·g·u²` there
+/// (-125 dB at `u = 1`, -101 dB at `u = 4`); the smallest drive that maps above it is below
+/// 0.1% for every Even/Odd. Down to it the anti-aliased residual stays exact (see [`SERIES_V`]).
 pub const MIN_G: f64 = 1e-6;
 
 /// Below this `|v|`, `Ψ(v)` is evaluated from its Taylor series (terms `v³` to `v¹¹`; the
@@ -97,16 +93,47 @@ pub fn g_for_thd(thd: f64, t: f64) -> f64 {
     x.sqrt() / DRIVE_REF_U
 }
 
-/// `g` for a drive in percent (`0..=100`) and bias `t`: the curve has the same nominal THD at
-/// [`DRIVE_REF_U`] for every Even/Odd setting, so Drive sets the amount and Even/Odd the
-/// character. Drive 0 gives `g = 0` (the identity).
-pub fn drive_to_g(drive_pct: f64, t: f64) -> f64 {
-    g_for_thd(drive_thd(drive_pct), t)
+/// Correction of the Even/Odd angle for the 5th-order term of the curve, which adds to the 3rd
+/// harmonic at high drive: at 100% Even/Odd the angle goes past 90° by `4·THD³` rad, and the
+/// 3rd harmonic stays at least 65 dB below the 2nd at every drive instead of 48 dB.
+const ODD_CORRECTION: f64 = 4.0;
+
+/// The Even/Odd angle at 100%.
+fn even_angle(thd: f64) -> f64 {
+    std::f64::consts::FRAC_PI_2 + ODD_CORRECTION * thd.powi(3)
 }
 
-/// `t = tanh(a)` for an Even/Odd setting in percent (`0..=100`, clamped).
-pub fn even_odd_to_t(even_odd_pct: f64) -> f64 {
-    EVEN_ODD_SCALE * (even_odd_pct / 100.0).clamp(0.0, 1.0)
+/// Drive `g` and bias `t` for a nominal THD and an Even/Odd setting (`0..=1`, #32).
+///
+/// Even/Odd turns the mix of the two harmonics at a constant total: with
+/// `φ = EO · 90°`, `H2/H1 = THD·sin φ` and `H3/H1 = THD·cos φ` at [`DRIVE_REF_U`]. So 0% is
+/// the 3rd harmonic only, 50% both equal, 100% the 2nd only, and `H2/H3 = tan φ` rises over
+/// the whole travel, at every Drive. With the low-order harmonics of [`g_for_thd`],
+/// `t·x/2 = THD·sin φ` and `(1/3 − t²)·x²/4 = THD·cos φ` (`x = 4g`) give
+/// `x² = 12·THD·(cos φ + THD·sin² φ)` in closed form.
+pub fn solve(thd: f64, even_odd: f64) -> (f64, f64) {
+    let eo = if even_odd.is_nan() {
+        0.0
+    } else {
+        even_odd.clamp(0.0, 1.0)
+    };
+    if thd.is_nan() || thd <= 0.0 {
+        return (0.0, 0.0);
+    }
+    let (sin, cos) = (eo * even_angle(thd)).sin_cos();
+    let x = (12.0 * thd * (cos + thd * sin * sin)).max(0.0).sqrt();
+    if x == 0.0 {
+        return (0.0, 0.0);
+    }
+    (x / DRIVE_REF_U, 2.0 * thd * sin / x)
+}
+
+/// The Even/Odd setting (`0..=1`) at which [`solve`] gives the curve with nominal THD `thd`
+/// and bias `t` (`0..=1/√3`): its inverse.
+pub fn even_odd_for_bias(thd: f64, t: f64) -> f64 {
+    let x = g_for_thd(thd, t) * DRIVE_REF_U;
+    let (h2, h3) = (0.5 * t * x, 0.25 * (1.0 / 3.0 - t * t) * x * x);
+    (h2.atan2(h3) / even_angle(thd)).clamp(0.0, 1.0)
 }
 
 /// The drive-independent shape behind the curve: `φ(v) = tanh v / (1 + t·tanh v)`, so that
@@ -319,8 +346,8 @@ impl Shape {
 ///
 /// With `t > 0` the positive half-wave is compressed and the negative one slightly expanded
 /// (`f(u) ≈ u − t·g·u²` at the small `g` the Drive range uses), which is what makes the 2nd
-/// harmonic. At the default drive (30%) and Even/Odd (50%, `t ≈ 0.289`), `g ≈ 0.0085`:
-/// `f(±4) = ±4 − 0.039`, about 1%. The DC that the asymmetry creates is removed after the
+/// harmonic. At the default drive (30%) and Even/Odd (`t ≈ 0.289`), `g ≈ 0.028`:
+/// `f(±4) ≈ ±4 − 0.13`, about 3%. The DC that the asymmetry creates is removed after the
 /// nonlinearity.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Curve {
@@ -357,8 +384,8 @@ impl Curve {
 
     /// The curve for a drive and Even/Odd in percent.
     pub fn from_settings(drive_pct: f64, even_odd_pct: f64) -> Self {
-        let t = even_odd_to_t(even_odd_pct);
-        Self::new(drive_to_g(drive_pct, t), t)
+        let (g, t) = solve(drive_thd(drive_pct), even_odd_pct / 100.0);
+        Self::new(g, t)
     }
 
     /// Drive `g`.
@@ -582,7 +609,7 @@ mod tests {
     fn adaa_is_accurate_at_tiny_drive() {
         let (fs, f0, amp) = (384_000.0, 997.0, 4.0);
         for g in [MIN_G, 1e-5, 1e-4, 1e-3, 1e-2] {
-            let c = Curve::new(g, even_odd_to_t(50.0));
+            let c = Curve::new(g, 0.2885);
             let mut adaa = Adaa1::new();
             let u = |n: usize| amp * (std::f64::consts::TAU * f0 * n as f64 / fs).sin();
             let (mut err, mut peak) = (0.0_f64, 0.0_f64);
@@ -603,6 +630,30 @@ mod tests {
                 "g {g}: error {rel_db:.1} dB re the residual"
             );
         }
+    }
+
+    /// `solve` meets both harmonic targets exactly in the low-order estimate, keeps the
+    /// nominal THD, and `even_odd_for_bias` is its inverse.
+    #[test]
+    fn solve_and_its_inverse() {
+        for thd in [1e-7, 1e-4, 0.0164, 0.03, 0.1] {
+            for i in 0..=100 {
+                let eo = f64::from(i) / 100.0;
+                let (g, t) = solve(thd, eo);
+                assert!((0.0..0.6).contains(&t) && g >= 0.0, "{thd} {eo}: {g} {t}");
+                let x = g * DRIVE_REF_U;
+                let (h2, h3) = (0.5 * t * x, 0.25 * (1.0 / 3.0 - t * t) * x * x);
+                assert!((h2.hypot(h3) / thd - 1.0).abs() < 1e-9, "{thd} {eo}");
+                if t <= 0.577 {
+                    let back = even_odd_for_bias(thd, t);
+                    assert!((back - eo).abs() < 1e-7, "{thd} {eo}: {back}");
+                }
+            }
+        }
+        for bad in [f64::NAN, -1.0, 0.0] {
+            assert_eq!(solve(bad, 0.5), (0.0, 0.0));
+        }
+        assert_eq!(solve(0.01, f64::NAN), solve(0.01, 0.0));
     }
 
     #[test]

@@ -304,6 +304,7 @@ mod tests {
                 ("push".to_owned(), ParamValue::F32(14.0)),
                 ("balance".to_owned(), ParamValue::F32(40.0)),
                 ("sat_amt".to_owned(), ParamValue::F32(55.0)),
+                ("sat_freq".to_owned(), ParamValue::F32(3.0)),
                 ("compare".to_owned(), ParamValue::String("wet".into())),
                 ("delta_solo".to_owned(), ParamValue::String("lim".into())),
             ]),
@@ -311,6 +312,7 @@ mod tests {
         };
         load(&params, &mut state);
         assert_eq!(params.balance.value(), 40.0);
+        assert_eq!(params.engine_params().sat_freq_hz, 160.0);
         params
     }
 
@@ -346,9 +348,112 @@ mod tests {
         assert_eq!(p.balance, rozkurwiator_dsp::LEGACY_BALANCE);
         assert_eq!(p.balance, 100.0);
         assert_eq!(p.sat_amount, 0.0);
+        assert_eq!(p.sat_freq_hz, 0.0, "FREQ is OFF, not what the instance had");
         assert_eq!(p.compare, rozkurwiator_dsp::Compare::Off);
         assert_eq!(p.delta_solo, rozkurwiator_dsp::DeltaSolo::All);
         assert!(p.sat_on && p.clip_on && p.lim_on);
+    }
+
+    /// BALANCE saved before #29 loads with the clipper offset it had at the saved Push, from
+    /// both earlier generations (alpha.2 without `clip_mode`, test builds with it), and
+    /// migrating again changes nothing.
+    #[test]
+    fn old_balance_keeps_its_clipper_offset() {
+        for clip_mode in [None, Some("clip")] {
+            for push in [0.0_f32, 4.0, 6.0, 10.0, 14.0, 24.0] {
+                for old in [
+                    None,
+                    Some(100.0_f32),
+                    Some(93.0),
+                    Some(70.0),
+                    Some(50.0),
+                    Some(0.0),
+                ] {
+                    let mut map = BTreeMap::from([
+                        ("push".to_owned(), ParamValue::F32(push)),
+                        ("sat_amt".to_owned(), ParamValue::F32(20.0)),
+                    ]);
+                    if let Some(mode) = clip_mode {
+                        map.insert("clip_mode".to_owned(), ParamValue::String(mode.into()));
+                    }
+                    if let Some(old) = old {
+                        map.insert("balance".to_owned(), ParamValue::F32(old));
+                    }
+                    let mut state = PluginState {
+                        version: "0.1.0".into(),
+                        params: map,
+                        fields: BTreeMap::new(),
+                    };
+                    let params = busy_instance();
+                    load(&params, &mut state);
+                    let once = format!("{:?}", state.params);
+                    params::migrate_state(&mut state.params);
+                    assert_eq!(once, format!("{:?}", state.params), "not idempotent");
+
+                    let p = params.engine_params();
+                    let was = ((1.0 - old.unwrap_or(100.0) / 100.0) * push).min(6.0);
+                    let is = rozkurwiator_dsp::params::clip_offset_db(p.push_db, p.balance);
+                    assert!(
+                        (was - is).abs() < 1e-3,
+                        "Push {push}, {old:?}: {was} {is} dB"
+                    );
+                }
+            }
+        }
+    }
+
+    /// EVEN/ODD saved before #32 loads with the saturation curve it had, from both earlier
+    /// generations (DRIVE is rescaled first in the older one), also with saturation off.
+    #[test]
+    fn old_even_odd_keeps_its_curve() {
+        use rozkurwiator_dsp::params::{legacy_drive, legacy_even_odd};
+        use rozkurwiator_dsp::saturation::{SaturationParams, curve};
+        for clip_mode in [None, Some("clip")] {
+            for sat_on in [true, false] {
+                for (drive, old) in [
+                    (30.0_f32, 50.0_f32),
+                    (100.0, 80.0),
+                    (45.0, 0.0),
+                    (0.0, 50.0),
+                ] {
+                    let mut map = BTreeMap::from([
+                        ("push".to_owned(), ParamValue::F32(12.0)),
+                        ("sat_amt".to_owned(), ParamValue::F32(drive)),
+                        ("sat_char".to_owned(), ParamValue::F32(old)),
+                        ("sat_on".to_owned(), ParamValue::Bool(sat_on)),
+                    ]);
+                    let mut now = legacy_drive(drive);
+                    if let Some(mode) = clip_mode {
+                        map.insert("clip_mode".to_owned(), ParamValue::String(mode.into()));
+                        now = drive;
+                    }
+                    let mut state = PluginState {
+                        version: "0.1.0".into(),
+                        params: map,
+                        fields: BTreeMap::new(),
+                    };
+                    let params = busy_instance();
+                    load(&params, &mut state);
+                    let once = format!("{:?}", state.params);
+                    params::migrate_state(&mut state.params);
+                    assert_eq!(once, format!("{:?}", state.params), "not idempotent");
+
+                    let p = params.engine_params();
+                    assert_eq!(p.sat_amount, if sat_on { now } else { 0.0 });
+                    assert!((p.sat_character - legacy_even_odd(now, old)).abs() < 1e-4);
+                    let is = SaturationParams::from(&p).curve();
+                    if sat_on && drive > 0.0 {
+                        // The mapping before #32.
+                        let t = 0.577 * f64::from(old) / 100.0;
+                        let g = curve::g_for_thd(curve::drive_thd(f64::from(now)), t);
+                        assert!((is.g() / g - 1.0).abs() < 1e-3, "{} {g}", is.g());
+                        assert!((is.t() - t).abs() < 1e-3, "{} {t}", is.t());
+                    } else {
+                        assert!(is.is_identity());
+                    }
+                }
+            }
+        }
     }
 
     /// Saturation that was on keeps its drive; current state is left alone.
@@ -377,6 +482,8 @@ mod tests {
                 ("push".to_owned(), ParamValue::F32(10.0)),
                 ("balance".to_owned(), ParamValue::F32(70.0)),
                 ("sat_amt".to_owned(), ParamValue::F32(30.0)),
+                ("sat_char".to_owned(), ParamValue::F32(50.0)),
+                ("sat_freq".to_owned(), ParamValue::F32(2.0)),
                 (
                     "clip_mode".to_owned(),
                     ParamValue::String("transparent".into()),
@@ -391,6 +498,8 @@ mod tests {
         let p = params.engine_params();
         assert_eq!(p.balance, 70.0);
         assert_eq!(p.sat_amount, 30.0);
+        assert_eq!(p.sat_character, 50.0);
+        assert_eq!(p.sat_freq_hz, 80.0);
         assert_eq!(p.clip_mode, rozkurwiator_dsp::ClipMode::Transparent);
         assert_eq!(p.clip_speed, 80.0);
         assert_eq!(p.compare, rozkurwiator_dsp::Compare::Dry);
