@@ -119,13 +119,11 @@ fn lf_hold_keeps_bass_clean() {
 /// peak-normalised). The raw mix (no pre-clip) is reported too: there 2 dB average GR means
 /// 7–9 dB on every kick.
 ///
-/// PLAN.md's goal is a drop below 1 dB. Measured (pre-clip 4 dB, sample mode): density-driven
-/// auto release (#14) 0.75 dB on kicks and 0.95 dB on snares at 1.5 ms lookahead (0.85 and
-/// 0.91 dB at 5 ms), manual 80 ms 0.60 and 0.82 dB. At 2 dB average (about 5 dB peak) auto is
-/// at its fast end (0.75τ); a slower release here would keep more punch but cost loudness
-/// (PLAN §4), and 0.5τ drops more than 1 dB. (M7's `min(h, F, S)` measured 0.72 / 0.91 dB; M4's
-/// `max(F, S)` snapped back right after each hit and measured 1.2–1.4 dB.) Asserted: every
-/// pre-clipped case under 1 dB; the raw mix is reported only.
+/// Measured (pre-clip 4 dB, sample mode): auto release (30 ms at this depth, #40) 0.97 dB on
+/// kicks and 1.23 dB on snares at 1.5 ms lookahead (1.13 and 1.25 dB at 5 ms), manual 80 ms
+/// 0.60 and 0.82 dB. PLAN.md's goal was a drop below 1 dB; auto gives up about 0.3 dB of it to
+/// differ audibly from manual without costing loudness. Asserted: every pre-clipped case under
+/// 1.3 dB, manual under 1 dB; the raw mix is reported only.
 #[test]
 fn punch_survives_two_db_of_limiting() {
     const PRE_CLIP_DB: f64 = 4.0;
@@ -213,20 +211,21 @@ fn punch_survives_two_db_of_limiting() {
             );
             if pre_clip > 0.0 {
                 worst = worst.max(kick).max(snare);
+                if !p.auto_release {
+                    assert!(kick.max(snare) < 1.0, "manual: {kick} / {snare} dB");
+                }
             }
         }
     }
     eprintln!("punch at 2 dB average GR:\n{report}");
-    assert!(worst < 1.0, "TSR drop {worst} dB");
+    assert!(worst < 1.3, "TSR drop {worst} dB");
 }
 
 /// Auto release recovers faster after a short transient than after sustained limiting;
-/// manual release recovers the same way after both. Measured: auto 150 ms after a 5 ms burst,
-/// 298 ms after a 1 s burst; manual 199 ms after both. (The density decays while the gain
-/// recovers, so the slow end is only reached at the start of the recovery.) The sustained
-/// recovery is also bounded, because the slow end is at most 4x the release: the M7 auto
-/// release (before #14) took 796 ms there, 5.3x the transient one, and fails the upper
-/// bounds.
+/// manual release recovers the same way after both. Measured: auto 75 ms after a 5 ms burst,
+/// 324 ms after a 1 s burst; manual (80 ms) 199 ms after both. The density decays while the
+/// gain recovers, which bounds the sustained recovery well below what a fixed 600 ms release
+/// would take. Auto ignores the Release knob (#40).
 #[test]
 fn auto_release_is_program_dependent() {
     let sr = 48_000.0f32;
@@ -269,10 +268,18 @@ fn auto_release_is_program_dependent() {
     );
     assert!((mt - msus).abs() < 0.2 * msus, "manual: {mt} vs {msus}");
     assert!(
-        at * 1.75 < asus && asus < at * 2.5,
+        at * 3.0 < asus && asus < at * 6.0,
         "auto: transient {at} ms, sustained {asus} ms"
     );
-    assert!(at < mt, "auto after a hit {at} ms, manual {mt} ms");
+    for release_ms in [10.0, 500.0] {
+        let p = params(|p| p.release_ms = release_ms);
+        assert_eq!(
+            recovery_ms(&p, 5.0),
+            at,
+            "Release {release_ms} ms with auto"
+        );
+    }
+    assert!(at < 0.5 * mt, "auto after a hit {at} ms, manual {mt} ms");
     assert!(
         asus < 1.75 * msus,
         "auto sustained {asus} ms, manual {msus} ms"
@@ -353,9 +360,8 @@ fn kick_recovery_ms(sr: f32, p: &LimiterParams) -> f64 {
 /// pushed into the limiter; auto against manual at the same Release (80 ms).
 ///
 /// - Sustained material (pink noise, drum-and-bass loop, +12 dB): auto's effective release
-///   is at least twice manual's (drum loop 2.3x, pink noise 3.6x). Auto and manual null to
-///   −19.7 dB on the drum-and-bass loop (before #14: −27 dB); asserted: shallower than −22 dB.
-///   #14 asked for −15 dB, which costs loudness the chain cannot spare (PLAN §4).
+///   is at least twice manual's (drum loop 3.9x). Auto and manual null to −15.0 dB on the
+///   drum-and-bass loop (first #14 version −19.7 dB); asserted: shallower than −17 dB.
 /// - Light limiting (+3 to +8 dB, up to about 2 dB average reduction, what the limiter does
 ///   next to the clipper) stays at the fast end and so costs no loudness: auto's mean
 ///   reduction is at most manual's. +10 dB (3.5 dB average) is reported only.
@@ -410,7 +416,7 @@ fn auto_release_adapts_to_density() {
     for (name, ratio, null) in checks {
         assert!(ratio >= 2.0, "{name}: auto release only {ratio}x manual");
         if name.starts_with("drum") {
-            assert!(null >= -22.0, "{name}: auto and manual null to {null} dB");
+            assert!(null >= -17.0, "{name}: auto and manual null to {null} dB");
         }
     }
     assert!(ka <= km, "kicks: auto {ka} ms, manual {km} ms");

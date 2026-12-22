@@ -63,10 +63,6 @@ macro_rules! with_param {
                 let $p = &params.sat_amt;
                 $body
             }
-            ParamId::SatTilt => {
-                let $p = &params.sat_tilt;
-                $body
-            }
             ParamId::SatChar => {
                 let $p = &params.sat_char;
                 $body
@@ -75,12 +71,8 @@ macro_rules! with_param {
                 let $p = &params.sat_mix;
                 $body
             }
-            ParamId::SatSide => {
-                let $p = &params.sat_side;
-                $body
-            }
-            ParamId::Ms => {
-                let $p = &params.ms;
+            ParamId::ClipMode => {
+                let $p = &params.clip_mode;
                 $body
             }
             ParamId::ClipShape => {
@@ -93,6 +85,10 @@ macro_rules! with_param {
             }
             ParamId::ClipSym => {
                 let $p = &params.clip_sym;
+                $body
+            }
+            ParamId::ClipSpeed => {
+                let $p = &params.clip_speed;
                 $body
             }
             ParamId::LimLook => {
@@ -312,6 +308,12 @@ impl NiceEguiApp for EditorApp {
     }
 
     fn editor_closed(&mut self) {
+        if let Some(gui) = &self.gui {
+            self.ui.end_drag(&mut PluginHost {
+                params: &self.params,
+                setter: gui.param_setter(),
+            });
+        }
         self.ui.closed();
     }
 }

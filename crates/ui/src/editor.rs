@@ -304,6 +304,8 @@ pub struct EditorUi {
     zoom: Option<f32>,
     grip_start: Option<(f32, f32)>,
     drag_value: Option<(ParamId, f32)>,
+    /// The dragged knob was drawn and is still held this frame.
+    drag_alive: bool,
     menu_anchors: [Option<Rect>; 3],
     learn: LearnStatus,
     /// The last Learn result for the hint line, and when it arrived.
@@ -338,6 +340,7 @@ impl EditorUi {
             zoom: None,
             grip_start: None,
             drag_value: None,
+            drag_alive: false,
             menu_anchors: [None; 3],
             learn: LearnStatus::Idle,
             learn_note: None,
@@ -380,6 +383,15 @@ impl EditorUi {
         // Re-read the persisted zoom and rescan presets each time the window opens.
         self.zoom = None;
         self.presets.reload();
+    }
+
+    /// Ends a knob drag that did not get its release, so the host's automation gesture and the
+    /// undo step do not stay open. Call before [`EditorUi::closed`].
+    pub fn end_drag(&mut self, host: &mut dyn ParamHost) {
+        if let Some((id, v)) = self.drag_value.take() {
+            host.end_edit(id);
+            self.undo.end(id, v, self.last_time.unwrap_or(0.0));
+        }
     }
 
     /// Releases textures when the window closes.
@@ -446,6 +458,7 @@ impl EditorUi {
         }
         self.meters.update(telemetry.read_meters(), dt);
 
+        self.drag_alive = false;
         self.keyboard(ui, host, now);
 
         let painter = ui.painter().clone();
@@ -473,6 +486,10 @@ impl EditorUi {
         self.footer(ui, &draw, host, telemetry, now);
         self.grip(ui, &draw, host);
         self.hint_line(ui, &draw);
+        if !self.drag_alive {
+            // The dragged knob disappeared (clip mode switched) or lost the pointer.
+            self.end_drag(host);
+        }
         self.menus(ui, px, host, now);
 
         // Meters move continuously.
@@ -704,7 +721,16 @@ impl EditorUi {
         {
             value = v;
         }
-        let value_text = id.format(value);
+        // AUTO REL sets the release itself, so the knob is locked. A drag in progress finishes.
+        let locked = id == ParamId::LimRel
+            && host.normalized(ParamId::AutoRel) > 0.5
+            && self.drag_value.is_none_or(|(drag_id, _)| drag_id != id);
+        let dim = dim || locked;
+        let value_text = if locked {
+            "AUTO".to_owned()
+        } else {
+            id.format(value)
+        };
         let width = draw
             .text_width(spec.label, label_size)
             .max(canvas)
@@ -716,12 +742,21 @@ impl EditorUi {
             draw,
             spec.key,
             (x, y, width, height),
-            Sense::click_and_drag(),
+            if locked {
+                Sense::hover()
+            } else {
+                Sense::click_and_drag()
+            },
         );
 
         // Interaction.
         let z = draw.px.z;
-        if resp.hovered() || resp.dragged() {
+        if locked && resp.hovered() {
+            self.set_hint(
+                spec.label,
+                "AUTO REL sets the release. Turn it off to set the time by hand.",
+            );
+        } else if resp.hovered() || resp.dragged() {
             ui.ctx().set_cursor_icon(CursorIcon::ResizeVertical);
             self.param_hint(id, spec.label);
         }
@@ -744,6 +779,7 @@ impl EditorUi {
                 host.set_normalized(id, next);
             }
             self.drag_value = Some((id, next));
+            self.drag_alive = true;
             value = next;
         }
         if resp.drag_stopped()
@@ -753,7 +789,7 @@ impl EditorUi {
             host.end_edit(id);
             self.undo.end(id, v, now);
         }
-        if resp.hovered() && !resp.dragged() {
+        if resp.hovered() && !resp.dragged() && !locked {
             let steps = wheel_steps(ui);
             if steps != 0.0 {
                 let next = knob_wheel(value, steps, fine);
@@ -789,7 +825,14 @@ impl EditorUi {
         });
         let key = (value.to_bits(), bipolar);
         if cache.drawn != Some(key) || cache.texture.texture().is_none() {
-            draw_knob(&mut cache.buf, size, value, bipolar, spec.color);
+            draw_knob(
+                &mut cache.buf,
+                size,
+                value,
+                bipolar,
+                spec.color,
+                id.redline(),
+            );
             cache.texture.upload(ui.ctx(), &cache.buf);
             cache.drawn = Some(key);
         }
@@ -812,7 +855,11 @@ impl EditorUi {
             y + label_size + 4.0 + canvas + 4.0,
             &value_text,
             8.0,
-            theme::TEXT,
+            if id.redline().is_some_and(|red| value > red) {
+                theme::KNOB_REDLINE
+            } else {
+                theme::TEXT
+            },
         );
     }
 
@@ -1178,6 +1225,7 @@ impl EditorUi {
                     sat_character: plain(ParamId::SatChar),
                     sat_mix: plain(ParamId::SatMix),
                     clip_on: true,
+                    clip_transparent: ParamId::is_on(host.normalized(ParamId::ClipMode)),
                     clip_shape: plain(ParamId::ClipShape),
                     clip_symmetry: plain(ParamId::ClipSym),
                     // BALANCE: the same offset as the CLIP AT label under the knob.
@@ -1501,50 +1549,55 @@ impl EditorUi {
     }
 
     fn modules(&mut self, ui: &Ui, draw: &Draw, host: &mut dyn ParamHost, now: f64) {
-        // Saturation: 3 × 2 grid, 123.67-px cells, 4-px column gap, 8-px row gap.
+        // Saturation: three medium knobs in 123.67-px cells with a 4-px gap, centred
+        // vertically.
         Self::module_header(draw, 10.0, 399.0, "SATURATION");
         let cell = 371.0 / 3.0;
         let col = |x0: f32, i: usize| x0 + i as f32 * (cell + 4.0) + cell / 2.0;
-        let ms = ParamId::is_on(host.normalized(ParamId::Ms));
-        for (i, id) in [
-            ParamId::SatAmt,
-            ParamId::SatTilt,
-            ParamId::SatChar,
-            ParamId::SatMix,
-            ParamId::SatSide,
-        ]
-        .into_iter()
-        .enumerate()
+        for (i, id) in [ParamId::SatAmt, ParamId::SatChar, ParamId::SatMix]
+            .into_iter()
+            .enumerate()
         {
-            let dim = id == ParamId::SatSide && !ms;
-            let y = 504.0 + (i / 3) as f32 * 72.0;
             self.knob(
                 ui,
                 draw,
                 host,
                 id,
-                KnobSize::Small,
-                col(20.0, i % 3),
-                y,
-                dim,
+                KnobSize::Medium,
+                col(20.0, i),
+                534.0,
+                false,
                 now,
             );
         }
-        self.toggle(
+
+        // Clipper: the mode in the top right corner, below it that mode's knobs (#27).
+        let transparent = ParamId::is_on(host.normalized(ParamId::ClipMode));
+        Self::module_header(draw, 417.0, 399.0, "CLIPPER");
+        let (_, hovered) = self.segmented(
             ui,
             draw,
             host,
-            ParamId::Ms,
-            (277.0, 598.0, 120.0, 20.0),
+            ParamId::ClipMode,
+            crate::spec::CLIP_MODE_CHOICES,
+            810.0,
+            (500.0, 20.0),
+            theme::CLIP,
             now,
         );
-
-        // Detail clipper: three medium knobs, centred vertically.
-        Self::module_header(draw, 417.0, 399.0, "DETAIL CLIPPER");
-        for (i, id) in [ParamId::ClipShape, ParamId::ClipDetail, ParamId::ClipSym]
-            .into_iter()
-            .enumerate()
-        {
+        if hovered {
+            self.param_hint(ParamId::ClipMode, "CLIP MODE");
+        }
+        let knobs: &[(usize, ParamId)] = if transparent {
+            &[(1, ParamId::ClipSpeed)]
+        } else {
+            &[
+                (0, ParamId::ClipShape),
+                (1, ParamId::ClipDetail),
+                (2, ParamId::ClipSym),
+            ]
+        };
+        for &(i, id) in knobs {
             self.knob(
                 ui,
                 draw,
@@ -2227,6 +2280,125 @@ mod tests {
         // End to end: one notch up raises the value.
         let steps = wheel_event_steps(&wheel(Line, 1.0));
         assert!(knob_wheel(0.5, steps, false) > 0.5);
+    }
+
+    /// A host that logs gestures.
+    struct LogHost {
+        values: Vec<f32>,
+        log: Vec<(&'static str, ParamId)>,
+    }
+
+    impl ParamHost for LogHost {
+        fn normalized(&self, id: ParamId) -> f32 {
+            self.values[id.index()]
+        }
+        fn begin_edit(&mut self, id: ParamId) {
+            self.log.push(("begin", id));
+        }
+        fn set_normalized(&mut self, id: ParamId, normalized: f32) {
+            self.values[id.index()] = normalized;
+        }
+        fn end_edit(&mut self, id: ParamId) {
+            self.log.push(("end", id));
+        }
+        fn target_lufs(&self) -> f32 {
+            -4.0
+        }
+        fn set_target_lufs(&mut self, _lufs: f32) {}
+        fn ab_state(&self) -> crate::state::AbState {
+            crate::state::AbState::default()
+        }
+        fn set_ab_state(&mut self, _state: crate::state::AbState) {}
+        fn last_preset(&self) -> String {
+            String::new()
+        }
+        fn set_last_preset(&mut self, _name: &str) {}
+        fn zoom(&self) -> f32 {
+            1.0
+        }
+        fn set_zoom(&mut self, _zoom: f32, _width: u32, _height: u32) {}
+    }
+
+    struct NoTelemetry;
+
+    impl TelemetrySource for NoTelemetry {
+        fn read_meters(&mut self) -> crate::host::MeterReadout {
+            crate::host::MeterReadout::default()
+        }
+        fn drain_history(&mut self, _sink: &mut dyn FnMut(crate::host::HistoryFrame)) {}
+        fn new_scope(&mut self) -> Option<&crate::host::ScopeSnapshot> {
+            None
+        }
+        fn sample_rate(&self) -> Option<f32> {
+            None
+        }
+        fn latency_samples(&self) -> Option<u32> {
+            None
+        }
+        fn request_reset_integrated(&mut self) {}
+        fn learn_available(&self) -> bool {
+            false
+        }
+        fn request_learn(&mut self, _target_lufs: f32) {}
+        fn learn_status(&mut self) -> crate::host::LearnStatus {
+            crate::host::LearnStatus::Idle
+        }
+    }
+
+    /// A knob that disappears while it is dragged (the host switches the clip mode), or whose
+    /// window closes, still ends its gesture, once.
+    #[test]
+    fn interrupted_drags_end_their_gesture() {
+        for close in [false, true] {
+            let ctx = Context::default();
+            let mut editor = EditorUi::new(None);
+            editor.setup(&ctx);
+            let mut host = LogHost {
+                values: ParamId::ALL.map(ParamId::default_normalized).to_vec(),
+                log: Vec::new(),
+            };
+            let mut frame = 0;
+            let mut run = |editor: &mut EditorUi, host: &mut LogHost, events: Vec<Event>| {
+                frame += 1;
+                let input = egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(
+                        pos2(0.0, 0.0),
+                        vec2(EditorUi::BASE_SIZE.0, EditorUi::BASE_SIZE.1),
+                    )),
+                    time: Some(f64::from(frame) / 60.0),
+                    events,
+                    ..Default::default()
+                };
+                let mut output = ctx.run_ui(input, |ui| editor.ui(ui, host, &mut NoTelemetry));
+                output.textures_delta.clear();
+            };
+            let press = |y: f32, pressed| Event::PointerButton {
+                pos: pos2(489.0, y),
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            };
+            let at = |y: f32| Event::PointerMoved(pos2(489.0, y));
+            run(&mut editor, &mut host, vec![at(570.0)]);
+            run(&mut editor, &mut host, vec![at(570.0)]);
+            run(&mut editor, &mut host, vec![press(570.0, true)]);
+            run(&mut editor, &mut host, vec![at(560.0)]);
+            run(&mut editor, &mut host, vec![at(550.0)]);
+            run(&mut editor, &mut host, vec![]);
+            let shape = ParamId::ClipShape;
+            assert_eq!(host.log, [("begin", shape)]);
+            if close {
+                editor.end_drag(&mut host);
+                editor.closed();
+            } else {
+                host.values[ParamId::ClipMode.index()] = 1.0;
+                run(&mut editor, &mut host, vec![]);
+                run(&mut editor, &mut host, vec![press(550.0, false)]);
+            }
+            assert_eq!(host.log, [("begin", shape), ("end", shape)]);
+            assert!(!editor.undo.is_open(shape));
+            assert!(editor.drag_value.is_none());
+        }
     }
 
     #[test]

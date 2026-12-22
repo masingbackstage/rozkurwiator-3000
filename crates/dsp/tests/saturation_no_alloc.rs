@@ -17,12 +17,6 @@ fn saturation_does_not_allocate() {
         SaturationParams {
             drive: 100.0,
             even_odd: 100.0,
-            tilt_db: 6.0,
-            ..base
-        },
-        SaturationParams {
-            mid_side: true,
-            side_db: 12.0,
             ..base
         },
         SaturationParams { on: false, ..base },

@@ -404,7 +404,7 @@ fn latency_is_constant() {
             EngineParams {
                 oversampling: Oversampling::X4,
                 lim_lookahead_ms: 5.0,
-                mid_side: true,
+                clip_mode: rozkurwiator_dsp::ClipMode::Transparent,
                 ..base
             },
             EngineParams {

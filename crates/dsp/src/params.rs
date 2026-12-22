@@ -125,6 +125,30 @@ impl DeltaSolo {
     }
 }
 
+/// The clipper's mode (#27).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ClipMode {
+    /// The detail clipper: SHAPE, DETAIL, SYMMETRY.
+    #[default]
+    Clip,
+    /// The transparent clip, experimental: a fast gain ride that keeps the shape of the wave,
+    /// set by SPEED ([`crate::clipper::transparent`]).
+    Transparent,
+}
+
+impl ClipMode {
+    /// From a choice index (0 Clip, 1 Transparent); anything else is Clip.
+    pub fn from_index(index: usize) -> Self {
+        match index {
+            1 => ClipMode::Transparent,
+            _ => ClipMode::Clip,
+        }
+    }
+}
+
+/// Default SPEED of the transparent clip, percent.
+pub const DEFAULT_CLIP_SPEED: f32 = 50.0;
+
 /// Largest clipper threshold offset above the ceiling that BALANCE can set, dB.
 pub const MAX_CLIP_OFFSET_DB: f32 = 6.0;
 
@@ -152,6 +176,17 @@ pub const DEFAULT_BALANCE: f32 = 93.0;
 /// the clipper sat at the ceiling, which is BALANCE 100 %.
 pub const LEGACY_BALANCE: f32 = 100.0;
 
+/// Factor for a DRIVE saved before its range grew from 3% to 10% THD (#30), so old settings
+/// keep their sound: `(3 / 10)^(1 / 1.5)`. The old 100% is today's redline.
+pub fn legacy_drive(drive: f32) -> f32 {
+    drive * REDLINE_DRIVE / 100.0
+}
+
+/// DRIVE above this, percent, is past the redline: more than 3% nominal THD, the distortion
+/// that defines a tape's maximum output level. Up to here saturation colours, from here it
+/// distorts ([`crate::saturation::curve::drive_thd`]).
+pub const REDLINE_DRIVE: f32 = 44.814_05;
+
 /// Every audio-relevant parameter, in plain units.
 ///
 /// `Default` matches the defaults in `design/ui-mockup.html`.
@@ -170,25 +205,24 @@ pub struct EngineParams {
     pub sat_on: bool,
     /// Saturation drive, percent, `0..=100`.
     pub sat_amount: f32,
-    /// Highs saturate less by this amount, dB, `0..=6`.
-    pub sat_tilt_db: f32,
     /// Even/odd balance, percent, `0..=100`.
     pub sat_character: f32,
     /// Saturation dry/wet, percent, `0..=100`.
     pub sat_mix: f32,
-    /// Extra side drive in M/S mode, dB, `-12..=12`.
-    pub sat_side_db: f32,
-    /// Saturate mid and side separately.
-    pub mid_side: bool,
 
     /// Detail clipper stage on. Diagnostic only, like [`EngineParams::sat_on`].
     pub clip_on: bool,
+    /// Which clipper runs (see [`ClipMode`]).
+    pub clip_mode: ClipMode,
     /// Clip curve, percent, `0` smoothest to `100` hard clip.
     pub clip_shape: f32,
     /// Detail preservation, percent, `0` is an ordinary clipper.
     pub clip_detail: f32,
     /// Clip symmetry, percent, `-100..=100`, `0` is symmetric.
     pub clip_symmetry: f32,
+    /// SPEED of the transparent clip, percent: 0 keeps the wave's shape, 100 is closest to a
+    /// clipper ([`crate::clipper::transparent::release_ms`]).
+    pub clip_speed: f32,
     /// BALANCE (CLIP ↔ LIM), percent, `0..=100`: the share of Push the clipper takes. See
     /// [`clip_offset_db`].
     pub balance: f32,
@@ -232,15 +266,14 @@ impl Default for EngineParams {
             out_trim_db: 0.0,
             sat_on: true,
             sat_amount: 30.0,
-            sat_tilt_db: 2.0,
             sat_character: 50.0,
             sat_mix: 100.0,
-            sat_side_db: 0.0,
-            mid_side: false,
             clip_on: true,
+            clip_mode: ClipMode::Clip,
             clip_shape: 75.0,
             clip_detail: 100.0,
             clip_symmetry: 0.0,
+            clip_speed: DEFAULT_CLIP_SPEED,
             balance: DEFAULT_BALANCE,
             lim_on: true,
             lim_lookahead_ms: 1.5,

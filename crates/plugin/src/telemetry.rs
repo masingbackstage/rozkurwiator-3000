@@ -30,7 +30,7 @@ use rozkurwiator_ui::{
 };
 
 use crate::learn::{self, LearnCapture, LearnRunner};
-use crate::params::RkParams;
+use crate::params::{CompareChoice, RkParams};
 
 /// Samples per history frame and per engine call in `process`.
 pub const FRAME_SAMPLES: usize = 256;
@@ -472,7 +472,8 @@ impl AudioTelemetry {
             if self.trigger.record(delayed, [out_l[i], out_r[i]], trigger) {
                 let snap = self.scope.input_buffer_mut();
                 self.trigger.copy_to(snap, sample_rate);
-                snap.delta = self.params.delta.value();
+                snap.delta =
+                    self.params.delta.value() && self.params.compare.value() != CompareChoice::Dry;
                 snap.ceiling = ceiling;
                 self.scope.publish();
             }

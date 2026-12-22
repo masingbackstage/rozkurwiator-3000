@@ -73,6 +73,11 @@ impl HoldBox {
         self.reset();
     }
 
+    /// The hold window, samples.
+    pub(crate) fn hold(&self) -> usize {
+        self.hold
+    }
+
     /// Clears the state.
     pub(crate) fn reset(&mut self) {
         self.block.fill(0);

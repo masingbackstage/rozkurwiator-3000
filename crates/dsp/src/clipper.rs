@@ -64,6 +64,7 @@ pub mod ride;
 pub mod shape;
 mod sigma_table;
 pub mod split;
+pub mod transparent;
 pub mod trim;
 
 pub use ride::RideTable;
@@ -71,7 +72,7 @@ pub use shape::{ShapeTables, sigma_for_shape};
 pub use trim::Trim;
 
 use crate::oversampling::{MAX_FACTOR_LOG2, Oversampler, RateFamily, latency_samples};
-use crate::params::EngineParams;
+use crate::params::{ClipMode, EngineParams};
 use crate::util::{DelayLine, db_to_lin, flush_denormal_f64};
 use envelope::HoldBox;
 use shape::{clip_antiderivative, clip_residual};
@@ -124,7 +125,7 @@ impl ClipperParams {
     /// Picks the clipper's fields out of the engine parameters.
     pub fn from_engine(p: &EngineParams) -> Self {
         Self {
-            on: p.clip_on,
+            on: p.clip_on && p.clip_mode == ClipMode::Clip,
             ceiling_db: p.ceiling_db,
             shape: p.clip_shape,
             detail: p.clip_detail,
@@ -1001,6 +1002,18 @@ impl DetailClipper {
     /// ride moves zero crossings and a per-sample ratio would explode there.
     pub fn gain_reduction_db(&self) -> f32 {
         self.gr_db
+    }
+
+    /// Whether the clipper is on and its output is fully clipped: no start-up, fade or
+    /// oversampling switch in progress.
+    pub(crate) fn is_settled(&self) -> bool {
+        self.params.on && self.gate >= 1.0 && self.warmup == 0
+    }
+
+    /// The input of the last [`DetailClipper::process`] call, delayed to line up with its
+    /// output. Only for calls of at most `max_block` frames.
+    pub(crate) fn aligned_input(&self) -> [&[f32]; 2] {
+        [&self.meter_buf[0], &self.meter_buf[1]]
     }
 
     /// Clips and trims a stereo block in place. The output is delayed by

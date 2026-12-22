@@ -41,13 +41,13 @@
 //!   the *gain-reduction density* `d`, a one-pole average ([`DENSITY_MS`]) of the duty cycle
 //!   of the demand: the deepest required reduction of the last [`DENSITY_HOLD_MS`] (so the
 //!   gaps between bass peaks do not count as silence), weighted by depth up to 1 at
-//!   [`DENSITY_FULL_DB`]. The release time goes geometrically from `τ_fast = 0.75τ` (at least
-//!   5 ms) at `d ≤ 0.35` to `τ_slow = 4τ` (at most 1 s) at `d ≥ 0.85` (smoothstep in between):
+//!   [`DENSITY_FULL_DB`]. The release time goes geometrically from [`AUTO_FAST_MS`]
+//!   at `d ≤ 0.35` to [`AUTO_SLOW_MS`] at `d ≥ 0.85` (smoothstep in between):
 //!   isolated hits and shallow limiting recover fast, deep sustained limiting recovers slowly
 //!   and does not pump. Every bit of held reduction costs loudness that Learn buys back with
 //!   Push, so the slow end is reserved for deep, continuous limiting (PLAN §4).
-//!   The Release knob therefore scales both ends (60 ms / 320 ms at the default 80 ms). The
-//!   density decays during idle stretches too (applied lazily when the envelope wakes up).
+//!   Both ends are fixed: with AUTO on, the Release knob has no effect (and is disabled in the
+//!   editor). The density decays during idle stretches too (applied lazily when the envelope wakes up).
 //!   The slow release on dense material keeps the reduction on the sustain as well as the
 //!   transient, which is what preserves the transient-to-sustain ratio of drums.
 //! - **LF hold.** An onset is the first sample at which the hold constrains the gain (within
@@ -86,17 +86,12 @@ pub const TP_MARGIN_DB: f32 = 0.03;
 pub const TP_SAFETY_MARGIN_DB: f32 = 0.005;
 /// Release of the TP safety stage, ms (manual release, LF hold on).
 pub const TP_SAFETY_RELEASE_MS: f32 = 20.0;
-/// Auto release after isolated peaks and under light limiting (density 0), as a multiple of
-/// the Release knob τ. Faster than manual, but not so fast that a hit's reduction is gone
-/// before its sustain (punch, PLAN §4).
-pub const AUTO_FAST_FACTOR: f32 = 0.75;
-/// Shortest auto release, ms.
-pub const AUTO_FAST_MIN_MS: f32 = 5.0;
-/// Auto release under dense limiting (density 1), as a multiple of τ.
-pub const AUTO_SLOW_FACTOR: f32 = 4.0;
-/// Longest auto release, ms. Held reduction costs loudness that Learn then buys back with
-/// Push (and so with clipping), so the slow end stays short.
-pub const AUTO_SLOW_MAX_MS: f32 = 1000.0;
+/// Auto release after isolated peaks and under light limiting (density 0), ms. Fast enough to
+/// give the level back between hits. Fixed: with AUTO on, the Release knob does nothing.
+pub const AUTO_FAST_MS: f32 = 30.0;
+/// Auto release under deep, continuous limiting (density 1), ms: the gain stays put instead of
+/// pumping. Held reduction costs loudness, so only deep limiting gets here.
+pub const AUTO_SLOW_MS: f32 = 600.0;
 /// Time constant of the gain-reduction density (a one-pole average of the duty cycle), ms.
 pub const DENSITY_MS: f32 = 400.0;
 /// Gain-reduction demand counts for this long after it happened, ms (bridges the gaps
@@ -106,7 +101,7 @@ pub const DENSITY_HOLD_MS: f32 = 30.0;
 /// counts proportionally. Limiting of a few dB (what the limiter does next to the clipper,
 /// up to about 3 dB on average with BALANCE handing it work) therefore stays near the fast
 /// end: it barely distorts with a fast release, and a slow one would only cost loudness.
-pub const DENSITY_FULL_DB: f32 = 7.0;
+pub const DENSITY_FULL_DB: f32 = 6.0;
 /// Density up to which auto release stays at its fast time (smoothstep up to
 /// [`DENSITY_HIGH`], geometric in time).
 pub const DENSITY_LOW: f32 = 0.35;
@@ -135,7 +130,7 @@ pub struct LimiterParams {
     pub ceiling_db: f32,
     /// Lookahead, ms, `0.5..=5`. Ignored by the TP safety stage.
     pub lookahead_ms: f32,
-    /// Release, ms, `10..=500`. Ignored by the TP safety stage.
+    /// Manual release, ms, `10..=500`. Ignored with `auto_release` and by the TP safety stage.
     pub release_ms: f32,
     /// Program-dependent release. Ignored by the TP safety stage.
     pub auto_release: bool,
@@ -330,7 +325,7 @@ impl Env {
             let m = x * x * (3.0 - 2.0 * x);
             k.rate_fast * (-m * k.ln_ratio).exp()
         };
-        // e^(−rate) to second order: rate ≤ 1/240 at 48 kHz, so the error is below 1.2e-8.
+        // e^(−rate) to second order: rate ≤ 1/880 at 44.1 kHz, so the error is below 3e-10.
         1.0 - rate * (1.0 - 0.5 * rate)
     }
 }
@@ -669,16 +664,12 @@ impl Limiter {
         } else {
             (p.release_ms.max(1.0), p.auto_release)
         };
-        let fast_ms = (AUTO_FAST_FACTOR * release_ms).max(AUTO_FAST_MIN_MS);
-        let slow_ms = (AUTO_SLOW_FACTOR * release_ms)
-            .min(AUTO_SLOW_MAX_MS)
-            .max(fast_ms);
         self.coefs = Coefs {
             auto,
             release: pole(release_ms, sr),
-            rate_fast: 1.0 / (fast_ms * 0.001 * sr),
-            rate_slow: 1.0 / (slow_ms * 0.001 * sr),
-            ln_ratio: (slow_ms / fast_ms).ln(),
+            rate_fast: 1.0 / (AUTO_FAST_MS * 0.001 * sr),
+            rate_slow: 1.0 / (AUTO_SLOW_MS * 0.001 * sr),
+            ln_ratio: (AUTO_SLOW_MS / AUTO_FAST_MS).ln(),
             density_coef: 1.0 - pole(DENSITY_MS, sr),
             density_ln_pole: -1.0 / (DENSITY_MS * 0.001 * sr),
             density_hold: (DENSITY_HOLD_MS * 0.001 * sr) as u32,

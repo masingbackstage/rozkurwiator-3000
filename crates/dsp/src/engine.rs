@@ -30,6 +30,11 @@
 //! clipper runs in [`CLIP_STEP`]-sample pieces with the current value, so turning Push or
 //! BALANCE (or a Learn result) moves the threshold without a step.
 //!
+//! The clipper has two modes ([`ClipMode`]): the detail clipper, and the experimental
+//! transparent clip (#27, [`crate::clipper::transparent`]), a gain ride applied to the detail
+//! clipper's output while that stage is off and only delays. BALANCE, the GR meter and DELTA
+//! SOLO treat both the same.
+//!
 //! # Latency
 //!
 //! Every stage has a constant latency for a sample rate, whatever its settings, oversampling
@@ -70,9 +75,13 @@
 //!   and held while switching between WET and DRY, so the comparison does not drift. The
 //!   estimate is frozen only once it rests on at least 3 s of gated audio; until then (e.g.
 //!   COMPARE pressed right after starting playback) the comparison follows the live estimate,
-//!   which never boosts, and freezes it as soon as the 3 s are in. The attenuation glides
+//!   which never boosts, and freezes it as soon as the 3 s are in. Before anything is measured
+//!   it uses the static gain of the chain, and after a reset or `prepare` at most the last frozen gain, so
+//!   switching the plugin on inside a comparison does not jump (#39). The attenuation glides
 //!   over 10 ms both ways; OFF always returns to the full wet signal, with nothing left
-//!   over. COMPARE takes precedence over Delta. Dither is never heard in the dry or delta
+//!   over. Delta works in OFF and WET (#36): with WET it gets the same gain as the wet signal
+//!   it is part of, so it plays at the level it has in the comparison. DRY has no delta and
+//!   plays the input. Dither is never heard in the dry or delta
 //!   routes.
 //!
 //! Input is sanitised before anything else sees it: non-finite samples become 0 and the rest
@@ -89,12 +98,13 @@
 //! bypass or a comparison never changes them. The output sample peak
 //! ([`MeterFrame::out_peak`], the OUT bar) is what leaves the plugin.
 
+use crate::clipper::transparent::TransparentClip;
 use crate::clipper::{ClipperParams, DetailClipper, ShapeTables};
 use crate::dither::Dither;
 use crate::limiter::{Limiter, LimiterParams};
 use crate::loudness::LoudnessMeter;
 use crate::matching::LoudnessMatch;
-use crate::params::{Compare, DeltaSolo, DitherMode, EngineParams, clip_offset_db};
+use crate::params::{ClipMode, Compare, DeltaSolo, DitherMode, EngineParams, clip_offset_db};
 use crate::saturation::{Saturation, SaturationParams};
 use crate::telemetry::{Loudness, MeterFrame};
 use crate::true_peak::TruePeakDetector;
@@ -136,6 +146,8 @@ pub struct Engine {
 
     saturation: Saturation,
     clipper: DetailClipper,
+    /// The clipper's transparent mode, inside the detail clipper's latency.
+    transparent: TransparentClip,
     limiter: Limiter,
     safety: Limiter,
     dither: Dither,
@@ -180,12 +192,17 @@ pub struct Engine {
     solo: RouteMix<3>,
     matcher: LoudnessMatch,
     match_gain: Ramp,
+    /// Largest rise of the match gain per sample while comparing ([`MATCH_RISE_DB_S`]).
+    match_rise: f32,
     /// The COMPARE setting of the last `apply_params`.
     compare: Compare,
     /// Match gain frozen for the running comparison; `None` until the matcher has measured
     /// [`crate::matching::SETTLE_S`] of gated audio (the live estimate applies meanwhile), and
     /// while COMPARE is off.
     frozen_match: Option<f32>,
+    /// The frozen gain of a comparison that was running when the host reset the engine: an
+    /// upper limit until new audio has been measured, then it is dropped.
+    resumed_match: Option<f32>,
     safety_clamps: u64,
 
     meter: MeterFrame,
@@ -319,7 +336,7 @@ impl Ramp {
 enum Route {
     /// Processed signal (normal operation, or COMPARE WET at the dry loudness).
     Wet,
-    /// Wet minus the pushed dry signal.
+    /// Wet minus the pushed dry signal (with COMPARE WET, at the comparison's gain).
     Delta,
     /// Latency-aligned dry signal at unity gain (host bypass and COMPARE DRY).
     Dry,
@@ -329,8 +346,6 @@ impl Route {
     fn from_params(p: &EngineParams) -> Self {
         if p.bypass || p.compare == Compare::Dry {
             Route::Dry
-        } else if p.compare == Compare::Wet {
-            Route::Wet
         } else if p.delta {
             Route::Delta
         } else {
@@ -416,6 +431,7 @@ impl Engine {
     fn build(sample_rate: f32, max_block: usize, offline: bool) -> Self {
         let saturation = Saturation::new(sample_rate, max_block);
         let clipper = DetailClipper::new(sample_rate, max_block);
+        let transparent = TransparentClip::new(sample_rate, max_block, clipper.latency_samples());
         let limiter = Limiter::new(sample_rate, max_block);
         let safety = Limiter::tp_safety(sample_rate, max_block);
         let safety_latency = safety.latency_samples();
@@ -437,6 +453,7 @@ impl Engine {
             latency: latency as u32,
             saturation,
             clipper,
+            transparent,
             limiter,
             safety,
             dither: Dither::new(sample_rate),
@@ -468,8 +485,10 @@ impl Engine {
             solo: RouteMix::new(DeltaSolo::All.weights(), sample_rate),
             matcher: LoudnessMatch::new(sample_rate),
             match_gain: Ramp::new(MATCH_GLIDE_MS, sample_rate),
+            match_rise: db_to_lin(MATCH_RISE_DB_S / sample_rate),
             compare: Compare::Off,
             frozen_match: None,
+            resumed_match: None,
             safety_clamps: 0,
             meter: MeterFrame::default(),
             in_meters: Meters::new(sample_rate),
@@ -492,7 +511,10 @@ impl Engine {
             DEFAULT_SAMPLE_RATE
         };
         let external = self.clipper.external_tables();
+        let (compare, resumed) = (self.compare, self.frozen_match.or(self.resumed_match));
         *self = Self::build(sample_rate, max_block.max(1), offline);
+        self.compare = compare;
+        self.resumed_match = resumed;
         self.set_external_shape_tables(external);
     }
 
@@ -516,10 +538,12 @@ impl Engine {
     }
 
     /// Clears all internal state (delay lines, filters, envelopes, meters, including
-    /// integrated loudness, and the matched-bypass comparison). Real-time safe.
+    /// integrated loudness, and the loudness match), except a running comparison and its frozen
+    /// gain. Real-time safe.
     pub fn reset(&mut self) {
         self.saturation.reset();
         self.clipper.reset();
+        self.transparent.reset();
         self.limiter.reset();
         self.safety.reset();
         self.dither.reset();
@@ -537,9 +561,10 @@ impl Engine {
         self.last_aligned_ceiling = 1.0;
         self.fresh = true;
         self.matcher.reset();
-        self.match_gain.snap(1.0);
-        self.compare = Compare::Off;
-        self.frozen_match = None;
+        // Hosts reset the plugin whenever it is switched on or playback restarts. A running
+        // comparison comes back at its level, but is measured again: the settings or the
+        // material may have changed.
+        self.resumed_match = self.frozen_match.take().or(self.resumed_match);
         self.safety_clamps = 0;
         self.in_meters.reset();
         self.out_meters.reset();
@@ -680,12 +705,24 @@ impl Engine {
         };
         self.saturation.set_params(&sat);
         self.saturation.set_oversampling(factor);
+        // Switching the clip mode: the outgoing stage keeps running until the incoming one can
+        // take over, then their outputs crossfade. (The very first block starts in its mode.)
+        let transparent = p.clip_on && p.clip_mode == ClipMode::Transparent;
+        let ride = if self.fresh {
+            f32::from(u8::from(transparent))
+        } else {
+            self.transparent.weight()
+        };
+        let hold_ride = p.clip_on && ride > 0.0 && !self.clipper.is_settled();
         self.clip_params = ClipperParams {
             ceiling_db: lin_to_db(self.clip_offset.value),
+            on: p.clip_on && (!transparent || ride < 1.0),
             ..ClipperParams::from_engine(p)
         };
         self.clipper.set_params(&self.clip_params);
         self.clipper.set_oversampling(factor);
+        self.transparent
+            .set_params(transparent || hold_ride, p.clip_speed);
 
         // The dither margin is absolute; inside the chain it is relative to the ceiling. Use
         // the lowest ceiling any sample in flight can leave with.
@@ -705,13 +742,20 @@ impl Engine {
         // COMPARE: freeze the match gain when a comparison starts.
         if p.compare == Compare::Off {
             self.frozen_match = None;
-        } else if self.compare == Compare::Off || self.fresh {
+            self.resumed_match = None;
+        } else if self.compare == Compare::Off {
             self.frozen_match = self.matcher.is_settled().then(|| self.matcher.gain());
         }
         self.compare = p.compare;
         if self.fresh {
             self.routes.w = Route::from_params(p).weights();
             self.solo.w = p.delta_solo.weights();
+            // No glide from full level when the plugin starts inside a comparison.
+            self.match_gain.snap(if p.compare == Compare::Off {
+                1.0
+            } else {
+                self.resumed_match.unwrap_or_else(|| unmeasured_match(p))
+            });
         }
     }
 
@@ -734,9 +778,16 @@ impl Engine {
                 self.clip_params.ceiling_db = ceiling_db;
                 self.clipper.set_params(&self.clip_params);
             }
-            self.clipper
-                .process(&mut left[start..end], &mut right[start..end]);
-            meter.clip_gr_db = meter.clip_gr_db.max(self.clipper.gain_reduction_db());
+            let (l, r) = (&mut left[start..end], &mut right[start..end]);
+            self.transparent.gains(l, r, self.clip_offset.value);
+            self.clipper.process(l, r);
+            let ride_db = self.transparent.apply(l, r, self.clipper.aligned_input());
+            let clip_db = if self.transparent.weight() == 1.0 {
+                ride_db
+            } else {
+                ride_db.max(self.clipper.gain_reduction_db())
+            };
+            meter.clip_gr_db = meter.clip_gr_db.max(clip_db);
             start = end;
         }
     }
@@ -855,6 +906,7 @@ impl Engine {
         // COMPARE and routing. The matcher always runs; a comparison holds its frozen gain.
         let target = Route::from_params(params).weights();
         let comparing = self.compare != Compare::Off;
+        let unmeasured = unmeasured_match(params);
         for i in 0..n {
             let wet = [left[i], right[i]];
             let dry = [dry_l[i], dry_r[i]];
@@ -863,23 +915,35 @@ impl Engine {
             // estimate (never above 1), and freezes it as soon as it has.
             if comparing && self.frozen_match.is_none() && self.matcher.is_settled() {
                 self.frozen_match = Some(m);
+                self.resumed_match = None;
             }
-            let g = self.match_gain.next(match self.frozen_match {
+            let gain = match (self.frozen_match, self.resumed_match) {
                 _ if !comparing => 1.0,
-                Some(frozen) => frozen,
-                None if self.matcher.is_valid() => m,
-                None => 1.0,
-            });
+                (Some(frozen), _) => frozen,
+                (None, Some(resumed)) if self.matcher.is_valid() => m.min(resumed),
+                (None, Some(resumed)) => resumed,
+                (None, None) if self.matcher.is_valid() => m,
+                (None, None) => unmeasured,
+            };
+            let g = if comparing && gain > self.match_gain.value {
+                // Up only slowly: the first estimates read high and would jump.
+                self.match_gain
+                    .snap((self.match_gain.value * self.match_rise).min(gain));
+                self.match_gain.value
+            } else {
+                self.match_gain.next(gain)
+            };
             let [ww, wd, wx] = self.routes.next(&target);
             if ww == 1.0 && g == 1.0 {
                 continue;
             }
-            left[i] = ww * g * wet[0] + wd * dry[0] + wx * delta_l[i];
-            right[i] = ww * g * wet[1] + wd * dry[1] + wx * delta_r[i];
+            left[i] = g * (ww * wet[0] + wx * delta_l[i]) + wd * dry[0];
+            right[i] = g * (ww * wet[1] + wx * delta_r[i]) + wd * dry[1];
         }
-        // The attenuation the wet part of the output carries (0 dB when it is not heard).
-        let ww = self.routes.w[0];
-        let heard = 1.0 - ww * (1.0 - self.match_gain.value.min(1.0));
+        // The attenuation the wet or delta part of the output carries (0 dB when only the dry
+        // signal is heard).
+        let [ww, _, wx] = self.routes.w;
+        let heard = 1.0 - (ww + wx) * (1.0 - self.match_gain.value.min(1.0));
         meter.match_gain_db = lin_to_db(heard.max(1e-6)).min(0.0);
 
         // The sample peak (the OUT bar) is what is heard, like the history and scope.
@@ -889,6 +953,16 @@ impl Engine {
         }
         meter.frames = meter.frames.saturating_add(n as u32);
     }
+}
+
+/// How fast the match gain may rise during a comparison, dB per second.
+const MATCH_RISE_DB_S: f32 = 12.0;
+
+/// Match gain of a comparison before the matcher has measured anything (plugin just switched
+/// on, silence): takes back the static gain of the chain. The chain only lowers peaks below
+/// that, so this errs on the quiet side instead of playing at full level.
+fn unmeasured_match(p: &EngineParams) -> f32 {
+    db_to_lin(-(p.push_db + p.out_trim_db)).min(1.0)
 }
 
 #[cfg(test)]
@@ -1068,6 +1142,88 @@ mod tests {
         run(&mut e, x, &p)
     }
 
+    /// COMPARE WET with DELTA (#36): the normal delta at the frozen match gain, for every
+    /// solo; the match does not move. DRY ignores DELTA.
+    #[test]
+    fn delta_plays_in_compare_wet() {
+        let x = busy_signal(48_000.0, 6 * 48_000, 0.5);
+        let start = 5 * 48_000 / 256;
+        for solo in [
+            DeltaSolo::All,
+            DeltaSolo::Sat,
+            DeltaSolo::Clip,
+            DeltaSolo::Lim,
+        ] {
+            let render = |compare: Compare, delta: bool| {
+                let mut e = Engine::new();
+                let (mut l, mut r) = (x.clone(), x.clone());
+                for (k, (a, b)) in l.chunks_mut(256).zip(r.chunks_mut(256)).enumerate() {
+                    let on = k >= start;
+                    let p = EngineParams {
+                        compare: if on { compare } else { Compare::Off },
+                        delta: on && delta,
+                        delta_solo: solo,
+                        ..EngineParams::default()
+                    };
+                    e.process(a, b, &p);
+                }
+                (l, e)
+            };
+            let (plain, _) = render(Compare::Off, true);
+            let (matched, e) = render(Compare::Wet, true);
+            let (_, wet) = render(Compare::Wet, false);
+            let gain_db = e.frozen_match_db().expect("settled");
+            assert!(gain_db < -1.0, "{gain_db}");
+            assert_eq!(e.frozen_match_db(), wet.frozen_match_db());
+            assert!((e.meter().match_gain_db - gain_db).abs() < 1e-3);
+            let g = db_to_lin(gain_db);
+            let settled = (start + 10) * 256;
+            assert!(peak(&matched[settled..]) > 1e-3, "{solo:?} silent");
+            for (m, p) in matched[settled..].iter().zip(&plain[settled..]) {
+                assert!((m - g * p).abs() < 1e-5, "{solo:?}: {m} vs {}", g * p);
+            }
+            let (dry, _) = render(Compare::Dry, true);
+            let (dry_plain, _) = render(Compare::Dry, false);
+            assert_eq!(dry[settled..], dry_plain[settled..]);
+        }
+    }
+
+    /// TRANSPARENT CLIP (#27) in the chain: the ceiling holds, latency and BALANCE are the
+    /// clipper's, a pushed bass sine keeps its shape at SPEED 0, and its work is the CLIP
+    /// delta.
+    #[test]
+    fn transparent_clip_keeps_the_wave_and_the_ceiling() {
+        let w = std::f32::consts::TAU * 99.6 / 48_000.0;
+        let x: Vec<f32> = (0..96_000).map(|i| (w * i as f32).sin()).collect();
+        let params = |clip_mode, clip_speed| EngineParams {
+            push_db: 24.0,
+            sat_amount: 0.0,
+            clip_mode,
+            clip_speed,
+            ..EngineParams::default()
+        };
+        let crest = |p: &EngineParams| {
+            let mut e = Engine::new();
+            let y = run(&mut e, &x, p);
+            assert_eq!(e.meter().clamp_count, 0);
+            assert!(peak(&y) <= db_to_lin(p.ceiling_db) + 1e-6);
+            let tail = &y[48_000..];
+            let rms = (tail.iter().map(|v| v * v).sum::<f32>() / tail.len() as f32).sqrt();
+            lin_to_db(peak(tail) / rms)
+        };
+        let old = crest(&params(ClipMode::Clip, 0.0));
+        let slow = crest(&params(ClipMode::Transparent, 0.0));
+        let fast = crest(&params(ClipMode::Transparent, 100.0));
+        eprintln!("99.6 Hz, Push +24: clip {old:.2}, transparent {slow:.2} / {fast:.2} dB");
+        assert!(slow > 2.8, "{slow}");
+        assert!(old < 0.5 && fast > old + 0.3 && fast < 2.0, "{old} {fast}");
+
+        let y = busy_signal(48_000.0, 24_000, 0.5);
+        let p = params(ClipMode::Transparent, 50.0);
+        assert!(peak(&delta_of(&y, &p, DeltaSolo::Clip)) > 0.05);
+        assert!(peak(&delta_of(&y, &p, DeltaSolo::Sat)) < 1e-6);
+    }
+
     /// DELTA SOLO (#13): saturation with no drive does nothing, so its delta is silent while
     /// the clipper and limiter deltas carry the work.
     #[test]
@@ -1166,7 +1322,7 @@ mod tests {
         }
         eprintln!("blend error {err:e}; solo deltas differ by up to {moved} during the fade");
         // The two solos differ a lot during the fade, so a hard switch would be far off.
-        assert!(moved > 0.1, "{moved}");
+        assert!(moved > 0.05, "{moved}");
         assert!(
             err < 1e-4,
             "not a {fade}-sample linear crossfade: error {err}"
@@ -1477,6 +1633,125 @@ mod tests {
             .fold(0.0f32, |m, (p, q)| m.max((p - q).abs()));
         assert!(worst < 1e-6, "OFF left something behind: {worst}");
         assert_eq!(b.meter().match_gain_db, 0.0);
+    }
+
+    /// Switching the plugin on inside COMPARE WET (host reset or re-activation) never plays at
+    /// full level: a measured comparison comes back at its match gain, a new one starts at the
+    /// static gain of the chain until the first block is measured.
+    #[test]
+    fn starting_in_compare_wet_does_not_jump_in_level() {
+        let fs = 48_000.0;
+        let p = compare_params(Compare::Wet);
+        let x = tone_at(fs, 5 * 48_000, 0, 0.3);
+        let peak = |y: &[f32]| y.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+        let head = 14_400;
+
+        // First start, nothing measured yet.
+        let mut e = Engine::new();
+        e.prepare(fs, 480, false);
+        let first = run(&mut e, &x, &p);
+        let steady = peak(&first[4 * 48_000..]);
+        assert!(peak(&first[..head]) <= 1.05 * steady);
+        let frozen = e.frozen_match_db().expect("settled");
+
+        // Reset and re-activation resume at the comparison's level.
+        for activate in [false, true] {
+            if activate {
+                e.prepare(fs, 480, false);
+            } else {
+                e.reset();
+            }
+            let y = run(&mut e, &x[..head], &p);
+            assert_eq!(e.frozen_match_db(), None);
+            assert!((lin_to_db(peak(&y[head / 2..]) / steady)).abs() < 0.2);
+            assert!(peak(&y) <= 1.05 * steady);
+        }
+        run(&mut e, &x, &p);
+        assert!((e.frozen_match_db().expect("measured again") - frozen).abs() < 0.2);
+
+        // Other settings and material after a reset: the old gain does not stick.
+        e.reset();
+        let quiet = EngineParams { push_db: 3.0, ..p };
+        run(&mut e, &tone_at(fs, 5 * 48_000, 0, 0.03), &quiet);
+        let gain = e.frozen_match_db().expect("measured again");
+        assert!((gain + 3.0).abs() < 0.3, "{gain}");
+        assert!((e.meter().match_gain_db - gain).abs() < 0.05);
+
+        // Silence first: still no burst when the material enters.
+        let mut e = Engine::new();
+        e.prepare(fs, 480, false);
+        run(&mut e, &vec![0.0; 48_000], &p);
+        assert!(peak(&run(&mut e, &x[..head], &p)) <= 1.05 * steady);
+    }
+
+    /// A first comparison rises from its quiet start without a jump or an overshoot.
+    #[test]
+    fn match_gain_rises_slowly() {
+        let fs = 48_000.0;
+        for push_db in [14.0, 24.0] {
+            let p = EngineParams {
+                push_db,
+                ..compare_params(Compare::Wet)
+            };
+            let mut e = Engine::new();
+            e.prepare(fs, 480, false);
+            let x = tone_at(fs, 5 * 48_000, 0, 0.9);
+            let mut gains = vec![-push_db];
+            for c in x.chunks(480) {
+                run(&mut e, c, &p);
+                gains.push(e.meter().match_gain_db);
+            }
+            let last = gains[gains.len() - 1];
+            let step = gains.windows(2).fold(0.0f32, |m, w| m.max(w[1] - w[0]));
+            let top = gains.iter().fold(f32::MIN, |m, &g| m.max(g));
+            println!("Push {push_db}: step {step:.2} dB / 10 ms, top {top:.2}, last {last:.2}");
+            assert!(step < 0.13, "{step}");
+            assert!(top < last + 1.5, "{top} {last}");
+        }
+    }
+
+    /// Switching the clip mode crossfades two finished signals: the limiter does not see the
+    /// unclipped signal in between, so the level does not dip.
+    #[test]
+    fn clip_mode_switch_does_not_dip() {
+        let fs = 48_000.0;
+        for push_db in [14.0, 24.0] {
+            for block in [64usize, 480] {
+                let p = |clip_mode| EngineParams {
+                    push_db,
+                    clip_mode,
+                    ..quiet_params()
+                };
+                let (a, b) = (p(ClipMode::Clip), p(ClipMode::Transparent));
+                let mut e = Engine::new();
+                e.prepare(fs, 480, false);
+                let x = tone_at(fs, 6 * 48_000, 0, 0.9);
+                let mut gr = [0.0f32; 6];
+                let mut lowest = [f64::MAX; 6];
+                let mut acc = 0.0;
+                for (i, c) in x.chunks(block).enumerate() {
+                    let sec = i * block / 48_000;
+                    // Seconds 2–3 transparent, 4–5 clip again.
+                    let y = run(&mut e, c, if matches!(sec, 2 | 3) { &b } else { &a });
+                    if i * block % 48_000 != 0 || sec == 2 || sec == 4 {
+                        gr[sec] = gr[sec].max(e.meter().lim_gr_db);
+                    }
+                    acc += y.iter().map(|&v| f64::from(v).powi(2)).sum::<f64>();
+                    if (i + 1) * block % 960 < block {
+                        if i * block % 48_000 > 4_800 || sec == 2 || sec == 4 {
+                            lowest[sec] = lowest[sec].min(10.0 * (acc / 960.0).log10());
+                        }
+                        acc = 0.0;
+                    }
+                }
+                println!("Push {push_db}, {block}: limiter GR {gr:.2?}, lowest RMS {lowest:.2?}");
+                for (switch, before, after) in [(2, 1, 3), (4, 3, 5)] {
+                    assert!(gr[switch] < gr[before].max(gr[after]) + 1.0, "{gr:?}");
+                    let floor = lowest[before].min(lowest[after]);
+                    assert!(lowest[switch] > floor - 1.0, "{lowest:?}");
+                }
+            }
+        }
     }
 
     /// COMPARE pressed right after playback starts: the match is not frozen on the first

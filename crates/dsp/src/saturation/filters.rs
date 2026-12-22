@@ -1,18 +1,16 @@
-//! Base-rate filters of the saturation: the tilt pre/de-emphasis pair and the 5 Hz DC
+//! Base-rate filters of the saturation: the pre/de-emphasis pair and the 5 Hz DC
 //! blocker. All first order, bilinear transform, `f64` coefficients and state.
 
 use crate::util::flush_denormal_f64;
 
-/// Midpoint (geometric centre) of the tilt shelves in Hz.
+/// Midpoint (geometric centre) of the emphasis shelves in Hz.
 ///
-/// The pre-emphasis is a first-order high shelf with unity gain at DC and `−TILT` dB at
-/// Nyquist; its pole and zero sit at `fc·√G` and `fc/√G` (`G` the linear shelf gain). At the
-/// maximum 6 dB tilt (48 kHz) the drive into the curve is -0.2 dB at 500 Hz, -0.6 dB at 1 kHz,
-/// -3 dB at 3 kHz, -4.4 dB at 5 kHz and -5.6 dB at 10 kHz; at the default 2 dB it is -0.2,
-/// -1.0, -1.5 and -1.9 dB at 1, 3, 5 and 10 kHz. 3 kHz keeps kick, bass and the body of
+/// The pre-emphasis is a first-order high shelf with unity gain at DC and `−EMPHASIS_DB` at
+/// Nyquist; its pole and zero sit at `fc·√G` and `fc/√G` (`G` the linear shelf gain). At 2 dB
+/// (48 kHz) the drive into the curve is -0.2, -1.0, -1.5 and -1.9 dB at 1, 3, 5 and 10 kHz. 3 kHz keeps kick, bass and the body of
 /// vocals and guitars fully driven while cymbals, air and the upper harmonics of transients
 /// saturate less.
-pub const TILT_SHELF_HZ: f64 = 3_000.0;
+pub const EMPHASIS_SHELF_HZ: f64 = 3_000.0;
 
 /// Cutoff of the DC blocker on the residual (PLAN.md: HP5Hz).
 pub const DC_CUTOFF_HZ: f64 = 5.0;
@@ -39,19 +37,19 @@ impl FirstOrder {
         }
     }
 
-    /// Pre-emphasis: high shelf with gain 1 at DC and `−tilt_db` at Nyquist, centred on
-    /// [`TILT_SHELF_HZ`].
-    pub fn pre_emphasis(tilt_db: f64, sample_rate: f64) -> Self {
+    /// Pre-emphasis: high shelf with gain 1 at DC and `−emphasis_db` at Nyquist, centred on
+    /// [`EMPHASIS_SHELF_HZ`].
+    pub fn pre_emphasis(emphasis_db: f64, sample_rate: f64) -> Self {
         let mut s = Self::identity();
-        s.set_shelf(-tilt_db, sample_rate);
+        s.set_shelf(-emphasis_db, sample_rate);
         s
     }
 
     /// De-emphasis: the exact reciprocal of [`FirstOrder::pre_emphasis`] (its poles are the
     /// pre-emphasis zeros and vice versa).
-    pub fn de_emphasis(tilt_db: f64, sample_rate: f64) -> Self {
+    pub fn de_emphasis(emphasis_db: f64, sample_rate: f64) -> Self {
         let mut s = Self::identity();
-        s.set_shelf(tilt_db, sample_rate);
+        s.set_shelf(emphasis_db, sample_rate);
         s
     }
 
@@ -69,12 +67,12 @@ impl FirstOrder {
     }
 
     /// Sets the coefficients of a high shelf with gain 1 at DC and `gain_db` at Nyquist,
-    /// centred on [`TILT_SHELF_HZ`] (bilinear, prewarped at the centre). Keeps the state.
+    /// centred on [`EMPHASIS_SHELF_HZ`] (bilinear, prewarped at the centre). Keeps the state.
     ///
     /// Analog prototype `H(s) = G·(s + ω/√G) / (s + ω·√G)`; `gain_db` and `−gain_db` give
     /// exactly reciprocal transfer functions.
     pub fn set_shelf(&mut self, gain_db: f64, sample_rate: f64) {
-        let fc = TILT_SHELF_HZ.min(0.45 * sample_rate);
+        let fc = EMPHASIS_SHELF_HZ.min(0.45 * sample_rate);
         let k = (std::f64::consts::PI * fc / sample_rate).tan();
         let g = 10f64.powf(gain_db / 20.0);
         let sg = g.sqrt();
@@ -121,7 +119,7 @@ mod tests {
         let db = |f: f64| 20.0 * pre.magnitude(f, fs).log10();
         assert!(db(1e-3).abs() < 1e-9);
         assert!((db(24_000.0) + 6.0).abs() < 1e-9);
-        assert!((db(TILT_SHELF_HZ) + 3.0).abs() < 1e-9);
+        assert!((db(EMPHASIS_SHELF_HZ) + 3.0).abs() < 1e-9);
         let de = FirstOrder::de_emphasis(6.0, fs);
         for f in [10.0, 1000.0, 5000.0, 20_000.0] {
             let p = pre.magnitude(f, fs) * de.magnitude(f, fs);

@@ -285,7 +285,9 @@ pub fn draw_knob(
     normalized: f32,
     bipolar: bool,
     color: Color32,
+    redline: Option<f32>,
 ) {
+    let red_from = redline.map_or(f32::INFINITY, knob_angle);
     let n = size.art_pixels();
     buf.resize(n, n);
     buf.clear(Color32::TRANSPARENT);
@@ -313,7 +315,12 @@ pub fn draw_knob(
             buf.put(
                 x as i32,
                 y as i32,
-                if lit { color } else { crate::theme::KNOB_TRACK },
+                match (ang >= red_from, lit) {
+                    (true, true) => crate::theme::KNOB_REDLINE,
+                    (true, false) => crate::theme::KNOB_REDLINE_TRACK,
+                    (false, true) => color,
+                    (false, false) => crate::theme::KNOB_TRACK,
+                },
             );
         }
     }
@@ -360,21 +367,35 @@ mod tests {
     }
 
     #[test]
+    fn redline_marks_the_track_and_the_arc() {
+        let mut buf = PixelBuf::new(1, 1);
+        let col = Color32::GREEN;
+        let count = |b: &PixelBuf, c| b.pixels().iter().filter(|&&p| p == c).count();
+        draw_knob(&mut buf, KnobSize::Medium, 0.3, false, col, Some(0.45));
+        assert!(count(&buf, crate::theme::KNOB_REDLINE_TRACK) > 10);
+        assert_eq!(count(&buf, crate::theme::KNOB_REDLINE), 0);
+        draw_knob(&mut buf, KnobSize::Medium, 1.0, false, col, Some(0.45));
+        assert_eq!(count(&buf, crate::theme::KNOB_REDLINE_TRACK), 0);
+        assert!(count(&buf, crate::theme::KNOB_REDLINE) > 10);
+        assert!(count(&buf, col) > 10);
+    }
+
+    #[test]
     fn knob_arc_follows_value() {
         let mut buf = PixelBuf::new(1, 1);
         let col = Color32::RED;
-        draw_knob(&mut buf, KnobSize::Small, 1.0, false, col);
+        draw_knob(&mut buf, KnobSize::Small, 1.0, false, col, None);
         assert_eq!(buf.width(), 20);
         // Full value: the lower-left and lower-right ends of the ring are both lit.
         let lit = |b: &PixelBuf| b.pixels().iter().filter(|&&p| p == col).count();
         let full = lit(&buf);
-        draw_knob(&mut buf, KnobSize::Small, 0.0, false, col);
+        draw_knob(&mut buf, KnobSize::Small, 0.0, false, col, None);
         assert_eq!(lit(&buf), 0);
-        draw_knob(&mut buf, KnobSize::Small, 0.5, false, col);
+        draw_knob(&mut buf, KnobSize::Small, 0.5, false, col, None);
         let half = lit(&buf);
         assert!(half > full / 3 && half < full * 2 / 3, "{half} of {full}");
         // Bipolar at the centre lights nothing.
-        draw_knob(&mut buf, KnobSize::Small, 0.5, true, col);
+        draw_knob(&mut buf, KnobSize::Small, 0.5, true, col, None);
         assert_eq!(lit(&buf), 0);
         // The pointer at 0.5 points straight up from the centre.
         assert_eq!(buf.get(10, 4), Some(crate::theme::KNOB_POINTER));

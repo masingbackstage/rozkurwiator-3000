@@ -67,9 +67,8 @@ fn process_and_reset_do_not_allocate() {
         },
         EngineParams {
             oversampling: Oversampling::X2,
-            clip_on: false,
             lim_on: false,
-            mid_side: true,
+            clip_mode: rozkurwiator_dsp::ClipMode::Transparent,
             true_peak: false,
             ..base
         },

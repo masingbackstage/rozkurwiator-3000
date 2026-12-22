@@ -2,7 +2,7 @@
 //!
 //! Preset files store plain values (dB, %, ms; toggles 0/1, choices by index) keyed by the
 //! stable parameter IDs, so they stay readable and survive range changes. Parameters missing
-//! from a file load at their defaults; version 1 files are brought up to date (see
+//! from a file load at their defaults; older files are brought up to date (see
 //! [`PRESET_FORMAT`]). File IO happens only on the GUI thread.
 
 use std::collections::BTreeMap;
@@ -16,8 +16,9 @@ use crate::spec::ParamId;
 use crate::state::{DEFAULT_TARGET_LUFS, Snapshot};
 
 /// Version written into preset files. 2 added BALANCE (#15) and dropped the module switches
-/// (#9); version 1 files are brought up to date when they load.
-pub const PRESET_FORMAT: u32 = 2;
+/// (#9). 3 has the larger DRIVE range (#30) and the clip mode (#27). Older files are brought
+/// up to date when they load.
+pub const PRESET_FORMAT: u32 = 3;
 
 /// A preset: a name, a target loudness and plain parameter values.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -91,10 +92,12 @@ impl Preset {
                 snapshot.set(id, id.normalize(plain));
             }
         }
-        if self.format < 2 {
+        if self.format < 3 {
+            // A DRIVE missing from an old file meant the old default, 30%: rescaled as well.
             snapshot.apply_legacy(
-                !self.params.contains_key(ParamId::Balance.key()),
-                self.params.get("sat_on") == Some(&0.0),
+                self.format < 2 && !self.params.contains_key(ParamId::Balance.key()),
+                self.format < 2 && self.params.get("sat_on") == Some(&0.0),
+                true,
             );
         }
         snapshot.target_lufs = if self.target_lufs.is_finite() {
@@ -264,7 +267,6 @@ mod tests {
                 "Default -4 LUFS",
                 "Club smash -3",
                 "Transparent -6",
-                "Wide sides -5",
                 "Warm tape -5",
                 "Streaming -9",
                 "Init"
@@ -283,9 +285,7 @@ mod tests {
             ParamId::SatMix.default_normalized()
         );
 
-        let wide = presets[3].snapshot(&base);
-        assert_eq!(wide.get(ParamId::Ms), 1.0);
-        let streaming = presets[5].snapshot(&base);
+        let streaming = presets[4].snapshot(&base);
         assert_eq!(
             ParamId::Ceiling.unnormalize(streaming.get(ParamId::Ceiling)),
             -1.0
@@ -343,6 +343,11 @@ mod tests {
             ParamId::Balance.unnormalize(s.get(ParamId::Balance)),
             rozkurwiator_dsp::DEFAULT_BALANCE
         );
+        assert!((ParamId::SatAmt.unnormalize(s.get(ParamId::SatAmt)) - 13.444).abs() < 1e-2);
+
+        let new =
+            Preset::from_json(r#"{"name":"new","format":3,"params":{"sat_amt":30}}"#).unwrap();
+        let s = new.snapshot(&live);
         assert!((ParamId::SatAmt.unnormalize(s.get(ParamId::SatAmt)) - 30.0).abs() < 1e-3);
     }
 
@@ -359,7 +364,7 @@ mod tests {
     fn user_presets_save_and_reload() {
         let dir = temp_dir("save");
         let mut store = PresetStore::new(Some(dir.clone()));
-        assert_eq!(store.presets().len(), 7);
+        assert_eq!(store.presets().len(), 6);
         assert_eq!(store.next_user_name(), "User 1");
 
         let mut s = Snapshot::default();
@@ -369,13 +374,13 @@ mod tests {
         fs::write(dir.join("broken.json"), "{").unwrap();
 
         let reloaded = PresetStore::new(Some(dir.clone()));
-        let names: Vec<&str> = reloaded.presets()[7..]
+        let names: Vec<&str> = reloaded.presets()[6..]
             .iter()
             .map(|p| p.name.as_str())
             .collect();
         assert_eq!(names, ["User 1", "User 2"]);
-        assert!(reloaded.presets()[7].user);
-        let loaded = reloaded.presets()[7].snapshot(&Snapshot::default());
+        assert!(reloaded.presets()[6].user);
+        let loaded = reloaded.presets()[6].snapshot(&Snapshot::default());
         assert!((loaded.get(ParamId::SatAmt) - 0.9).abs() < 1e-6);
         fs::remove_dir_all(dir).unwrap();
     }
@@ -384,7 +389,7 @@ mod tests {
     fn saving_without_directory_fails_cleanly() {
         let mut store = PresetStore::new(None);
         assert!(store.save_user(&Snapshot::default()).is_err());
-        assert_eq!(store.presets().len(), 7);
+        assert_eq!(store.presets().len(), 6);
     }
 
     #[test]
