@@ -566,6 +566,20 @@ mod tests {
         }
     }
 
+    /// A preset without ATTACK (#45) loads with it OFF, whatever is live; one with it keeps it.
+    #[test]
+    fn preset_without_attack_is_off() {
+        let mut live = Snapshot::default();
+        live.set(ParamId::Attack, 0.5);
+        let old = Preset::from_json(r#"{"name":"x","format":4,"params":{"push":10}}"#).unwrap();
+        assert_eq!(old.snapshot(&live).get(ParamId::Attack), 0.0);
+        let new = Preset::from_snapshot("y", &live);
+        assert_eq!(new.snapshot(&Snapshot::default()).get(ParamId::Attack), 0.5);
+        for p in factory_presets() {
+            assert_eq!(p.snapshot(&live).get(ParamId::Attack), 0.0, "{}", p.name);
+        }
+    }
+
     /// A user preset saved before #32 keeps its saturation curve; missing values mean the
     /// defaults of its time (DRIVE 30%, EVEN/ODD 20% in format 1 and 50% later).
     #[test]

@@ -95,6 +95,10 @@ macro_rules! with_param {
                 let $p = &params.clip_speed;
                 $body
             }
+            ParamId::Attack => {
+                let $p = &params.attack;
+                $body
+            }
             ParamId::LimLook => {
                 let $p = &params.lim_look;
                 $body

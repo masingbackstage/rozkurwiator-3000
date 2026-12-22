@@ -1633,12 +1633,10 @@ impl EditorUi {
     }
 
     fn modules(&mut self, ui: &Ui, draw: &Draw, host: &mut dyn ParamHost, now: f64) {
-        // Saturation: four medium knobs in 91.75-px cells with a 4-px gap, centred
-        // vertically. Clipper: three in 123.67-px cells.
+        // Saturation and clipper: four medium knobs each in 91.75-px cells with a 4-px gap,
+        // centred vertically.
         Self::module_header(draw, 10.0, 399.0, "SATURATION");
-        let cell = 371.0 / 3.0;
-        let col = |x0: f32, i: usize| x0 + i as f32 * (cell + 4.0) + cell / 2.0;
-        let sat_col = |i: usize| 20.0 + i as f32 * (91.75 + 4.0) + 91.75 / 2.0;
+        let col = |x0: f32, i: usize| x0 + i as f32 * (91.75 + 4.0) + 91.75 / 2.0;
         for (i, id) in [
             ParamId::SatAmt,
             ParamId::SatChar,
@@ -1654,7 +1652,7 @@ impl EditorUi {
                 host,
                 id,
                 KnobSize::Medium,
-                sat_col(i),
+                col(20.0, i),
                 534.0,
                 false,
                 now,
@@ -1662,11 +1660,12 @@ impl EditorUi {
         }
 
         // EVEN/ODD: what its two ends mean, in the value row (#32).
-        let (cx, y) = (sat_col(1), 534.0 + 8.0 + 4.0 + 52.0 + 4.0);
+        let (cx, y) = (col(20.0, 1), 534.0 + 8.0 + 4.0 + 52.0 + 4.0);
         draw.text((cx - EVEN_ODD_LABELS).round(), y, "ODD", 8.0, theme::DIM);
         draw.text_right((cx + EVEN_ODD_LABELS).round(), y, "EVEN", 8.0, theme::DIM);
 
         // Clipper: the mode in the top right corner, below it that mode's knobs (#27).
+        // ATTACK (#45) works in front of both modes and stays in place.
         let transparent = ParamId::is_on(host.normalized(ParamId::ClipMode));
         Self::module_header(draw, 417.0, 399.0, "CLIPPER");
         let (_, hovered) = self.segmented(
@@ -1684,12 +1683,13 @@ impl EditorUi {
             self.param_hint(ParamId::ClipMode, "CLIP MODE");
         }
         let knobs: &[(usize, ParamId)] = if transparent {
-            &[(1, ParamId::ClipSpeed)]
+            &[(1, ParamId::ClipSpeed), (3, ParamId::Attack)]
         } else {
             &[
                 (0, ParamId::ClipShape),
                 (1, ParamId::ClipDetail),
                 (2, ParamId::ClipSym),
+                (3, ParamId::Attack),
             ]
         };
         for &(i, id) in knobs {

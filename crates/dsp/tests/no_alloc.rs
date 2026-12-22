@@ -45,6 +45,10 @@ fn process_and_reset_do_not_allocate() {
             compare: Compare::Dry,
             ..base
         },
+        EngineParams {
+            attack: 60.0,
+            ..base
+        },
         EngineParams { ..base },
         EngineParams {
             bypass: true,

@@ -49,7 +49,7 @@ fn scale(sig: &Signal, gain: f32) -> (Vec<f32>, Vec<f32>) {
 }
 
 /// Every corpus file at 44.1, 48 and 96 kHz, every oversampling setting (and the offline 16x
-/// render), at the Default preset's Push and at +24 dB: the sample peak never exceeds the
+/// render), at the Default preset's Push and at +24 dB, without and with ATTACK (#45): the sample peak never exceeds the
 /// ceiling, the BS.1770 true peak stays at or below it, the final clamp never fires.
 #[test]
 #[ignore = "heavy: run in release"]
@@ -60,8 +60,8 @@ fn ceiling_holds_on_the_corpus() {
     let mut worst_sample = 0.0f32;
     let mut clamps = 0u64;
     println!(
-        "{:>6} {:>10} {:>5}  {:>9} {:>9} {:>6}  (worst over the corpus)",
-        "rate", "OS", "push", "peak dBFS", "TP dBTP", "clamp"
+        "{:>6} {:>10} {:>5} {:>6}  {:>9} {:>9} {:>6}  (worst over the corpus)",
+        "rate", "OS", "push", "ATTACK", "peak dBFS", "TP dBTP", "clamp"
     );
     for sr in [44_100u32, 48_000, 96_000] {
         let signals = corpus::corpus(sr, 4.0);
@@ -73,16 +73,20 @@ fn ceiling_holds_on_the_corpus() {
             (Oversampling::X8, true),
         ] {
             // The old default DETAIL, 100%, is what saved projects use.
-            for (push, clip_detail) in [
-                (default_params().push_db, default_params().clip_detail),
-                (24.0, default_params().clip_detail),
-                (24.0, 100.0),
+            let (push, detail) = (default_params().push_db, default_params().clip_detail);
+            for (push, clip_detail, attack) in [
+                (push, detail, 0.0),
+                (24.0, detail, 0.0),
+                (24.0, 100.0, 0.0),
+                (push, detail, 50.0),
+                (24.0, detail, 100.0),
             ] {
                 let p = EngineParams {
                     clip_detail,
                     oversampling: os,
                     offline16,
                     push_db: push,
+                    attack,
                     ceiling_db,
                     ..default_params()
                 };
@@ -119,7 +123,7 @@ fn ceiling_holds_on_the_corpus() {
                     row_clamps += out.clamp_count;
                 }
                 println!(
-                    "{sr:>6} {:>10} {push:>5.1}  {:>9.4} {:>9.4} {:>6}",
+                    "{sr:>6} {:>10} {push:>5.1} {attack:>6.0}  {:>9.4} {:>9.4} {:>6}",
                     os_name(os, offline16),
                     20.0 * row_peak.log10(),
                     row_tp,
@@ -458,6 +462,10 @@ fn latency_is_constant() {
                 oversampling: Oversampling::X4,
                 lim_lookahead_ms: 5.0,
                 clip_mode: rozkurwiator_dsp::ClipMode::Transparent,
+                ..base
+            },
+            EngineParams {
+                attack: 100.0,
                 ..base
             },
             EngineParams {

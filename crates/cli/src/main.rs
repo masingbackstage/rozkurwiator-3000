@@ -168,6 +168,10 @@ struct ParamArgs {
     /// Speed of the transparent clip (0 keeps the wave, 100 densest), %.
     #[arg(long)]
     clip_speed: Option<f32>,
+    /// ATTACK, %, 0 (off) to 100: keeps hits punchy by turning down what follows a clipped hit
+    /// for a moment, before the clipper. 50 is a good start.
+    #[arg(long)]
+    attack: Option<f32>,
     /// Clipper shape (0 soft to 100 hard), %.
     #[arg(long)]
     clip_shape: Option<f32>,
@@ -314,6 +318,7 @@ impl ParamArgs {
         float(self.clip_detail, 0.0, 100.0, &mut p.clip_detail);
         float(self.clip_sym, -100.0, 100.0, &mut p.clip_symmetry);
         float(self.clip_speed, 0.0, 100.0, &mut p.clip_speed);
+        float(self.attack, 0.0, 100.0, &mut p.attack);
         if let Some(mode) = self.clip_mode {
             p.clip_mode = match mode {
                 ClipModeArg::Clip => ClipMode::Clip,

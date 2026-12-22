@@ -173,7 +173,7 @@ impl Snapshot {
     /// Slots always hold every snapshot parameter, so one saved before a parameter existed
     /// is brought up to date ([`Snapshot::apply_legacy`]): a slot without `balance` gets
     /// BALANCE 100 % instead of keeping the current value, and one without `clip_mode` gets
-    /// the detail clipper.
+    /// the detail clipper, and one without `attack` gets OFF.
     pub fn apply_param_map(&mut self, map: &ParamSnapshot) {
         for (key, &value) in map {
             if let Some(id) = ParamId::from_key(key).filter(|id| id.in_snapshot())
@@ -186,6 +186,9 @@ impl Snapshot {
             for id in [ParamId::ClipMode, ParamId::ClipSpeed] {
                 self.set(id, id.default_normalized());
             }
+        }
+        if !map.contains_key(ParamId::Attack.key()) {
+            self.set(ParamId::Attack, ParamId::Attack.default_normalized());
         }
         let before_freq = !map.contains_key(ParamId::SatFreq.key());
         if before_freq {
@@ -384,6 +387,18 @@ mod tests {
                 assert_eq!(again.get(ParamId::Balance), t.get(ParamId::Balance));
             }
         }
+    }
+
+    /// A slot saved before #45 has no ATTACK: OFF, not what is live. Nothing else changes.
+    #[test]
+    fn old_ab_slot_has_no_attack() {
+        let mut live = Snapshot::default();
+        live.set(ParamId::Attack, 0.5);
+        let mut map = live.to_param_map();
+        assert_eq!(map.remove("attack"), Some(0.5));
+        live.apply_param_map(&map);
+        assert_eq!(live.get(ParamId::Attack), 0.0);
+        assert_eq!(live.to_param_map(), Snapshot::default().to_param_map());
     }
 
     /// A slot that lacks values (damaged or edited by hand) keeps the live ones: they are

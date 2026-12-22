@@ -11,8 +11,8 @@ Status: M5 (plugin integration) done, 2026-12-21; M6 (editor) in progress; M7 te
 ## Signal chain
 
 ```
-in ─► ×Push/C ─► SATURATION ─► DETAIL CLIPPER ─► TRIM ─► LIMITER ─► TP SAFETY ─► ×C ─► clamp ─► out trim ─► dither ─► out
-                           └─ SAT tap               └─ CLIP tap  └─ delta tap (before the backstops, #8)
+in ─► ×Push/C ─► SATURATION ─► ATTACK ─► DETAIL CLIPPER ─► TRIM ─► LIMITER ─► TP SAFETY ─► ×C ─► clamp ─► out trim ─► dither ─► out
+                           └─ SAT tap                          └─ CLIP tap  └─ delta tap (before the backstops, #8)
  └─ dry path (delayed by the total latency) ─► host bypass, COMPARE, delta
 ```
 
@@ -22,6 +22,7 @@ The ceiling `C` is applied as a gain pair (M5): every stage is scale-invariant i
 |---|---|---|
 | Oversampling | Linear-phase FIR halfband cascade, 2x per stage, up to 16x. Coefficients designed offline and committed as `const` arrays, one set for the 44.1k family and one for 48k. Nonlinear stages run in residual form (`y = x + ↓(f(x↑) − x↑)`), so clean audio is only delayed. | §1 |
 | Saturation | Normalized biased tanh, tape-style. Drive is calibrated by THD at the level the signal reaches after Push (10% at 100%, a sine 12 dB over the ceiling; the knob's redline marks the old 3% maximum, #30, #31). Even/Odd sets the ratio of the 2nd to the 3rd harmonic at that THD: odd only at 0%, equal at 50%, even only at 100% (#32); the default 96.86% keeps the 2nd well above the 3rd. Fixed 2 dB reciprocal pre/de-emphasis shelves (TILT, M/S and side drive were removed, #33). FREQ keeps the lows out of the curve (#34). ADAA1 inside the oversampled loop. | §2 |
+| ATTACK | Slow, linked gain ride in front of the clipper, both clip modes. Turns down what follows a clipped hit for a moment, so hits keep more punch. No latency; the signal is never filtered. OFF by default. | §3b |
 | Detail clipper | Default CLIP mode ("transparent clip", the experimental alternative, is in §3a): "Ride-and-reserve": a linear-phase split at 1.2 kHz. Quiet highs ride over the clipper inside a budget `ρ·T`, and the body's threshold is lowered locally by a lookahead envelope of the ride, so the sum stays under the ceiling. SHAPE is a Gaussian-smoothed clip family (hard clip at 100%, erf at 0%) with closed-form antiderivatives for ADAA. SYMMETRY uses separate positive and negative thresholds. | §3 |
 | Trim | Additive lookahead correction (0.5 ms) driven by a 4x true-peak detector. It removes the Gibbs overshoot left by decimation. | §3 |
 | Limiter | Min-hold over the lookahead, then a 3-box smoothing stack, which guarantees zero sample overshoot. Release runs between hold and smoothing. Auto release follows the depth-weighted gain-reduction density: 30 ms after hits and under light limiting, up to 600 ms under deep sustained limiting, independent of the RELEASE knob (locked while AUTO is on). An LF-aware hold bridges bass periods so the gain does not ripple. Gain is applied at base rate. The true-peak detector is 8x with parabolic refinement plus the BS.1770 Annex 2 phases. | §4 |
@@ -146,6 +147,44 @@ Measured (`crates/dsp/tests/clipper.rs`; the full matrices and the sweep run wit
 - Spectrum change against a limiter-only chain at a −4 LUFS target, 2–6 / 6–12 / 12–20 kHz, dB: drum & bass loop CLIP +3.5 / +3.1 / +2.8, SPEED 50 +0.4 / +0.1 / −0.3, SPEED 100 +1.6 / +1.2 / +0.7; kick + bass CLIP +3.8 / +3.9 / +3.9, SPEED 50 +0.2 / −0.3 / −0.7, SPEED 100 +1.4 / +1.2 / +0.6.
 - The price is loudness. Reached at the −4 LUFS target: drum & bass loop CLIP −4.09, SPEED 100 −4.56, SPEED 50 −5.25, SPEED 0 −7.2 LUFS; kick + bass −4.03, −4.26 and −6.6 LUFS at SPEED 100, 50 and 0. A slow gain also pumps. Low mids on kick + bass still rise at SPEED 100 (+11.4 dB, CLIP +11.8, SPEED 50 +5.2): that is distortion of the bass by a gain faster than its period.
 
+## 3b. ATTACK (#45, #46)
+
+A clipper cuts the hit and leaves what follows it, so loud drums lose punch. ATTACK is a gain ride between the saturation tap and the clipper (`crates/dsp/src/attack.rs`) that turns down what follows a clipped hit for a moment. One promise, one direction: more is more punch. One gain for both channels, computed every 0.5 ms on its own sample counter (independent of the block size) and interpolated. No lookahead, so the latency is unchanged; it only turns down, so it cannot break the ceiling. All levels are relative to the clipper's threshold.
+
+- **Hits** are found in three bands (borders 150 Hz and 2 kHz, detector only): the level against a slow average of it in dB (16 ms up, 200 ms down), 4 dB apart. So a kick is found over a bass or pad that hides it in the full band. The low band holds its level for 17 ms, half a cycle of 30 Hz, so bass notes do not count as hits.
+- **Depth**: the hit's overshoot over the threshold in its first 30 ms, 0.8 dB per dB up to 3.2 dB at 100%. The slope is below 1, so more Push is still louder and Learn works as before. A hit that is not clipped sets off nothing: material below the threshold passes bit-exactly.
+- **Shape**: from 50 ms after the hit the duck comes in with 15 ms and fades with 200 ms; the next hit lets go of it with 2 ms. Between hits it does not look at the signal, so it cannot follow the wave of a low note, and steady notes are left alone (30 and 55 Hz sines at +9 dB: THD the same at OFF, 50 and 100%).
+- The knob scales the depth only, smoothed with 20 ms. At 0 and settled the stage is skipped (32 corpus renders are bit-identical to the build without it).
+
+Measured by `crates/cli/tests/drums.rs`: synthetic kits (kick, snare, floor toms) alone and over sustained beds, every row at −6.3 LUFS, 8x, DETAIL 50%. Punch is the level of the first 12 ms against 90–200 ms, output minus input, dB, higher is better. Distortion is the energy above 350 Hz relative to below, dB, of the toms alone at the mix's Push. The OFF columns are values, the others changes against OFF. Kit C and the groove bed (moving sub, chords, noise) were held out while ATTACK was designed; only the overall depth was touched after they were measured (3.0 to 3.2 dB, because of kit A).
+
+| Kit, bed | OFF: punch K / S / T | OFF: toms >350 Hz | 50%: punch | 50%: toms | 100%: punch | 100%: toms |
+|---|---|---|---|---|---|---|
+| A, dry | −1.61 / −2.13 / −2.02 | −24.7 | +0.45 / +0.38 / +0.31 | +1.2 | +1.17 / +1.07 / +0.71 | +2.4 |
+| A, bass | −1.56 / −2.22 / −1.16 | −28.8 | +0.28 / +0.67 / +0.48 | +1.5 | +0.79 / +1.47 / +0.93 | +3.1 |
+| A, pad | −2.04 / −2.20 / −1.92 | −24.7 | +0.61 / +0.55 / +0.38 | +1.2 | +1.51 / +1.35 / +0.71 | +2.4 |
+| A, pad + bass | −1.59 / −2.04 / −1.05 | −29.5 | +0.31 / +0.61 / +0.49 | +1.5 | +0.86 / +1.37 / +0.94 | +3.1 |
+| A, groove (held out) | −2.12 / −2.36 / −1.59 | −25.5 | +0.60 / +0.66 / +0.39 | +1.3 | +1.33 / +1.34 / +0.76 | +2.5 |
+| B, dry | −2.17 / −2.33 / −2.27 | −25.3 | +0.53 / +0.38 / +0.63 | +1.9 | +1.20 / +0.76 / +1.26 | +3.7 |
+| B, bass | −1.71 / −2.00 / −2.42 | −27.5 | +0.47 / +0.29 / +0.54 | +1.5 | +1.04 / +0.72 / +1.10 | +3.1 |
+| B, pad | −2.28 / −2.38 / −2.41 | −24.8 | +0.54 / +0.65 / +0.56 | +1.8 | +0.97 / +1.27 / +0.96 | +3.8 |
+| B, pad + bass | −1.59 / −1.92 / −2.32 | −28.1 | +0.52 / +0.46 / +0.54 | +1.4 | +1.09 / +1.08 / +1.09 | +3.0 |
+| B, groove (held out) | −2.20 / −2.60 / −2.55 | −24.7 | +0.44 / +0.59 / +0.42 | +1.7 | +0.87 / +1.24 / +0.83 | +3.3 |
+| C (held out), dry | −1.07 / −0.70 / −0.64 | −33.4 | +0.34 / +0.02 / +0.33 | +0.8 | +0.71 / +0.19 / +0.66 | +2.4 |
+| C (held out), bass | −1.16 / −0.94 / −0.75 | −34.6 | +0.40 / +0.25 / +0.43 | +1.1 | +0.96 / +0.73 / +0.98 | +2.6 |
+| C (held out), pad | −1.14 / −0.77 / −0.67 | −33.5 | +0.32 / +0.06 / +0.37 | +1.1 | +0.79 / +0.34 / +0.79 | +2.4 |
+| C (held out), pad + bass | −1.11 / −0.92 / −0.80 | −35.0 | +0.21 / +0.27 / +0.36 | +0.9 | +0.59 / +0.73 / +0.82 | +2.3 |
+| C (held out), groove (held out) | −1.54 / −0.99 / −0.58 | −33.5 | +0.37 / +0.24 / +0.40 | +1.2 | +0.86 / +0.70 / +0.85 | +2.7 |
+
+- Recommended: **50%**. Kick and toms gain 0.3–0.6 dB dry and 0.2–0.6 dB over beds, on the held-out material too. The snare gains 0.3–0.7 dB on kits A and B, but next to nothing on kit C dry and over the pad. At −6.3 LUFS no drum loses more than 0.1 dB at any setting. DETAIL 100% gives the same within 0.15 dB.
+- **It does not solve #46.** Toms alone get dirtier: 0.8–1.9 dB at 50%, 2.3–3.8 dB at 100%. The duck costs loudness, Push pays it back (0.3–0.7 dB at 50%) and the hits are clipped harder. In a search over the ride's parameters distortion rose by 2.5–3 dB per dB of punch; keeping it within 0.5 dB left 0.1–0.3 dB of punch. An additional ride on the sustained lows, which cleaned the toms in the first version, cost kick punch in mixes and was dropped.
+- It needs clipping to work on. At −5 LUFS the gains hold (kick 0.2–0.7, toms 0.2–0.4 dB at 50%). At −9 LUFS drums lose little punch to begin with, only the toms gain, and kick or snare can lose up to 0.2 dB on kit A at 75–100%.
+- Kick + bass of the corpus, Learn to −6 LUFS: Push 8.5 / 9.0 / 9.5 dB at OFF / 50 / 100%. Loud-to-quiet contrast (50 ms) against the input: −3.5 / −3.1 / −2.9 dB.
+
+The ride belongs to the clipper module. The SAT tap is before it, so DELTA SOLO plays it in CLIP and the three deltas still add up to ALL (tested at 100%). The CLIP GR meter and history show ride plus clipping, added in 32-sample pieces because the two are not deepest at the same time (the ride's few ms of lead over the clipper's latency are ignored). Learn, COMPARE and the CLI (`--attack`) run the whole engine and need nothing extra. `clip_on = false` (diagnostic) also turns it off.
+
+Nobody has listened to it yet.
+
 ## 4. Limiter and true peak
 
 Implemented in M4: `dsp::limiter` (`Limiter::new`, `Limiter::tp_safety`, `LimiterParams::from_engine`), detectors in `dsp::true_peak`.
@@ -249,6 +288,7 @@ tools/filters                      offline filter design scripts and generated c
 | Aliasing | Log sweep and fixed tones at +6 dB, every OS and SHAPE | ≤ -90 dB at 8x for SHAPE ≤ 75%, ≤ -70 dB for hard clip |
 | Transparency | Signal 1 dB below threshold | Output equals delayed input to -120 dB |
 | Punch | Transient-to-sustain ratio on aligned kicks and snares at matched LUFS | Drop under 1 dB at 2 dB average limiter GR |
+| ATTACK (#45, #46) | Three synthetic drum kits, dry and over four beds, at −6.3 LUFS, against ATTACK OFF | At every setting no drum loses more than 0.1 dB punch, and more ATTACK is never less punch for kick and toms. 50%: kick and toms ≥ 0.3 dB more punch dry, ≥ 0.15 dB over beds. Toms at most 2.3 dB dirtier at 50% and 4.5 dB at 100% (a bound, not a goal). More Push is louder at 100%. |
 | Pumping and LF distortion | 30/40/60 Hz sines at 1–3 dB GR, pad plus kick envelope modulation, SMPTE IMD | Bass THD below -60 dB with LF hold |
 | Loudness meter | EBU Tech 3341 test set, random signals against the `ebur128` crate at every sample rate | Within ±0.1 LU (EBU) and 0.01 LU (crate) |
 | Oversampling | Measured response, idle-chain null against the dry equivalent filter, latency by impulse | Null below -120 dB, identical latency for every factor |
@@ -320,3 +360,4 @@ Settled on 2026-12-21.
     - Tried and rejected: letting the ride follow the body's gain reduction (prototype: ride times `1 - k*D`, `D` the body's gain reduction through the 1 ms envelope). At -4 LUFS, `k = 1` and DETAIL 35%, pink noise got flatter (highs +0.10 instead of +0.33) and the kick kept 0.75 dB more punch, but the drum loop got dull (-0.91 instead of +0.01). The bass then modulates the highs: sidebands -7.9 dBc and the tone at -7.15 dB (`k = 0.5`: -13.5 dBc, -3.94 dB). It would also need a new parameter so that old projects keep their sound.
     - Factory presets: Club smash (had 85%) and Warm tape (90%) use the default now; the drum loop's highs drop from +2.44 to +1.15 dB and from about +1.0 to +0.37 dB at their targets. Transparent and Streaming keep 100%: they clip little and are flattest there (drum loop -0.05 and +0.01 dB, kick + bass -0.46 and +0.17; at 50% -1.49 and -0.48). Init stays at 0%, an ordinary clipper.
     - Saved sounds do not change. Host states and A/B slots always stored `clip_detail`; a damaged host state without it gets 100%. User presets before format 5 that lack it load 100%.
+13. **ATTACK** (#45, #46, alpha.2 feedback). One knob in CLIPPER for a gain ride in front of the clipper instead of a slower limiter: the limiter keeps its lookahead. OFF by default and in the factory presets, because it changes the sound and has not been judged by ear. New ID `attack` (percent, 0 is OFF); host states, A/B slots and user presets without it load as OFF. Presets already give missing parameters their default, so the preset format does not change. The knob only promises punch: cleaner toms (#46) pull the other way, and a first version that did both lost kick punch in mixes (§3b).

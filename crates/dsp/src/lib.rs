@@ -28,6 +28,7 @@
 
 #![warn(missing_docs)]
 
+pub mod attack;
 pub mod clipper;
 pub mod dither;
 pub mod engine;
