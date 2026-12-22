@@ -704,7 +704,16 @@ impl EditorUi {
         {
             value = v;
         }
-        let value_text = id.format(value);
+        // AUTO REL sets the release itself, so the knob is locked. A drag in progress finishes.
+        let locked = id == ParamId::LimRel
+            && host.normalized(ParamId::AutoRel) > 0.5
+            && self.drag_value.is_none_or(|(drag_id, _)| drag_id != id);
+        let dim = dim || locked;
+        let value_text = if locked {
+            "AUTO".to_owned()
+        } else {
+            id.format(value)
+        };
         let width = draw
             .text_width(spec.label, label_size)
             .max(canvas)
@@ -716,12 +725,21 @@ impl EditorUi {
             draw,
             spec.key,
             (x, y, width, height),
-            Sense::click_and_drag(),
+            if locked {
+                Sense::hover()
+            } else {
+                Sense::click_and_drag()
+            },
         );
 
         // Interaction.
         let z = draw.px.z;
-        if resp.hovered() || resp.dragged() {
+        if locked && resp.hovered() {
+            self.set_hint(
+                spec.label,
+                "AUTO REL sets the release. Turn it off to set the time by hand.",
+            );
+        } else if resp.hovered() || resp.dragged() {
             ui.ctx().set_cursor_icon(CursorIcon::ResizeVertical);
             self.param_hint(id, spec.label);
         }
@@ -753,7 +771,7 @@ impl EditorUi {
             host.end_edit(id);
             self.undo.end(id, v, now);
         }
-        if resp.hovered() && !resp.dragged() {
+        if resp.hovered() && !resp.dragged() && !locked {
             let steps = wheel_steps(ui);
             if steps != 0.0 {
                 let next = knob_wheel(value, steps, fine);
