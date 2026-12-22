@@ -892,7 +892,7 @@ impl TruePeakDetector {
     /// Like [`TruePeakDetector::process_block_split`], with signs: `sample[i]` is `x[t]`
     /// itself, `upper[i]` the largest interpolated value in `(t − 1, t)` and `lower[i]` the
     /// largest negated one, both at least 0 (so `upper.max(lower)` is the interpolated
-    /// magnitude, bit for bit). An interval whose samples share a sign can still cross zero
+    /// magnitude in value; a zero may come out as `-0.0` there). An interval whose samples share a sign can still cross zero
     /// between them; this tells by how much, which a magnitude cannot.
     ///
     /// Signed values come from the BS.1770 detector only. The other detectors give the
@@ -1348,7 +1348,8 @@ mod tests {
             }
             for i in 0..x.len() {
                 assert_eq!(s[i].abs().to_bits(), ms[i].to_bits(), "sample {i}");
-                assert_eq!(hi[i].max(lo[i]).to_bits(), mi[i].to_bits(), "magnitude {i}");
+                // Equal in value: on silence `max(+0, -0)` may give `-0.0`.
+                assert_eq!(hi[i].max(lo[i]), mi[i], "magnitude {i}");
                 if i < BS1770_TAPS {
                     continue;
                 }

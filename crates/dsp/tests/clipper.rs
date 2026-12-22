@@ -469,9 +469,7 @@ fn ceiling_case(fs: f32, factor: u32, p: &ClipperParams, drives: &[f32], secs: f
 /// Allowed 4x true peak over T after the trim, dB. The trim's shift and gain move between
 /// samples, so the detector reads slightly more than it predicted; the error grows with the
 /// size of the correction. The limiter after the trim (M4) owns the final true-peak ceiling.
-fn tp_tolerance_db(_factor: u32) -> f32 {
-    0.05
-}
+const TP_TOLERANCE_DB: f32 = 0.05;
 
 #[test]
 fn ceiling_holds() {
@@ -486,7 +484,7 @@ fn ceiling_holds() {
             let p = params(shape, detail, symmetry);
             let (sp, tp) = ceiling_case(48_000.0, factor, &p, &[0.0, 12.0], 0.3);
             println!("ceiling {factor}x {shape}/{detail}/{symmetry}: SP {sp:+.4} TP {tp:+.4} dB");
-            worst = worst.max(tp - tp_tolerance_db(factor));
+            worst = worst.max(tp - TP_TOLERANCE_DB);
         }
     }
     assert!(worst <= 0.0, "true peak {worst:+.4} dB over the tolerance");
@@ -510,7 +508,7 @@ fn ceiling_holds_full_matrix() {
                 }
             }
             println!("ceiling {fs} Hz {factor}x: worst SP {wsp:+.4} dB, TP {wtp:+.4} dB re T");
-            worst = worst.max(wtp - tp_tolerance_db(factor));
+            worst = worst.max(wtp - TP_TOLERANCE_DB);
         }
     }
     assert!(worst <= 0.0, "true peak {worst:+.4} dB over the tolerance");
@@ -550,10 +548,7 @@ fn trim_sees_zero_crossings_between_same_sign_samples() {
         assert!(sp <= 0.0);
         worst = worst.max(tp);
     }
-    assert!(
-        worst <= tp_tolerance_db(1),
-        "true peak {worst:+.4} dB over T"
-    );
+    assert!(worst <= TP_TOLERANCE_DB, "true peak {worst:+.4} dB over T");
 }
 
 // ---------------------------------------------------------------------------------------------
