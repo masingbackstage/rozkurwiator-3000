@@ -32,7 +32,7 @@
 use super::math::{exp_m1, ln_1p};
 
 /// Reference level of the Drive calibration: a sine peaking at `u = 4`, 12 dB over the
-/// ceiling. That is where a −2 dBFS sine lands at the default Push (+14 dB), and the middle of
+/// ceiling. That is where a −2 dBFS sine lands at Push +14 dB (the default until #55), and the middle of
 /// the `u ≈ 3–5` the peaks of dense material reach there.
 pub const DRIVE_REF_U: f64 = 4.0;
 

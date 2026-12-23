@@ -139,7 +139,7 @@ static SPECS: [ParamSpec; PARAM_COUNT] = [
         key: "push",
         label: "PUSH",
         kind: float(0.0, 24.0, "dB", 1, true, false),
-        default: 14.0,
+        default: rozkurwiator_dsp::params::DEFAULT_PUSH_DB,
         color: theme::CLIP,
         hint: "Input gain into the whole chain. Saturation, clipper and limiter share the work.",
     },

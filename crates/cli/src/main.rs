@@ -43,8 +43,8 @@ enum Command {
         #[arg(long)]
         realtime: bool,
     },
-    /// Render every WAV file in a folder with a preset (default: Default -4 LUFS) after
-    /// Learning Push towards the preset's target, and print input and output loudness.
+    /// Render every WAV file in a folder with a preset (default: Default) after Learning Push
+    /// towards the preset's target, and print input and output loudness.
     RenderCorpus {
         /// Folder with WAV files.
         input_dir: PathBuf,
@@ -123,8 +123,9 @@ fn parse_seconds(s: &str) -> Result<f64, String> {
     }
 }
 
-/// Engine parameters: a preset (default "Default -4 LUFS", the plugin defaults), then the
-/// flags given. Ranges are the plugin's; values outside them are clamped.
+/// Engine parameters: a preset (default "Default", the plugin defaults: Push 0 dB), then the
+/// flags given. Ranges are the plugin's; values outside them are clamped. The old default of
+/// Push +14 dB is `--push 14` or `--preset "Loud -4 LUFS"`.
 #[derive(clap::Args)]
 struct ParamArgs {
     /// Factory preset to start from (name or unique prefix, case-insensitive).
@@ -134,7 +135,7 @@ struct ParamArgs {
     /// (overrides --push).
     #[arg(long, allow_negative_numbers = true)]
     target: Option<f32>,
-    /// Push (input gain), dB, 0 to 24.
+    /// Push (input gain), dB, 0 to 24 (default 0).
     #[arg(long, allow_negative_numbers = true)]
     push: Option<f32>,
     /// Output ceiling, dB, -3 to 0.

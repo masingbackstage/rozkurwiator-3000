@@ -42,7 +42,7 @@ impl DemoHost {
             values,
             target: -4.0,
             ab: AbState::default(),
-            preset: "Default -4 LUFS".to_owned(),
+            preset: "Default".to_owned(),
             zoom,
         }
     }

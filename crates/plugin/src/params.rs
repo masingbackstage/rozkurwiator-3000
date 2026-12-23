@@ -13,9 +13,9 @@ use std::collections::BTreeMap;
 
 use nice_plug::plugin::ParamValue;
 use rozkurwiator_dsp::params::{
-    DEFAULT_CLIP_SPEED, DEFAULT_DETAIL, DEFAULT_EVEN_ODD, LEGACY_DEFAULT_DETAIL, SAT_FREQ_OCTAVES,
-    format_sat_freq, legacy_balance, legacy_drive, legacy_even_odd, parse_sat_freq,
-    sat_freq_from_octaves, sat_freq_to_octaves,
+    DEFAULT_CLIP_SPEED, DEFAULT_DETAIL, DEFAULT_EVEN_ODD, DEFAULT_PUSH_DB, LEGACY_DEFAULT_DETAIL,
+    SAT_FREQ_OCTAVES, format_sat_freq, legacy_balance, legacy_drive, legacy_even_odd,
+    parse_sat_freq, sat_freq_from_octaves, sat_freq_to_octaves,
 };
 use rozkurwiator_dsp::{
     ClipMode, Compare, DEFAULT_BALANCE, DeltaSolo, DitherMode, EngineParams, LEGACY_BALANCE,
@@ -429,7 +429,7 @@ impl Default for RkParams {
         const PCT: &str = "%";
         const MS: &str = " ms";
         Self {
-            push: float("Push", 14.0, linear(0.0, 24.0), DB, 1, true),
+            push: float("Push", DEFAULT_PUSH_DB, linear(0.0, 24.0), DB, 1, true),
             ceiling: float("Ceiling", -0.1, linear(-3.0, 0.0), DB, 1, false),
             out_trim: float("Out Trim", 0.0, linear(-12.0, 0.0), DB, 1, false),
             balance: float(
@@ -607,7 +607,11 @@ mod tests {
         let s = |param: &FloatParam| {
             param.normalized_value_to_string(param.unmodulated_normalized_value(), true)
         };
-        assert_eq!(s(&p.push), "+14.0 dB");
+        assert_eq!(s(&p.push), "0.0 dB");
+        assert_eq!(
+            p.push.normalized_value_to_string(14.0 / 24.0, true),
+            "+14.0 dB"
+        );
         assert_eq!(s(&p.ceiling), "-0.1 dB");
         assert_eq!(s(&p.lim_rel), "80 ms");
         assert_eq!(s(&p.sat_amt), "30%");

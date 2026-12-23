@@ -11,7 +11,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use rozkurwiator_dsp::params::{
-    LEGACY_DEFAULT_BALANCE, LEGACY_DEFAULT_DETAIL, LEGACY_DEFAULT_EVEN_ODD,
+    LEGACY_DEFAULT_BALANCE, LEGACY_DEFAULT_DETAIL, LEGACY_DEFAULT_EVEN_ODD, LEGACY_DEFAULT_PUSH_DB,
 };
 use serde::{Deserialize, Serialize};
 
@@ -21,8 +21,8 @@ use crate::state::{DEFAULT_TARGET_LUFS, Legacy, Snapshot};
 /// Version written into preset files. 2 added BALANCE (#15) and dropped the module switches
 /// (#9). 3 has the larger DRIVE range (#30) and the clip mode (#27). 4 added FREQ (#34)
 /// and has the BALANCE scale of #29 and the EVEN/ODD scale of #32. 5 has the lower default DETAIL (#28).
-/// Older files are brought up to date when they load.
-pub const PRESET_FORMAT: u32 = 5;
+/// 6 has the default Push of 0 dB (#55). Older files are brought up to date when they load.
+pub const PRESET_FORMAT: u32 = 6;
 
 /// A preset: a name, a target loudness and plain parameter values.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -143,6 +143,13 @@ impl Preset {
         for id in ParamId::ALL.into_iter().filter(|id| id.in_snapshot()) {
             snapshot.set(id, defaults.get(id));
         }
+        if self.format < 6 {
+            // Push was always saved; a file without it meant the default of its time.
+            snapshot.set(
+                ParamId::Push,
+                ParamId::Push.normalize(LEGACY_DEFAULT_PUSH_DB),
+            );
+        }
         if self.format < 5 {
             let detail = ParamId::ClipDetail.normalize(LEGACY_DEFAULT_DETAIL);
             snapshot.set(ParamId::ClipDetail, detail);
@@ -260,6 +267,8 @@ impl PresetStore {
 
     /// Index of the preset called `name`.
     pub fn position(&self, name: &str) -> Option<usize> {
+        // A session may hold the old name of a renamed factory preset.
+        let name = rozkurwiator_dsp::presets::current_name(name);
         self.presets.iter().position(|p| p.name == name)
     }
 
@@ -454,7 +463,8 @@ mod tests {
         assert_eq!(
             names,
             [
-                "Default -4 LUFS",
+                "Default",
+                "Loud -4 LUFS",
                 "Club smash -3",
                 "Transparent -6",
                 "Warm tape -5",
@@ -464,8 +474,13 @@ mod tests {
         );
         let base = Snapshot::default();
         assert!(presets[0].snapshot(&base).same_setting(&base));
+        // A new instance and Default add no gain (#55); Loud keeps the old start.
+        assert_eq!(ParamId::Push.unnormalize(base.get(ParamId::Push)), 0.0);
+        let loud = presets[1].snapshot(&base);
+        assert_eq!(ParamId::Push.unnormalize(loud.get(ParamId::Push)), 14.0);
+        assert_eq!(loud.target_lufs, -4.0);
 
-        let club = presets[1].snapshot(&base);
+        let club = presets[2].snapshot(&base);
         assert_eq!(ParamId::Push.unnormalize(club.get(ParamId::Push)), 17.0);
         assert!((ParamId::LimRel.unnormalize(club.get(ParamId::LimRel)) - 60.0).abs() < 1e-3);
         assert_eq!(club.target_lufs, -3.0);
@@ -475,7 +490,7 @@ mod tests {
             ParamId::SatMix.default_normalized()
         );
 
-        let streaming = presets[4].snapshot(&base);
+        let streaming = presets[5].snapshot(&base);
         assert_eq!(
             ParamId::Ceiling.unnormalize(streaming.get(ParamId::Ceiling)),
             -1.0
@@ -647,6 +662,25 @@ mod tests {
         assert_eq!(detail(PRESET_FORMAT, r#""clip_detail":100"#), 100.0);
     }
 
+    /// Push in a user preset keeps its value (#55); one missing from a file before format 6
+    /// meant the old default, +14 dB, and a current file without it gets 0 dB.
+    #[test]
+    fn user_preset_keeps_its_push() {
+        let push = |format: u32, params: &str| {
+            let json = format!(r#"{{"name":"x","format":{format},"params":{{{params}}}}}"#);
+            let s = Preset::from_json(&json)
+                .unwrap()
+                .snapshot(&Snapshot::default());
+            ParamId::Push.unnormalize(s.get(ParamId::Push))
+        };
+        for format in 1..PRESET_FORMAT {
+            assert_eq!(push(format, r#""push":9.5"#), 9.5, "format {format}");
+            assert_eq!(push(format, r#""sat_amt":30"#), 14.0, "format {format}");
+        }
+        assert_eq!(push(PRESET_FORMAT, r#""push":14"#), 14.0);
+        assert_eq!(push(PRESET_FORMAT, r#""sat_amt":30"#), 0.0);
+    }
+
     #[test]
     fn json_tolerates_missing_and_unknown_fields() {
         let p = Preset::from_json(r#"{"name":"x","params":{"push":30,"what":1}}"#).unwrap();
@@ -660,7 +694,7 @@ mod tests {
     fn user_presets_save_and_reload() {
         let dir = temp_dir("save");
         let mut store = PresetStore::new(Some(dir.clone()));
-        assert_eq!(store.presets().len(), 6);
+        assert_eq!(store.presets().len(), factory_presets().len());
         assert_eq!(store.next_user_name(), "User 1");
 
         let mut s = Snapshot::default();
@@ -671,13 +705,14 @@ mod tests {
         fs::write(dir.join("broken.json"), "{").unwrap();
 
         let reloaded = PresetStore::new(Some(dir.clone()));
-        let names: Vec<&str> = reloaded.presets()[6..]
+        let first_user = factory_presets().len();
+        let names: Vec<&str> = reloaded.presets()[first_user..]
             .iter()
             .map(|p| p.name.as_str())
             .collect();
         assert_eq!(names, ["User 1", "User 2"]);
-        assert!(reloaded.presets()[6].user);
-        let loaded = reloaded.presets()[6].snapshot(&Snapshot::default());
+        assert!(reloaded.presets()[first_user].user);
+        let loaded = reloaded.presets()[first_user].snapshot(&Snapshot::default());
         assert!((loaded.get(ParamId::SatAmt) - 0.9).abs() < 1e-6);
         fs::remove_dir_all(dir).unwrap();
     }
@@ -778,7 +813,7 @@ mod tests {
     fn saving_without_directory_fails_cleanly() {
         let mut store = PresetStore::new(None);
         assert!(store.save_user("X", &Snapshot::default(), true).is_err());
-        assert_eq!(store.presets().len(), 6);
+        assert_eq!(store.presets().len(), factory_presets().len());
     }
 
     #[test]

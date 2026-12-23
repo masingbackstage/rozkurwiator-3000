@@ -25,7 +25,11 @@ fn process_and_reset_do_not_allocate() {
 
     let mut left: Vec<f32> = (0..2048).map(|i| (i as f32 * 0.01).sin()).collect();
     let mut right = left.clone();
-    let base = EngineParams::default();
+    // Push +14 dB so every stage works on the sine.
+    let base = EngineParams {
+        push_db: 14.0,
+        ..EngineParams::default()
+    };
     let param_sets = [
         base,
         EngineParams {

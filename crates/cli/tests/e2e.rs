@@ -29,8 +29,10 @@ fn null_db(a: &[f32], b: &[f32]) -> f64 {
     rms_db(&diff) - rms_db(b)
 }
 
+/// The default settings at Push +14 dB: the default until #55, now the "Loud -4 LUFS"
+/// preset. The tests were written for it.
 fn default_params() -> EngineParams {
-    presets::find("Default").expect("Default preset").params()
+    presets::find("Loud -4 LUFS").expect("Loud preset").params()
 }
 
 fn os_name(os: Oversampling, offline16: bool) -> String {
@@ -49,7 +51,7 @@ fn scale(sig: &Signal, gain: f32) -> (Vec<f32>, Vec<f32>) {
 }
 
 /// Every corpus file at 44.1, 48 and 96 kHz, every oversampling setting (and the offline 16x
-/// render), at the Default preset's Push and at +24 dB, without and with ATTACK (#45): the sample peak never exceeds the
+/// render), at Push +14 and +24 dB, without and with ATTACK (#45): the sample peak never exceeds the
 /// ceiling, the BS.1770 true peak stays at or below it, the final clamp never fires.
 #[test]
 #[ignore = "heavy: run in release"]
@@ -142,7 +144,7 @@ fn ceiling_holds_on_the_corpus() {
     assert_eq!(clamps, 0, "the safety clamp fired");
 }
 
-/// Learn towards −4 LUFS with the Default preset on every corpus file (48 kHz, real-time
+/// Learn towards −4 LUFS with the default settings on every corpus file (48 kHz, real-time
 /// engine). The drum-and-bass loop and pink noise must land within ±0.3 LU; the others are
 /// reported (pure tones and the sweep cannot be made that loud inside the ceiling).
 #[test]
@@ -206,7 +208,7 @@ fn learn_reaches_the_target() {
     }
 }
 
-/// BALANCE (#15): with the Default preset, the limiter's share of the work grows with Push.
+/// BALANCE (#15): with the default settings, the limiter's share of the work grows with Push.
 /// On the drum-and-bass loop the limiter's mean gain reduction rises at every step from
 /// Push 6 to 24 dB (and the clipper's too), and the ceiling holds.
 #[test]
@@ -379,6 +381,43 @@ fn idle_chain_is_a_pure_delay() {
         assert_eq!(out.left, l, "{os:?}");
         assert_eq!(out.right, r, "{os:?}");
     }
+}
+
+/// A new instance adds no gain (#55): at the default settings a drum loop peaking at −6 dBFS
+/// leaves at the level it came in. The default saturation and SHAPE knee still colour it a
+/// little (about −53 dB), so it is not bit-exact; with DRIVE 0, SHAPE 100% and the ceiling at
+/// 0 dBFS it is the input, bit for bit.
+#[test]
+fn defaults_add_no_gain() {
+    let sr = 48_000u32;
+    let signals = corpus::corpus(sr, 1.0);
+    let dnb = signals
+        .iter()
+        .find(|s| s.file_name.contains("dnb"))
+        .unwrap();
+    let peak = dnb
+        .left
+        .iter()
+        .chain(&dnb.right)
+        .fold(0.0f32, |m, v| m.max(v.abs()));
+    let (l, r) = scale(dnb, db_to_lin(-6.0) / peak);
+    let p = EngineParams::default();
+    assert_eq!(p.push_db, 0.0);
+    let out = render::render(&l, &r, sr as f32, &p, 512, false);
+    for (y, x) in [(&out.left, &l), (&out.right, &r)] {
+        let level = rms_db(y) - rms_db(x);
+        assert!(level.abs() < 0.01, "level {level} dB");
+        assert!(null_db(y, x) < -40.0, "null {} dB", null_db(y, x));
+    }
+    let exact = EngineParams {
+        sat_amount: 0.0,
+        clip_shape: 100.0,
+        ceiling_db: 0.0,
+        ..p
+    };
+    let out = render::render(&l, &r, sr as f32, &exact, 512, false);
+    assert_eq!(out.left, l);
+    assert_eq!(out.right, r);
 }
 
 /// Delta is the wet signal minus Push times the aligned dry signal, to rounding, where TP

@@ -164,12 +164,13 @@ fn stage_harmonics(p: &SaturationParams, u: f64) -> (f64, f64, f64) {
     (thd, h(2) / h(1), h(3) / h(1))
 }
 
-/// Issue #16 acceptance: at the default Push (+14 dB) and Even/Odd, a 1 kHz sine at −14, −6
-/// and 0 dBFS (`u` = 1, 2.5 and 5) gets a 2nd harmonic well above the 3rd at every drive.
-/// Since #30, 30% is about 2% THD at most and 100% distorts for real, around 10%.
+/// Issue #16 acceptance: at Push +14 dB (the default until #55) and the default Even/Odd, a
+/// 1 kHz sine at −14, −6 and 0 dBFS (`u` = 1, 2.5 and 5) gets a 2nd harmonic well above the
+/// 3rd at every drive. Since #30, 30% is about 2% THD at most and 100% distorts for real,
+/// around 10%.
 #[test]
-fn tape_harmonics_at_default_push() {
-    let push_db = f64::from(EngineParams::default().push_db);
+fn tape_harmonics_at_push_14() {
+    let push_db = f64::from(rozkurwiator_dsp::params::LEGACY_DEFAULT_PUSH_DB);
     let mut table = String::from("input   u     | drive:  THD      H2 dBc   H3 dBc  (H2 − H3)\n");
     for input_dbfs in [-14.0, -6.0, 0.0] {
         let u = 10f64.powf((input_dbfs + push_db) / 20.0);

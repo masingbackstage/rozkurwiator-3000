@@ -5,7 +5,9 @@
 //! index, `sat_freq` in Hz with 0 for OFF (oversampling 1x/2x/4x/8x, dither Off/24-bit/16-bit TPDF/16-bit shaped). Parameters a
 //! preset does not list load at their defaults.
 
-use crate::params::{ClipMode, Compare, DeltaSolo, DitherMode, EngineParams, Oversampling};
+use crate::params::{
+    ClipMode, Compare, DeltaSolo, DitherMode, EngineParams, LEGACY_DEFAULT_PUSH_DB, Oversampling,
+};
 
 /// A compiled-in preset.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -32,11 +34,19 @@ impl FactoryPreset {
 /// The factory presets from the mockup, in display order. DETAIL is at its default
 /// where 100% would make a master brighter (#28); Transparent and Streaming clip so little that
 /// they are flattest at 100%, and Init (0%) is an ordinary clipper.
+///
+/// Default is a new instance: Push 0 dB, no added gain (#55). Loud -4 LUFS is the starting
+/// point that was the default before, Push +14 dB.
 pub const FACTORY: &[FactoryPreset] = &[
     FactoryPreset {
-        name: "Default -4 LUFS",
+        name: "Default",
         target_lufs: -4.0,
         values: &[],
+    },
+    FactoryPreset {
+        name: "Loud -4 LUFS",
+        target_lufs: -4.0,
+        values: &[("push", LEGACY_DEFAULT_PUSH_DB)],
     },
     FactoryPreset {
         name: "Club smash -3",
@@ -102,8 +112,25 @@ pub const FACTORY: &[FactoryPreset] = &[
     },
 ];
 
-/// Finds a factory preset by name: exact match first, then case-insensitive prefix.
+/// Factory presets that were renamed, old name first. Sessions and scripts may still hold the
+/// old name.
+pub const RENAMED: &[(&str, &str)] = &[
+    // #55: the default no longer pushes; its old setting has a name of its own.
+    ("Default -4 LUFS", "Loud -4 LUFS"),
+];
+
+/// The current name of a factory preset that was renamed ([`RENAMED`]), else `name`.
+pub fn current_name(name: &str) -> &str {
+    RENAMED
+        .iter()
+        .find(|(old, _)| *old == name)
+        .map_or(name, |&(_, new)| new)
+}
+
+/// Finds a factory preset by name: exact match first (old names of renamed presets count),
+/// then case-insensitive prefix.
 pub fn find(name: &str) -> Option<&'static FactoryPreset> {
+    let name = current_name(name);
     let lower = name.to_lowercase();
     FACTORY.iter().find(|p| p.name == name).or_else(|| {
         FACTORY
@@ -170,10 +197,12 @@ impl EngineParams {
 mod tests {
     use super::*;
 
-    /// Every factory preset keeps the clipper offset it had before #29.
+    /// Every factory preset keeps the clipper offset it had before #29. Default has Push 0 dB
+    /// since #55, so its clipper sits at the ceiling; Loud -4 LUFS keeps the old 0.98 dB.
     #[test]
     fn presets_keep_their_clipper_offset() {
-        let offsets = [0.98, 0.0, 2.0, 0.84, 0.9, 0.0];
+        let offsets = [0.0, 0.98, 0.0, 2.0, 0.84, 0.9, 0.0];
+        assert_eq!(offsets.len(), FACTORY.len());
         for (preset, want) in FACTORY.iter().zip(offsets) {
             let p = preset.params();
             let offset = crate::params::clip_offset_db(p.push_db, p.balance);
@@ -186,7 +215,8 @@ mod tests {
     fn presets_keep_their_saturation() {
         use crate::params::legacy_even_odd;
         use crate::saturation::SaturationParams;
-        let old = [50.0, 40.0, 60.0, 80.0, 50.0, 50.0];
+        let old = [50.0, 50.0, 40.0, 60.0, 80.0, 50.0, 50.0];
+        assert_eq!(old.len(), FACTORY.len());
         for (preset, old) in FACTORY.iter().zip(old) {
             let p = SaturationParams::from(&preset.params());
             let want = SaturationParams {
@@ -211,10 +241,19 @@ mod tests {
         let p = find("club").unwrap().params();
         assert_eq!(p.push_db, 17.0);
         assert_eq!(p.clip_shape, 90.0);
+        assert_eq!(find("Default").unwrap().params(), EngineParams::default());
+        assert_eq!(EngineParams::default().push_db, 0.0);
+        // The old default (#55) keeps its sound under a new name, and the old name finds it.
+        let loud = find("Loud -4 LUFS").unwrap();
         assert_eq!(
-            find("Default -4 LUFS").unwrap().params(),
-            EngineParams::default()
+            loud.params(),
+            EngineParams {
+                push_db: 14.0,
+                ..EngineParams::default()
+            }
         );
+        assert_eq!(find("Default -4 LUFS"), Some(loud));
+        assert_eq!(find("loud"), Some(loud));
         let mut q = EngineParams::default();
         assert!(q.set_plain("oversampling", 1.0));
         assert_eq!(q.oversampling, Oversampling::X2);
