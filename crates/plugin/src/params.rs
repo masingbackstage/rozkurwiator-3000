@@ -501,7 +501,11 @@ impl Default for RkParams {
             ab: Arc::new(RwLock::new(AbState::default())),
             zoom: Arc::new(AtomicF32::new(1.0)),
             editor_size: Arc::new(RwLock::new(None)),
-            last_preset: Arc::new(RwLock::new(String::new())),
+            // Stored, so that a session without a name is one from before #55 (it started
+            // from what is now "Loud -4 LUFS", `presets::UNNAMED_SESSION`).
+            last_preset: Arc::new(RwLock::new(
+                rozkurwiator_dsp::presets::FACTORY[0].name.to_owned(),
+            )),
         }
     }
 }

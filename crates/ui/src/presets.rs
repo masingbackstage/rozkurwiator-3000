@@ -479,6 +479,16 @@ mod tests {
         let loud = presets[1].snapshot(&base);
         assert_eq!(ParamId::Push.unnormalize(loud.get(ParamId::Push)), 14.0);
         assert_eq!(loud.target_lufs, -4.0);
+        // Default and a new instance do not Learn towards a loud master either.
+        assert_eq!(presets[0].target_lufs, DEFAULT_TARGET_LUFS);
+        assert_eq!(base.target_lufs, DEFAULT_TARGET_LUFS);
+        assert_eq!(DEFAULT_TARGET_LUFS, -14.0);
+        // A session without a preset name (before #55) and the old name mean Loud.
+        let store = PresetStore::new(None);
+        for name in ["", "Default -4 LUFS"] {
+            assert_eq!(store.position(name), Some(1), "{name:?}");
+        }
+        assert_eq!(store.position("Default"), Some(0));
 
         let club = presets[2].snapshot(&base);
         assert_eq!(ParamId::Push.unnormalize(club.get(ParamId::Push)), 17.0);

@@ -50,7 +50,7 @@ cargo run --release -p rozkurwiator-cli -- analyze out.wav
 
 `process` accepts mono or stereo WAV and writes 32-bit float stereo. `--preset <name>` starts from a factory preset and `--target <LUFS>` learns Push on the whole file first. Run `rk3k process --help` for all options.
 
-`rk3k render-corpus <dir> <out>` renders every WAV in a folder with the Default preset after Learn (target -4 LUFS) and prints input and output loudness, true peak and gain reduction. `rk3k gen <dir>` writes the synthetic test corpus.
+`rk3k render-corpus <dir> <out>` renders every WAV in a folder with the Loud -4 LUFS preset (or `--preset`) after Learn to its target and prints input and output loudness, true peak and gain reduction. `rk3k gen <dir>` writes the synthetic test corpus.
 
 `rk3k bands <in> <out>...` shows whether a master got brighter or duller: how much the level of each band (0.2-0.5, 0.5-2, 2-6, 6-12 and 12-20 kHz) changed, once with input and output at the same RMS and once relative to 0.5-2 kHz. The outputs can come from any plugin; delays up to 1 s are found and removed, the sample rates must match. Compare files of the same loudness (printed in the table).
 

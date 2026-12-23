@@ -6,7 +6,8 @@
 //! preset does not list load at their defaults.
 
 use crate::params::{
-    ClipMode, Compare, DeltaSolo, DitherMode, EngineParams, LEGACY_DEFAULT_PUSH_DB, Oversampling,
+    ClipMode, Compare, DEFAULT_TARGET_LUFS, DeltaSolo, DitherMode, EngineParams,
+    LEGACY_DEFAULT_PUSH_DB, Oversampling,
 };
 
 /// A compiled-in preset.
@@ -35,16 +36,17 @@ impl FactoryPreset {
 /// where 100% would make a master brighter (#28); Transparent and Streaming clip so little that
 /// they are flattest at 100%, and Init (0%) is an ordinary clipper.
 ///
-/// Default is a new instance: Push 0 dB, no added gain (#55). Loud -4 LUFS is the starting
-/// point that was the default before, Push +14 dB.
+/// Default is a new instance: Push 0 dB, no added gain, and a Learn target of
+/// [`DEFAULT_TARGET_LUFS`] (#55). Loud -4 LUFS is the starting point that was the default
+/// before: Push +14 dB, Learn to −4 LUFS.
 pub const FACTORY: &[FactoryPreset] = &[
     FactoryPreset {
         name: "Default",
-        target_lufs: -4.0,
+        target_lufs: DEFAULT_TARGET_LUFS,
         values: &[],
     },
     FactoryPreset {
-        name: "Loud -4 LUFS",
+        name: LOUD,
         target_lufs: -4.0,
         values: &[("push", LEGACY_DEFAULT_PUSH_DB)],
     },
@@ -102,7 +104,7 @@ pub const FACTORY: &[FactoryPreset] = &[
     },
     FactoryPreset {
         name: "Init",
-        target_lufs: -4.0,
+        target_lufs: DEFAULT_TARGET_LUFS,
         values: &[
             ("push", 0.0),
             ("sat_amt", 0.0),
@@ -116,27 +118,48 @@ pub const FACTORY: &[FactoryPreset] = &[
 /// old name.
 pub const RENAMED: &[(&str, &str)] = &[
     // #55: the default no longer pushes; its old setting has a name of its own.
-    ("Default -4 LUFS", "Loud -4 LUFS"),
+    ("Default -4 LUFS", LOUD),
 ];
 
-/// The current name of a factory preset that was renamed ([`RENAMED`]), else `name`.
+/// The factory preset that keeps the starting point from before #55.
+pub const LOUD: &str = "Loud -4 LUFS";
+
+/// What a session that never loaded a preset (an empty name) is called. Up to #55 a new
+/// instance stored no name and the editor showed the first factory preset for it, Default
+/// -4 LUFS, whose settings it started from: now [`LOUD`]. A new instance stores "Default".
+pub const UNNAMED_SESSION: &str = LOUD;
+
+/// The current name of a factory preset that was renamed ([`RENAMED`], any case), else
+/// `name`. An empty name is [`UNNAMED_SESSION`].
 pub fn current_name(name: &str) -> &str {
+    if name.is_empty() {
+        return UNNAMED_SESSION;
+    }
     RENAMED
         .iter()
-        .find(|(old, _)| *old == name)
+        .find(|(old, _)| old.eq_ignore_ascii_case(name))
         .map_or(name, |&(_, new)| new)
 }
 
-/// Finds a factory preset by name: exact match first (old names of renamed presets count),
-/// then case-insensitive prefix.
+/// Finds a factory preset by name, ignoring case: a full name first, then an old name of a
+/// renamed preset ([`RENAMED`]), then the start of a name, then the start of an old name.
 pub fn find(name: &str) -> Option<&'static FactoryPreset> {
-    let name = current_name(name);
     let lower = name.to_lowercase();
-    FACTORY.iter().find(|p| p.name == name).or_else(|| {
-        FACTORY
+    let named = |n: &str| FACTORY.iter().find(|p| p.name.eq_ignore_ascii_case(n));
+    let renamed = |matches: &dyn Fn(&str) -> bool| {
+        RENAMED
             .iter()
-            .find(|p| p.name.to_lowercase().starts_with(&lower))
-    })
+            .find(|(old, _)| matches(old))
+            .and_then(|&(_, new)| named(new))
+    };
+    named(name)
+        .or_else(|| renamed(&|old| old.eq_ignore_ascii_case(name)))
+        .or_else(|| {
+            FACTORY
+                .iter()
+                .find(|p| p.name.to_lowercase().starts_with(&lower))
+        })
+        .or_else(|| renamed(&|old| old.to_lowercase().starts_with(&lower)))
 }
 
 impl EngineParams {
@@ -252,8 +275,23 @@ mod tests {
                 ..EngineParams::default()
             }
         );
-        assert_eq!(find("Default -4 LUFS"), Some(loud));
         assert_eq!(find("loud"), Some(loud));
+        // Old names: any case, and their start, as for current names.
+        for old in [
+            "Default -4 LUFS",
+            "default -4 lufs",
+            "Default -4",
+            "DEFAULT -4 L",
+        ] {
+            assert_eq!(find(old), Some(loud), "{old}");
+        }
+        assert_eq!(find("default").unwrap().name, "Default");
+        assert_eq!(find("Def").unwrap().name, "Default");
+        assert_eq!(find("Default").unwrap().target_lufs, DEFAULT_TARGET_LUFS);
+        assert_eq!(current_name("default -4 LUFS"), LOUD);
+        assert_eq!(current_name("Club smash -3"), "Club smash -3");
+        // A session without a preset name started from the old default.
+        assert_eq!(current_name(""), LOUD);
         let mut q = EngineParams::default();
         assert!(q.set_plain("oversampling", 1.0));
         assert_eq!(q.oversampling, Oversampling::X2);

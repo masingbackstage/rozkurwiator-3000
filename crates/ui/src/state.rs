@@ -10,7 +10,7 @@ use crate::host::ParamHost;
 use crate::spec::{PARAM_COUNT, ParamId};
 
 /// Default target loudness, LUFS.
-pub const DEFAULT_TARGET_LUFS: f32 = -4.0;
+pub use rozkurwiator_dsp::params::DEFAULT_TARGET_LUFS;
 
 /// Choices in the TARGET dropdown, LUFS.
 pub const TARGET_CHOICES: [f32; 9] = [-3.0, -4.0, -5.0, -6.0, -7.0, -8.0, -9.0, -11.0, -14.0];

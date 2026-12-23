@@ -1018,12 +1018,10 @@ impl EditorUi {
         if r.clicked() {
             self.step_preset(host, -1, now);
         }
+        // An old name, or none (a session from before #55 that never loaded a preset), shows
+        // as the factory preset it means today.
         let name = host.last_preset();
-        let shown = if name.is_empty() {
-            self.presets.presets()[0].name.clone()
-        } else {
-            rozkurwiator_dsp::presets::current_name(&name).to_owned()
-        };
+        let shown = rozkurwiator_dsp::presets::current_name(&name).to_owned();
         let r = self.select(ui, draw, "preset", (sel_x, y, sel_w, h), 2.0, 6.0, &shown);
         if r.hovered() {
             self.set_hint_pair(HINT_PRESET);
@@ -2019,6 +2017,7 @@ impl EditorUi {
         match menu {
             Menu::Preset => {
                 let current = host.last_preset();
+                let current = rozkurwiator_dsp::presets::current_name(&current);
                 let presets = self.presets.presets();
                 items.push(("FACTORY".to_owned(), false, true));
                 for p in presets.iter().filter(|p| !p.user) {
