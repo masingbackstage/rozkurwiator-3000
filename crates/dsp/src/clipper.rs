@@ -236,13 +236,13 @@ fn threshold(t: f64, env: f64, c_sym: f64) -> f64 {
 /// a threshold that glides in steps from block to block steps the clip error of every
 /// clipped sample, which is heard as a burst of high-frequency noise.
 #[derive(Debug, Clone, Copy)]
-struct Ramp {
+struct ThresholdRamp {
     from: Derived,
     /// Weight of the new thresholds per oversampled sample (the first sample has `step`).
     step: f64,
 }
 
-impl Ramp {
+impl ThresholdRamp {
     /// `(t, cp_sym, cn_sym)` at oversampled sample `j` of the block.
     #[inline(always)]
     fn at(&self, d: &Derived, j: usize) -> (f64, f64, f64) {
@@ -489,17 +489,17 @@ impl OsPath {
         xu: &mut [f32],
         hu: &[f32],
         d: &Derived,
-        ramp: Option<Ramp>,
+        from: Option<Derived>,
         fade: Fade,
         rt: &RideTable,
     ) {
         #[cfg(target_arch = "x86_64")]
         if crate::simd::avx2() {
             // SAFETY: AVX2 is available (runtime check).
-            unsafe { self.run_avx2(xu, hu, d, ramp, fade, rt) };
+            unsafe { self.run_avx2(xu, hu, d, from, fade, rt) };
             return;
         }
-        self.run_generic(xu, hu, d, ramp, fade, rt);
+        self.run_generic(xu, hu, d, from, fade, rt);
     }
 
     #[cfg(target_arch = "x86_64")]
@@ -509,11 +509,11 @@ impl OsPath {
         xu: &mut [f32],
         hu: &[f32],
         d: &Derived,
-        ramp: Option<Ramp>,
+        from: Option<Derived>,
         fade: Fade,
         rt: &RideTable,
     ) {
-        self.run_generic(xu, hu, d, ramp, fade, rt);
+        self.run_generic(xu, hu, d, from, fade, rt);
     }
 
     #[inline(always)]
@@ -522,15 +522,15 @@ impl OsPath {
         xu: &mut [f32],
         hu: &[f32],
         d: &Derived,
-        ramp: Option<Ramp>,
+        from: Option<Derived>,
         fade: Fade,
         rt: &RideTable,
     ) {
         let total = xu.len();
         let ride = d.r > 0.0;
-        let ramp = ramp.map(|r| Ramp {
+        let ramp = from.map(|from| ThresholdRamp {
+            from,
             step: 1.0 / total as f64,
-            ..r
         });
         let mut j0 = 0;
         while j0 < total {
@@ -551,7 +551,7 @@ impl OsPath {
         hu: &[f32],
         j0: usize,
         d: &Derived,
-        ramp: Option<Ramp>,
+        ramp: Option<ThresholdRamp>,
         fade: Fade,
         rt: &RideTable,
     ) {
@@ -713,7 +713,7 @@ impl Wet {
         high: &[f32],
         factor: u32,
         d: &Derived,
-        ramp: Option<Ramp>,
+        from: Option<Derived>,
         fade: Fade,
         rt: &RideTable,
     ) {
@@ -723,7 +723,7 @@ impl Wet {
         } else {
             self.os_h.process_up(high, factor)
         };
-        self.os.run(xu, hu, d, ramp, fade, rt);
+        self.os.run(xu, hu, d, from, fade, rt);
         self.os_x.process_down(&mut self.err[..xd.len()]);
     }
 }
@@ -815,7 +815,7 @@ impl Channel {
         run: PathRun,
         next: Option<(PathRun, &[f32])>,
         d: &Derived,
-        ramp: Option<Ramp>,
+        from: Option<Derived>,
         dc: DcBlock,
         rt: &RideTable,
         weights: &[f32],
@@ -840,9 +840,9 @@ impl Channel {
         let xd = &self.xd[..n];
         let high = if ride { &self.high[..n] } else { &[][..] };
         let (slot, factor, fade) = run;
-        self.wet[slot].process(xd, high, factor, d, ramp, fade, rt);
+        self.wet[slot].process(xd, high, factor, d, from, fade, rt);
         if let Some(((next, factor, fade), mix)) = next {
-            self.wet[next].process(xd, high, factor, d, ramp, fade, rt);
+            self.wet[next].process(xd, high, factor, d, from, fade, rt);
             let [a, b] = &mut self.wet;
             let (cur, new) = if slot == 0 { (a, b) } else { (b, a) };
             for ((e, &e_new), &m) in cur.err[..n].iter_mut().zip(&new.err).zip(mix) {
@@ -913,7 +913,7 @@ pub struct DetailClipper {
     params: ClipperParams,
     derived: Derived,
     /// The values the last processed sample was clipped with: a threshold change ramps from
-    /// them over the next block ([`Ramp`]).
+    /// them over the next block ([`ThresholdRamp`]).
     applied: Derived,
     /// The trim's target above the threshold, dB ([`DetailClipper::set_trim_headroom_db`]).
     trim_headroom_db: f32,
@@ -1334,10 +1334,9 @@ impl DetailClipper {
             .switch
             .filter(|_| switching)
             .map(|sw| (1 - self.path, sw.factor, fade(sw.factor)));
-        let ramp = (!fresh && self.derived.thresholds_differ(&self.applied)).then_some(Ramp {
-            from: self.applied,
-            step: 0.0,
-        });
+        // The thresholds the block ramps from, if they changed (#61).
+        let from =
+            (!fresh && self.derived.thresholds_differ(&self.applied)).then_some(self.applied);
         self.applied = self.derived;
         let target = self.derived.trim_target;
         let half = 0.5 * self.derived.t as f32;
@@ -1360,7 +1359,7 @@ impl DetailClipper {
                     run,
                     next.map(|run| (run, &self.switch_mix[..n])),
                     &self.derived,
-                    ramp,
+                    from,
                     dc,
                     &self.ride_table,
                     weights,

@@ -62,6 +62,10 @@
 //!   once it has faded fully back in. That holds the ceiling as BS.1770 measures true peak; a
 //!   finer reference (16x, 64 taps per phase) reads up to +0.06 dB over on saturated white
 //!   noise pushed 24 dB, the gain moving faster than its interpolation filter is long.
+//!   After `prepare`/`reset` the output starts from silence, even when the input starts at full
+//!   level (playback started in the middle of a song): what the stages put out ahead of the
+//!   first input sample (their filters' pre-ringing) is silenced before HARD LIMIT, so it
+//!   holds the step from silence that is heard, not the ringing that is not.
 //! - **BALANCE** applies only while the clipper and the limiter both run
 //!   ([`applied_clip_offset_db`]). Otherwise the one left takes the whole job: a clipper
 //!   alone clips just under HARD LIMIT's target: its trim leaves 0.2 dB of overshoot alone
@@ -229,6 +233,11 @@ pub struct Engine {
     clip_params: ClipperParams,
     /// Fresh after `prepare`/`reset`: the first parameters apply without smoothing.
     fresh: bool,
+    /// Samples of the limiter's output still to silence before the TP safety after
+    /// `prepare`/`reset`. They are what the stages put out ahead of the first input sample
+    /// (their filters' pre-ringing), which leaves with the zero output gain the ceiling delay
+    /// starts with. HARD LIMIT has to hold the start as it is heard: from silence (#61).
+    start_mute: usize,
 
     /// The limiter's output delayed by the TP safety's latency, for delta.
     pre_safety_delay: [DelayLine; 2],
@@ -540,6 +549,7 @@ impl Engine {
                 ..ClipperParams::default()
             },
             fresh: true,
+            start_mute: latency - safety_latency,
             dry: [buf(), buf()],
             pre_safety: [buf(), buf()],
             sat_tap: [buf(), buf()],
@@ -628,6 +638,7 @@ impl Engine {
         self.push_delay.reset();
         self.last_aligned_ceiling = 1.0;
         self.fresh = true;
+        self.start_mute = self.latency as usize - self.safety.latency_samples();
         self.matcher.reset();
         // Hosts reset the plugin whenever it is switched on or playback restarts. The
         // settings or the material may have changed since, so the old gain says nothing: a
@@ -978,6 +989,12 @@ impl Engine {
             &mut self.pre_safety,
             &mut self.pre_safety_delay,
         );
+        if self.start_mute > 0 {
+            let m = self.start_mute.min(n);
+            left[..m].fill(0.0);
+            right[..m].fill(0.0);
+            self.start_mute -= m;
+        }
         self.safety.process(left, right);
         meter.safety_gr_db = meter.safety_gr_db.max(self.safety.gain_reduction_db());
 

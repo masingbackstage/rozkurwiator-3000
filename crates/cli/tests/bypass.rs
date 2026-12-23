@@ -8,7 +8,7 @@
 //!
 //! Signals: the corpus plus white noise, a 10 kHz sine and an impulse train (single samples
 //! every 100 ms, alternating sign, +6 dBFS before Push), each followed by 50 ms of silence so
-//! the tail is measured too. The quick test runs on every `cargo test`; the full matrix (three rates,
+//! the tail is measured too. The extra signals start at full level on their first sample. The quick test runs on every `cargo test`; the full matrix (three rates,
 //! 1x/4x/8x and the offline 16x render, longer files):
 //!
 //! ```text
@@ -46,14 +46,17 @@ struct Signal {
     right: Vec<f32>,
 }
 
-/// White noise from a fixed LCG, uncorrelated channels, −6 dBFS peak.
-fn white_noise(len: usize) -> Signal {
-    let mut state = 0x2545_f491_4f6c_dd1du64;
+/// The seed of [`signals`]' white noise.
+const NOISE_SEED: u64 = 0x2545_f491_4f6c_dd1d;
+
+/// White noise from an LCG started at `seed`, uncorrelated channels, `peak` linear.
+fn white_noise(len: usize, seed: u64, peak: f32) -> Signal {
+    let mut state = seed;
     let mut noise = || {
         state = state
             .wrapping_mul(6_364_136_223_846_793_005)
             .wrapping_add(1_442_695_040_888_963_407);
-        ((state >> 40) as f32 / (1u64 << 24) as f32 * 2.0 - 1.0) * 0.5
+        ((state >> 40) as f32 / (1u64 << 24) as f32 * 2.0 - 1.0) * peak
     };
     let (left, right): (Vec<f32>, Vec<f32>) = (0..len).map(|_| (noise(), noise())).unzip();
     Signal {
@@ -74,7 +77,7 @@ fn signals(sr: u32, seconds: f64) -> Vec<Signal> {
             right: s.right,
         })
         .collect();
-    out.push(white_noise(len));
+    out.push(white_noise(len, NOISE_SEED, 0.5));
     let sine: Vec<f32> = (0..len)
         .map(|i| (std::f64::consts::TAU * 10_000.0 * i as f64 / f64::from(sr)).sin() as f32)
         .map(|v| 0.9 * v)
@@ -97,17 +100,9 @@ fn signals(sr: u32, seconds: f64) -> Vec<Signal> {
         left: impulses.clone(),
         right: impulses,
     });
-    // The extra signals fade in over 10 ms, like the corpus: the output of a signal that
-    // starts at full level would begin with the cut-off pre-ringing of the oversampling
-    // filters, a step the BS.1770 meter reads as a peak that is not in the audio.
-    let fade = sr as usize / 100;
-    for s in out.iter_mut().filter(|s| !s.name.ends_with(".wav")) {
-        for ch in [&mut s.left, &mut s.right] {
-            for (i, v) in ch.iter_mut().take(fade).enumerate() {
-                *v *= i as f32 / fade as f32;
-            }
-        }
-    }
+    // The extra signals start at full level on their first sample, as after a host reset in
+    // the middle of a song: the output starts from silence, too, and HARD LIMIT holds that
+    // step (see `abrupt_start_holds_the_ceiling`).
     let pad = sr as usize / 20;
     for s in &mut out {
         s.left.resize(s.left.len() + pad, 0.0);
@@ -287,6 +282,61 @@ fn ceiling_holds_with_every_bypass() {
     assert!(rows[0].safety_gr_db < 1.0, "{:?}", rows[0]);
 }
 
+/// A signal at full level from its very first sample, as when playback starts in the middle
+/// of a song after a host reset: the stages' filters ring ahead of that sample, but the output
+/// starts from silence, and that step is a true peak HARD LIMIT has to hold, too. Full-level
+/// white noise, eight seeds, 44.1 and 48 kHz, 4x and 8x, every combination, Push +24.
+/// Without it the clipper alone read up to +0.43 dB over at 8x.
+#[test]
+fn abrupt_start_holds_the_ceiling() {
+    let ceiling_db = -0.1f32;
+    let ceiling = 10f64.powf(f64::from(ceiling_db) / 20.0);
+    let mut failures = Vec::new();
+    let mut worst = f64::NEG_INFINITY;
+    for sr in [44_100u32, 48_000] {
+        for os in [Oversampling::X4, Oversampling::X8] {
+            for combo in combinations() {
+                let (sat_on, clip_on, lim_on) = combo;
+                let p = EngineParams {
+                    push_db: 24.0,
+                    ceiling_db,
+                    oversampling: os,
+                    true_peak: true,
+                    sat_on,
+                    clip_on,
+                    lim_on,
+                    ..presets::find("Loud -4 LUFS").expect("Loud preset").params()
+                };
+                for seed in 1..=8 {
+                    let mut sig = white_noise(2048, seed, 1.0);
+                    for ch in [&mut sig.left, &mut sig.right] {
+                        ch.resize(ch.len() + 1024, 0.0);
+                    }
+                    let out = render::render(&sig.left, &sig.right, sr as f32, &p, 512, false);
+                    let peak = out
+                        .left
+                        .iter()
+                        .chain(&out.right)
+                        .fold(0.0f64, |m, &v| m.max(f64::from(v).abs()));
+                    let tp = Analysis::measure(sr, &[&out.left, &out.right])
+                        .unwrap()
+                        .true_peak()
+                        - f64::from(ceiling_db);
+                    worst = worst.max(tp);
+                    if peak > ceiling || tp > 1e-3 {
+                        failures.push(format!(
+                            "{} {sr} {os:?} seed {seed}: true peak {tp:+.4} dB, sample peak {peak}",
+                            name(combo)
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    println!("worst true peak {worst:+.4} dB re ceiling");
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
 /// HARD LIMIT as the only limiter keeps a wider true-peak margin (0.1 dB instead of
 /// 0.005 dB, `TP_SAFETY_ALONE_MARGIN_DB`): saturated white noise at Push +24 dB, 44.1 kHz,
 /// clipper and limiter off. With the narrow margin it read +0.02 dBTP (BS.1770) at 4x; the
@@ -294,7 +344,7 @@ fn ceiling_holds_with_every_bypass() {
 #[test]
 fn hard_limit_alone_holds_true_peak() {
     let sr = 44_100;
-    let mut sig = white_noise(sr as usize);
+    let mut sig = white_noise(sr as usize, NOISE_SEED, 0.5);
     let fade = sr as usize / 100;
     for ch in [&mut sig.left, &mut sig.right] {
         for (i, v) in ch.iter_mut().take(fade).enumerate() {
