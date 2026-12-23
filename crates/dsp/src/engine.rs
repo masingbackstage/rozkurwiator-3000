@@ -1006,11 +1006,21 @@ const MATCH_READY_GLIDE_MS: f32 = 20.0;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::params::LEGACY_DEFAULT_PUSH_DB;
+
+    /// The defaults with the Push that was the default before #55 (+14 dB), so every stage
+    /// has work to do. The tests were written for it.
+    fn pushed() -> EngineParams {
+        EngineParams {
+            push_db: LEGACY_DEFAULT_PUSH_DB,
+            ..EngineParams::default()
+        }
+    }
 
     fn quiet_params() -> EngineParams {
         EngineParams {
             ceiling_db: 0.0,
-            ..EngineParams::default()
+            ..pushed()
         }
     }
 
@@ -1071,7 +1081,7 @@ mod tests {
                 push_db: 24.0,
                 clip_detail,
                 ceiling_db,
-                ..EngineParams::default()
+                ..pushed()
             };
             let ceiling = db_to_lin(ceiling_db);
             let mut l: Vec<f32> = (0..4000).map(|i| (i as f32 * 0.05).sin()).collect();
@@ -1205,7 +1215,7 @@ mod tests {
                         compare: if on { compare } else { Compare::Off },
                         delta: on && delta,
                         delta_solo: solo,
-                        ..EngineParams::default()
+                        ..pushed()
                     };
                     e.process(a, b, &p);
                 }
@@ -1242,7 +1252,7 @@ mod tests {
             sat_amount: 0.0,
             clip_mode,
             clip_speed,
-            ..EngineParams::default()
+            ..pushed()
         };
         let crest = |p: &EngineParams| {
             let mut e = Engine::new();
@@ -1273,7 +1283,7 @@ mod tests {
         let x = busy_signal(48_000.0, 24_000, 0.5);
         let p = EngineParams {
             sat_amount: 0.0,
-            ..EngineParams::default()
+            ..pushed()
         };
         let sat = peak(&delta_of(&x, &p, DeltaSolo::Sat));
         let clip = peak(&delta_of(&x, &p, DeltaSolo::Clip));
@@ -1321,7 +1331,7 @@ mod tests {
             push_db: 16.0,
             sat_amount: 60.0,
             attack,
-            ..EngineParams::default()
+            ..pushed()
         };
         let all = delta_of(&x, &p, DeltaSolo::All);
         let parts = [DeltaSolo::Sat, DeltaSolo::Clip, DeltaSolo::Lim].map(|s| delta_of(&x, &p, s));
@@ -1343,7 +1353,7 @@ mod tests {
             push_db: 16.0,
             attack,
             clip_on,
-            ..EngineParams::default()
+            ..pushed()
         };
         let solo = |attack, clip_on, s| delta_of(&x, &p(attack, clip_on), s);
         assert_eq!(
@@ -1407,7 +1417,7 @@ mod tests {
         let p = EngineParams {
             push_db: 16.0,
             attack: 100.0,
-            ..EngineParams::default()
+            ..pushed()
         };
         let mut e = Engine::new();
         e.prepare(48_000.0, 512, false);
@@ -1425,7 +1435,7 @@ mod tests {
         let x = busy_signal(48_000.0, 24_000, 0.5);
         let p = EngineParams {
             delta: true,
-            ..EngineParams::default()
+            ..pushed()
         };
         let lim = delta_of(&x, &p, DeltaSolo::Lim);
         let sat = delta_of(&x, &p, DeltaSolo::Sat);
@@ -1467,12 +1477,12 @@ mod tests {
         for p in [
             EngineParams {
                 bypass: true,
-                ..EngineParams::default()
+                ..pushed()
             },
             EngineParams {
                 compare: Compare::Dry,
                 delta: true,
-                ..EngineParams::default()
+                ..pushed()
             },
         ] {
             let mut e = Engine::new();
@@ -1549,7 +1559,7 @@ mod tests {
         let fs = 48_000.0;
         let normal = EngineParams {
             oversampling: crate::params::Oversampling::X2,
-            ..EngineParams::default()
+            ..pushed()
         };
         let route = |second: usize| match second {
             2 => EngineParams {
@@ -1612,20 +1622,20 @@ mod tests {
         for p in [
             EngineParams {
                 bypass: true,
-                ..EngineParams::default()
+                ..pushed()
             },
             EngineParams {
                 delta: true,
-                ..EngineParams::default()
+                ..pushed()
             },
             EngineParams {
                 compare: Compare::Dry,
-                ..EngineParams::default()
+                ..pushed()
             },
             EngineParams {
                 compare: Compare::Wet,
                 delta: true,
-                ..EngineParams::default()
+                ..pushed()
             },
         ] {
             let mut e = Engine::new();
@@ -1657,7 +1667,7 @@ mod tests {
     #[test]
     fn effective_oversampling_uses_offline_flag() {
         let mut e = Engine::new();
-        let p = EngineParams::default();
+        let p = pushed();
         e.prepare(48_000.0, 512, false);
         assert_eq!(e.effective_oversampling(&p), 8);
         e.prepare(48_000.0, 512, true);
@@ -1676,7 +1686,7 @@ mod tests {
         EngineParams {
             oversampling: crate::params::Oversampling::X1,
             compare,
-            ..EngineParams::default()
+            ..pushed()
         }
     }
 
@@ -1942,7 +1952,7 @@ mod tests {
         let fs = 48_000.0;
         const BLOCK: usize = 64;
         for push_db in [14.0, 24.0] {
-            for sat_amount in [0.0, EngineParams::default().sat_amount] {
+            for sat_amount in [0.0, pushed().sat_amount] {
                 for (a, b) in [(X8, X4), (X8, X1), (X4, X2), (X2, X8), (X1, X4)] {
                     let p = |oversampling| EngineParams {
                         push_db,

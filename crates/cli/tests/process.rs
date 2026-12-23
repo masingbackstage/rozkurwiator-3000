@@ -392,14 +392,48 @@ fn sat_freq_flag() {
     assert_ne!(render("freq_2000.wav", &["--sat-freq", "2000"]), base);
 }
 
-/// `--attack` (#45): 0 and leaving it out are the same render; 50 is not.
+/// Without flags `process` adds no gain (#55), like a new plugin instance; the old default is
+/// `--push 14` or the "Loud -4 LUFS" preset, whose old name still works.
+#[test]
+fn process_defaults_to_push_zero() {
+    let input = tmp("push0_in.wav");
+    write_sine(&input, 2, 48_000, 9600, 0.5);
+    let render = |name: &str, args: &[&str]| {
+        let output = tmp(name);
+        let mut all = vec!["process", input.to_str().unwrap(), output.to_str().unwrap()];
+        all.extend(args);
+        rk3k(&all);
+        read_f32(&output).1
+    };
+    let base = render("push0_base.wav", &[]);
+    assert_eq!(render("push0_0.wav", &["--push", "0"]), base);
+    let loud = render("push0_14.wav", &["--push", "14"]);
+    assert_ne!(loud, base);
+    assert_eq!(
+        render("push0_loud.wav", &["--preset", "Loud -4 LUFS"]),
+        loud
+    );
+    assert_eq!(
+        render("push0_old.wav", &["--preset", "Default -4 LUFS"]),
+        loud
+    );
+}
+
+/// `--attack` (#45): 0 and leaving it out are the same render; 50 is not. Push +14 dB, so the
+/// clipper works.
 #[test]
 fn attack_flag() {
     let input = tmp("attack_in.wav");
     write_sine(&input, 2, 48_000, 9600, 0.5);
     let render = |name: &str, args: &[&str]| {
         let output = tmp(name);
-        let mut all = vec!["process", input.to_str().unwrap(), output.to_str().unwrap()];
+        let mut all = vec![
+            "process",
+            input.to_str().unwrap(),
+            output.to_str().unwrap(),
+            "--push",
+            "14",
+        ];
         all.extend(args);
         rk3k(&all);
         read_f32(&output).1

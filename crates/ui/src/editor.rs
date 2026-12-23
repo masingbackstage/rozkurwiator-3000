@@ -1018,12 +1018,10 @@ impl EditorUi {
         if r.clicked() {
             self.step_preset(host, -1, now);
         }
+        // An old name, or none (a session from before #55 that never loaded a preset), shows
+        // as the factory preset it means today.
         let name = host.last_preset();
-        let shown = if name.is_empty() {
-            self.presets.presets()[0].name.clone()
-        } else {
-            name
-        };
+        let shown = rozkurwiator_dsp::presets::current_name(&name).to_owned();
         let r = self.select(ui, draw, "preset", (sel_x, y, sel_w, h), 2.0, 6.0, &shown);
         if r.hovered() {
             self.set_hint_pair(HINT_PRESET);
@@ -2019,6 +2017,7 @@ impl EditorUi {
         match menu {
             Menu::Preset => {
                 let current = host.last_preset();
+                let current = rozkurwiator_dsp::presets::current_name(&current);
                 let presets = self.presets.presets();
                 items.push(("FACTORY".to_owned(), false, true));
                 for p in presets.iter().filter(|p| !p.user) {
@@ -2969,10 +2968,15 @@ mod tests {
     #[test]
     fn knob_drag_moves_the_displayed_value() {
         // Push: 0–24 dB linear; dragging the large knob up by 26 px adds 2.4 dB.
-        let start = ParamId::Push.default_normalized();
+        let start = ParamId::Push.normalize(14.0);
         let next = knob_drag(start, -26.0, KnobSize::Large, false);
         assert_eq!(ParamId::Push.format(start), "+14.0 dB");
         assert_eq!(ParamId::Push.format(next), "+16.4 dB");
+        // A new instance starts at 0 dB (#55).
+        assert_eq!(
+            ParamId::Push.format(ParamId::Push.default_normalized()),
+            "0.0 dB"
+        );
         // Release is skewed: the knob centre shows the geometric mean.
         assert_eq!(ParamId::LimRel.format(0.5), "71 ms");
     }

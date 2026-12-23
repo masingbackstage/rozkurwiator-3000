@@ -3,8 +3,8 @@
 //! - `rk3k process in.wav out.wav [--preset name] [--target LUFS] [--push dB ...]` renders
 //!   through the engine (optionally after Learn) and prints loudness, true peak and gain
 //!   reduction before and after.
-//! - `rk3k render-corpus in_dir out_dir` renders every WAV in a folder with the Default preset
-//!   after Learn and prints an input/output table.
+//! - `rk3k render-corpus in_dir out_dir` renders every WAV in a folder with a preset (default
+//!   "Loud -4 LUFS") after Learn and prints an input/output table.
 //! - `rk3k analyze file.wav...` prints sample peak, true peak, loudness and LRA.
 //! - `rk3k bands in.wav out.wav...` prints how much each frequency band changed.
 //! - `rk3k gen out_dir` writes the synthetic test corpus.
@@ -43,15 +43,15 @@ enum Command {
         #[arg(long)]
         realtime: bool,
     },
-    /// Render every WAV file in a folder with a preset (default: Default -4 LUFS) after
-    /// Learning Push towards the preset's target, and print input and output loudness.
+    /// Render every WAV file in a folder with a preset (default: Loud -4 LUFS) after Learning
+    /// Push towards the preset's target, and print input and output loudness.
     RenderCorpus {
         /// Folder with WAV files.
         input_dir: PathBuf,
         /// Output folder (created if missing).
         output_dir: PathBuf,
         /// Factory preset.
-        #[arg(long, default_value = "Default")]
+        #[arg(long, default_value = presets::LOUD)]
         preset: String,
         /// Target loudness, LUFS (default: the preset's).
         #[arg(long, allow_negative_numbers = true)]
@@ -123,8 +123,9 @@ fn parse_seconds(s: &str) -> Result<f64, String> {
     }
 }
 
-/// Engine parameters: a preset (default "Default -4 LUFS", the plugin defaults), then the
-/// flags given. Ranges are the plugin's; values outside them are clamped.
+/// Engine parameters: a preset (default "Default", the plugin defaults: Push 0 dB), then the
+/// flags given. Ranges are the plugin's; values outside them are clamped. The old default of
+/// Push +14 dB is `--push 14` or `--preset "Loud -4 LUFS"`.
 #[derive(clap::Args)]
 struct ParamArgs {
     /// Factory preset to start from (name or unique prefix, case-insensitive).
@@ -134,7 +135,7 @@ struct ParamArgs {
     /// (overrides --push).
     #[arg(long, allow_negative_numbers = true)]
     target: Option<f32>,
-    /// Push (input gain), dB, 0 to 24.
+    /// Push (input gain), dB, 0 to 24 (default 0).
     #[arg(long, allow_negative_numbers = true)]
     push: Option<f32>,
     /// Output ceiling, dB, -3 to 0.
@@ -150,7 +151,9 @@ struct ParamArgs {
     /// Saturation drive, %, 0 to 100.
     #[arg(long)]
     sat_drive: Option<f32>,
-    /// Saturation EVEN/ODD, %: 0 adds odd harmonics only, 50 both equally, 100 even only.
+    /// Saturation ODD/EVEN, %: 0 adds odd harmonics only, 100 even only. At 50 the 2nd and 3rd
+    /// are equal on peaks 12 dB over the ceiling; on quieter ones the 2nd leads (12 dB at the
+    /// ceiling).
     #[arg(long)]
     sat_char: Option<f32>,
     /// Saturation mix, %, 0 to 100.

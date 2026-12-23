@@ -197,9 +197,20 @@ pub fn clip_offset_db(push_db: f32, balance: f32) -> f32 {
     share * push.min(MAX_CLIP_OFFSET_DB)
 }
 
-/// Default BALANCE, percent: a clipper offset of 0.98 dB. With the Default preset learned to
-/// −4 LUFS the limiter averages about 1–2 dB of gain reduction on dense material while the
-/// clipper does the rest. It is the 93% of before #29 at the default Push of 14 dB
+/// Default Push, dB (#55): a new instance adds no gain, so inserting it never blasts a
+/// clipped signal. The signal changes only where it already passes the ceiling.
+pub const DEFAULT_PUSH_DB: f32 = 0.0;
+
+/// The default Push before #55, dB. The factory preset "Loud -4 LUFS" keeps it.
+pub const LEGACY_DEFAULT_PUSH_DB: f32 = 14.0;
+
+/// Learn target of a new instance and of the Default and Init presets, LUFS: the quietest
+/// TARGET choice (#55). Before #55 it was −4 LUFS, which the "Loud -4 LUFS" preset keeps.
+pub const DEFAULT_TARGET_LUFS: f32 = -14.0;
+
+/// Default BALANCE, percent: a clipper offset of 0.98 dB. With Push learned to −4 LUFS the
+/// limiter averages about 1–2 dB of gain reduction on dense material while the clipper does
+/// the rest. It is the 93% of before #29 at the Push of 14 dB that was the default then
 /// ([`legacy_balance`]).
 pub const DEFAULT_BALANCE: f32 = 83.67;
 
@@ -374,7 +385,7 @@ pub struct EngineParams {
 impl Default for EngineParams {
     fn default() -> Self {
         Self {
-            push_db: 14.0,
+            push_db: DEFAULT_PUSH_DB,
             ceiling_db: -0.1,
             out_trim_db: 0.0,
             sat_on: true,

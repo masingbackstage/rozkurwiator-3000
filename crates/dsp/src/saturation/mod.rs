@@ -3,9 +3,10 @@
 //! Normalized biased tanh: `f(u) = (tanh(g·u + a) − t) / (g·(1 − t²))`, `t = tanh(a)`,
 //! `u = x / T`, so `f(0) = 0` and `f'(0) = 1` ([`curve`]). Tape-style: Drive is calibrated
 //! by THD at the level the signal actually reaches after Push (a sine peaking at `u = 4`):
-//! 10% × drive^1.5, so 1.6% at the default 30% and 10% at 100%. Even/Odd turns that
+//! 10% × drive^1.5, so 1.6% at the default 30% and 10% at 100%. Odd/Even turns that
 //! distortion from the 3rd harmonic (0%) through both equal (50%) to the 2nd (100%) at a
-//! constant nominal THD ([`curve::solve`]; the measured one is up to 2.3 dB lower at ODD
+//! constant nominal THD, all at that level (below it the 3rd falls twice as fast as the 2nd, so
+//! at 50% the 2nd leads by 12 dB at `u = 1`, #59) ([`curve::solve`]; the measured one is up to 2.3 dB lower at ODD
 //! and full Drive). The default 96.86% keeps the 2nd 26 dB above the 3rd. A
 //! fixed 2 dB pair of exactly reciprocal pre/de-emphasis shelves ([`filters`]) keeps the
 //! highs a little cleaner.
@@ -106,8 +107,8 @@ pub struct SaturationParams {
     /// Drive, percent, `0..=100`. Nominal THD of a sine 12 dB over the ceiling is
     /// `10% · drive^1.5` ([`curve::drive_thd`]).
     pub drive: f32,
-    /// Even/Odd, percent, `0..=100`: 3rd harmonic only, both equal at 50, 2nd only
-    /// ([`curve::solve`]).
+    /// Odd/Even, percent, `0..=100`: 3rd harmonic only, both equal at 50 (at `u = 4`), 2nd
+    /// only ([`curve::solve`]).
     pub even_odd: f32,
     /// Dry/wet, percent, `0..=100`.
     pub mix: f32,

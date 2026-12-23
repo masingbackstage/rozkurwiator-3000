@@ -13,9 +13,9 @@ use std::collections::BTreeMap;
 
 use nice_plug::plugin::ParamValue;
 use rozkurwiator_dsp::params::{
-    DEFAULT_CLIP_SPEED, DEFAULT_DETAIL, DEFAULT_EVEN_ODD, LEGACY_DEFAULT_DETAIL, SAT_FREQ_OCTAVES,
-    format_sat_freq, legacy_balance, legacy_drive, legacy_even_odd, parse_sat_freq,
-    sat_freq_from_octaves, sat_freq_to_octaves,
+    DEFAULT_CLIP_SPEED, DEFAULT_DETAIL, DEFAULT_EVEN_ODD, DEFAULT_PUSH_DB, LEGACY_DEFAULT_DETAIL,
+    SAT_FREQ_OCTAVES, format_sat_freq, legacy_balance, legacy_drive, legacy_even_odd,
+    parse_sat_freq, sat_freq_from_octaves, sat_freq_to_octaves,
 };
 use rozkurwiator_dsp::{
     ClipMode, Compare, DEFAULT_BALANCE, DeltaSolo, DitherMode, EngineParams, LEGACY_BALANCE,
@@ -305,7 +305,8 @@ pub struct RkParams {
     /// Saturation drive.
     #[id = "sat_amt"]
     pub sat_amt: FloatParam,
-    /// EVEN/ODD: 3rd harmonic only at 0%, equal at 50%, 2nd only at 100%.
+    /// ODD/EVEN (ID `sat_char`, titled EVEN/ODD before #59): odd harmonics only at 0%, even
+    /// only at 100%; at 50% the 2nd and 3rd are equal on peaks 12 dB over the ceiling.
     #[id = "sat_char"]
     pub sat_char: FloatParam,
     /// Saturation mix.
@@ -429,7 +430,7 @@ impl Default for RkParams {
         const PCT: &str = "%";
         const MS: &str = " ms";
         Self {
-            push: float("Push", 14.0, linear(0.0, 24.0), DB, 1, true),
+            push: float("Push", DEFAULT_PUSH_DB, linear(0.0, 24.0), DB, 1, true),
             ceiling: float("Ceiling", -0.1, linear(-3.0, 0.0), DB, 1, false),
             out_trim: float("Out Trim", 0.0, linear(-12.0, 0.0), DB, 1, false),
             balance: float(
@@ -443,7 +444,7 @@ impl Default for RkParams {
 
             sat_amt: float("Sat Drive", 30.0, linear(0.0, 100.0), PCT, 0, false),
             sat_char: float(
-                "Sat Even/Odd",
+                "Sat Odd/Even",
                 DEFAULT_EVEN_ODD,
                 linear(0.0, 100.0),
                 PCT,
@@ -500,7 +501,11 @@ impl Default for RkParams {
             ab: Arc::new(RwLock::new(AbState::default())),
             zoom: Arc::new(AtomicF32::new(1.0)),
             editor_size: Arc::new(RwLock::new(None)),
-            last_preset: Arc::new(RwLock::new(String::new())),
+            // Stored, so that a session without a name is one from before #55 (it started
+            // from what is now "Loud -4 LUFS", `presets::UNNAMED_SESSION`).
+            last_preset: Arc::new(RwLock::new(
+                rozkurwiator_dsp::presets::FACTORY[0].name.to_owned(),
+            )),
         }
     }
 }
@@ -607,7 +612,11 @@ mod tests {
         let s = |param: &FloatParam| {
             param.normalized_value_to_string(param.unmodulated_normalized_value(), true)
         };
-        assert_eq!(s(&p.push), "+14.0 dB");
+        assert_eq!(s(&p.push), "0.0 dB");
+        assert_eq!(
+            p.push.normalized_value_to_string(14.0 / 24.0, true),
+            "+14.0 dB"
+        );
         assert_eq!(s(&p.ceiling), "-0.1 dB");
         assert_eq!(s(&p.lim_rel), "80 ms");
         assert_eq!(s(&p.sat_amt), "30%");

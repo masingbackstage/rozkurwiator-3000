@@ -147,8 +147,8 @@ pub fn run(sample_rate: u32, seconds: f64, block: usize) {
         );
     };
 
-    // Whole chain at each oversampling factor (default settings, heavy limiting on this
-    // noise).
+    // Whole chain at each oversampling factor (default settings at Push +14 dB, heavy limiting
+    // on this noise).
     for os in [
         Oversampling::X1,
         Oversampling::X2,
@@ -159,6 +159,7 @@ pub fn run(sample_rate: u32, seconds: f64, block: usize) {
         engine.prepare(sample_rate as f32, block, false);
         let params = EngineParams {
             oversampling: os,
+            push_db: rozkurwiator_dsp::params::LEGACY_DEFAULT_PUSH_DB,
             ..EngineParams::default()
         };
         let (mut l, mut r) = (noise.clone(), noise.clone());

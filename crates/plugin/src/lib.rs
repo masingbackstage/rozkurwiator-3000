@@ -357,6 +357,25 @@ mod tests {
         assert!(p.sat_on && p.clip_on && p.lim_on);
     }
 
+    /// A new instance adds no gain (#55), and a project saved with another Push, by this
+    /// version or an alpha, keeps it.
+    #[test]
+    fn push_starts_at_zero_and_saved_push_stays() {
+        assert_eq!(RkParams::default().engine_params().push_db, 0.0);
+        for version in ["0.1.0", env!("CARGO_PKG_VERSION")] {
+            for push in [14.0_f32, 9.5, 0.0] {
+                let params = RkParams::default();
+                let mut state = PluginState {
+                    version: version.into(),
+                    params: BTreeMap::from([("push".to_owned(), ParamValue::F32(push))]),
+                    fields: BTreeMap::new(),
+                };
+                load(&params, &mut state);
+                assert_eq!(params.engine_params().push_db, push, "{version}");
+            }
+        }
+    }
+
     /// BALANCE saved before #29 loads with the clipper offset it had at the saved Push, from
     /// both earlier generations (alpha.2 without `clip_mode`, test builds with it), and
     /// migrating again changes nothing.

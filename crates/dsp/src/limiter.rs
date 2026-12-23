@@ -55,12 +55,16 @@
 //!   since the previous onset is below 30 ms, the gain may not rise for `1.25 · interval`
 //!   (capped at 25 ms). Bass peaks then meet a flat gain instead of a ripple that would add odd
 //!   harmonics.
-//! - **Ripple hold.** Dips in the demand shallower than [`RIPPLE_DEPTH_DB`] do not count
-//!   as onsets, so the LF hold misses them: clipped bass, whose flat tops sag by 0.02 dB between
-//!   their corners, let the gain breathe by 0.002 dB in step with the sample grid. That is
-//!   inharmonic (-87 to -93 dB at Push +24 dB, #20). The gain therefore does not release into
-//!   such a dip until the peak has stayed away for [`LF_HOLD_CAP_MS`]. Deeper dips release as
-//!   before; the cost is at most 0.05 dB for 25 ms.
+//! - **Ripple dead band.** With the LF hold on, the gain does not release while the demand is
+//!   within [`RIPPLE_DEPTH_DB`] of it. Such dips do not count as onsets, so the LF hold misses
+//!   them: the flat tops of clipped bass sag and jitter by up to 0.1 dB from cycle to cycle
+//!   (the clip corners ring through the clipper's decimation filter a little differently each
+//!   time, on a grid that is not the tone's period), and a gain that followed them made
+//!   inharmonic lines (-87 to -93 dB at Push +24 dB, #20; up to -60 dB once the clipper left
+//!   its overshoot below 0.1 dB to the limiter, #56). Deeper dips release as before, and a
+//!   fading tone's gain trails its demand by at most 0.1 dB. The cost: up to 0.1 dB more gain
+//!   reduction than needed while the demand keeps changing by less than that, with no time limit
+//!   (unlike the old 25 ms ripple hold); measured at 0.01–0.03 LU of loudness.
 //! - **Targets.** Sample target `T = ceiling − dither margin`; the dither margin is the
 //!   largest `|y − x|` the dither stage can add ([`Dither::peak_error`]). With `true_peak`, the
 //!   detector target is lower by `dither margin × (interpolation gain bound − 1)`, so the
@@ -119,16 +123,14 @@ pub const LF_HOLD_MAX_INTERVAL_MS: f32 = 30.0;
 pub const LF_HOLD_FACTOR: f32 = 1.25;
 /// Longest LF hold, ms.
 pub const LF_HOLD_CAP_MS: f32 = 25.0;
-/// The hold counts as touching the gain when it is within this much above it, dB.
-pub const CONTACT_TOLERANCE_DB: f32 = 0.1;
-/// Ripple hold: deepest dip in the demand it holds through, dB. Clearly less than
-/// [`CONTACT_TOLERANCE_DB`]: at the same value a slowly fading tone lost contact each time the
-/// hold let go, the return counted as an onset for the LF hold, and the gain fell in steps.
-pub const RIPPLE_DEPTH_DB: f32 = 0.05;
-/// Ripple hold: demand within this much of the held gain reduction counts as the same peak
-/// again and restarts the hold, dB. A repeating peak reads up to 0.002 dB differently each
-/// time, depending on how it falls on the sample grid.
-pub const RIPPLE_TOUCH_DB: f32 = 0.0026;
+/// The hold counts as touching the gain when it is within this much above it, dB. Clearly
+/// more than [`RIPPLE_DEPTH_DB`]: at the same value a slowly fading tone, whose gain trails
+/// the demand by that much, lost contact again and again, each return counted as an onset
+/// for the LF hold, and the gain fell in steps.
+pub const CONTACT_TOLERANCE_DB: f32 = 0.15;
+/// Ripple dead band: the gain does not release into a dip in the demand shallower than this,
+/// dB (with the LF hold on).
+pub const RIPPLE_DEPTH_DB: f32 = 0.1;
 /// Ramp when the limiter is switched on or off, ms.
 const ENABLE_RAMP_MS: f32 = 5.0;
 /// Relative margin on every target for `f32` rounding in `x · (T / p)`.
@@ -207,9 +209,7 @@ struct Coefs {
     lf_hold: bool,
     hold_max_interval: u32,
     hold_cap: u32,
-    /// Ripple hold: length in samples (0 without `lf_hold`), and the two limits in ln gain.
-    ripple_hold: u32,
-    ripple_touch: f32,
+    /// Ripple dead band in ln gain (0 without `lf_hold`).
     ripple_max: f32,
     contact_tol: f32,
 }
@@ -226,8 +226,6 @@ struct Env {
     f_ln: f32,
     /// Samples left in the LF hold.
     hold_left: u32,
-    /// Samples left in the ripple hold.
-    ripple_left: u32,
     /// Samples since the last onset.
     age: u32,
     /// The hold constrained the gain on the previous sample.
@@ -249,7 +247,6 @@ impl Env {
         g: 1.0,
         f_ln: 0.0,
         hold_left: 0,
-        ripple_left: 0,
         age: u32::MAX,
         contact: false,
         density: 0.0,
@@ -289,18 +286,10 @@ impl Env {
         if k.auto {
             self.track_density(h_ln, k);
         }
-        // Ripple hold: no release into shallow dips (`RIPPLE_DEPTH_DB`) while the
-        // peaks keep coming back.
+        // Ripple dead band: no release into dips shallower than `RIPPLE_DEPTH_DB`. Without
+        // any demand, always release, so the gain gets back to exactly 1.
         let gap = h_ln - self.f_ln;
-        if h_ln == 0.0 || gap > k.ripple_max {
-            // No demand at all: always release, so the gain gets back to exactly 1.
-            self.ripple_left = 0;
-        } else if gap <= k.ripple_touch {
-            self.ripple_left = k.ripple_hold;
-        } else {
-            self.ripple_left = self.ripple_left.saturating_sub(1);
-        }
-        if gap > 0.0 && !holding && self.ripple_left == 0 {
+        if gap > 0.0 && !holding && (h_ln == 0.0 || gap > k.ripple_max) {
             let release = if k.auto {
                 self.auto_release(k)
             } else {
@@ -665,8 +654,6 @@ impl Limiter {
                 lf_hold: true,
                 hold_max_interval: 0,
                 hold_cap: 0,
-                ripple_hold: 0,
-                ripple_touch: 0.0,
                 ripple_max: 0.0,
                 contact_tol: 1.0,
             },
@@ -714,13 +701,11 @@ impl Limiter {
             lf_hold: p.lf_hold,
             hold_max_interval: (LF_HOLD_MAX_INTERVAL_MS * 0.001 * sr) as u32,
             hold_cap: (LF_HOLD_CAP_MS * 0.001 * sr) as u32,
-            ripple_hold: if p.lf_hold {
-                (LF_HOLD_CAP_MS * 0.001 * sr) as u32
+            ripple_max: if p.lf_hold {
+                db_to_lin(RIPPLE_DEPTH_DB).ln()
             } else {
-                0
+                0.0
             },
-            ripple_touch: db_to_lin(RIPPLE_TOUCH_DB).ln(),
-            ripple_max: db_to_lin(RIPPLE_DEPTH_DB).ln(),
             contact_tol: db_to_lin(CONTACT_TOLERANCE_DB),
         };
         self.true_peak = p.true_peak;
@@ -1012,8 +997,6 @@ mod tests {
                 lf_hold: false,
                 hold_max_interval: 0,
                 hold_cap: 0,
-                ripple_hold: 0,
-                ripple_touch: 0.0,
                 ripple_max: 0.0,
                 contact_tol: 1.0,
             };

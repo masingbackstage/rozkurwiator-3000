@@ -164,12 +164,13 @@ fn stage_harmonics(p: &SaturationParams, u: f64) -> (f64, f64, f64) {
     (thd, h(2) / h(1), h(3) / h(1))
 }
 
-/// Issue #16 acceptance: at the default Push (+14 dB) and Even/Odd, a 1 kHz sine at −14, −6
-/// and 0 dBFS (`u` = 1, 2.5 and 5) gets a 2nd harmonic well above the 3rd at every drive.
-/// Since #30, 30% is about 2% THD at most and 100% distorts for real, around 10%.
+/// Issue #16 acceptance: at Push +14 dB (the default until #55) and the default Even/Odd, a
+/// 1 kHz sine at −14, −6 and 0 dBFS (`u` = 1, 2.5 and 5) gets a 2nd harmonic well above the
+/// 3rd at every drive. Since #30, 30% is about 2% THD at most and 100% distorts for real,
+/// around 10%.
 #[test]
-fn tape_harmonics_at_default_push() {
-    let push_db = f64::from(EngineParams::default().push_db);
+fn tape_harmonics_at_push_14() {
+    let push_db = f64::from(rozkurwiator_dsp::params::LEGACY_DEFAULT_PUSH_DB);
     let mut table = String::from("input   u     | drive:  THD      H2 dBc   H3 dBc  (H2 − H3)\n");
     for input_dbfs in [-14.0, -6.0, 0.0] {
         let u = 10f64.powf((input_dbfs + push_db) / 20.0);
@@ -497,6 +498,45 @@ fn even_odd_sets_the_harmonic_ratio() {
         line += &format!("  100%: {:+.1} dB", h2 - h3);
         eprintln!("{line}");
         assert!(h2 - h3 >= 60.0, "drive {drive}, 100%: {h2} {h3}");
+    }
+}
+
+/// The ratio EVEN/ODD sets holds at the calibration level, peaks 12 dB over the ceiling
+/// (`u = 4`). Below it the 3rd harmonic falls twice as fast as the 2nd (it grows with the
+/// square of the level, the 2nd linearly), so at 50% the 2nd leads by about 6 dB at `u = 2` and
+/// 12 dB at `u = 1` (#59). The ends hold at every level: ODD has no 2nd harmonic, EVEN almost
+/// no 3rd. This is what the knob's hint says.
+#[test]
+fn even_odd_ratio_depends_on_level() {
+    for drive in [30.0, 100.0] {
+        let mut line = format!("drive {drive:>3}%, 50%, H2 - H3:");
+        for u in [1.0, 2.0, 4.0] {
+            let at = |even_odd: f32| {
+                let p = SaturationParams {
+                    drive,
+                    even_odd,
+                    ..params()
+                };
+                let (_, h2, h3) = stage_harmonics(&p, u);
+                (db(h2), db(h3))
+            };
+            let (h2, h3) = at(50.0);
+            let lead = h2 - h3;
+            line += &format!("  u = {u}: {lead:+.1} dB ({h2:.1} / {h3:.1} dBc)");
+            let expected = db(4.0 / u);
+            assert!(
+                (lead - expected).abs() < 3.0,
+                "drive {drive}, u = {u}: {lead} dB, expected {expected}"
+            );
+            let (h2, h3) = at(0.0);
+            assert!(
+                h2 < -120.0 && h3 > -90.0,
+                "drive {drive}, u = {u}, 0%: {h2} {h3}"
+            );
+            let (h2, h3) = at(100.0);
+            assert!(h2 - h3 > 40.0, "drive {drive}, u = {u}, 100%: {h2} {h3}");
+        }
+        eprintln!("{line}");
     }
 }
 

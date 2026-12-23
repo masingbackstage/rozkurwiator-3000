@@ -42,7 +42,7 @@ impl DemoHost {
             values,
             target: -4.0,
             ab: AbState::default(),
-            preset: "Default -4 LUFS".to_owned(),
+            preset: "Default".to_owned(),
             zoom,
         }
     }
@@ -825,7 +825,7 @@ fn main() {
         Shot {
             name: "curve-driven",
             tab: Tab::Curve,
-            // EVEN/ODD's hint, with the widest value next to its ODD and EVEN labels (#32).
+            // ODD/EVEN's hint, with the widest value next to its ODD and EVEN labels (#32).
             hover: Some((162.0, 570.0)),
             params: &[
                 (ParamId::SatAmt, 90.0),
