@@ -63,6 +63,11 @@ impl Split {
         self.d
     }
 
+    /// Tap `k` of the low-pass, `0..=2D`: `L[n] = Σ tap(k)·x[n − k]`.
+    pub(crate) fn tap(&self, k: usize) -> f32 {
+        self.taps[k.min(2 * self.d - k)]
+    }
+
     pub(crate) fn reset(&mut self) {
         self.buf.fill(0.0);
     }
