@@ -108,7 +108,9 @@ fn even_angle(thd: f64) -> f64 {
 /// Even/Odd turns the mix of the two harmonics at a constant total: with
 /// `φ = EO · 90°`, `H2/H1 = THD·sin φ` and `H3/H1 = THD·cos φ` at [`DRIVE_REF_U`]. So 0% is
 /// the 3rd harmonic only, 50% both equal, 100% the 2nd only, and `H2/H3 = tan φ` rises over
-/// the whole travel, at every Drive. With the low-order harmonics of [`g_for_thd`],
+/// the whole travel, at every Drive. Only at that level: the 3rd grows with the square of the
+/// level and the 2nd linearly, so at 50% the 2nd leads by 6 dB at `u = 2` and 12 dB at `u = 1`
+/// (#59). With the low-order harmonics of [`g_for_thd`],
 /// `t·x/2 = THD·sin φ` and `(1/3 − t²)·x²/4 = THD·cos φ` (`x = 4g`) give
 /// `x² = 12·THD·(cos φ + THD·sin² φ)` in closed form.
 pub fn solve(thd: f64, even_odd: f64) -> (f64, f64) {

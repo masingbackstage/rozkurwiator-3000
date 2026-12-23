@@ -501,6 +501,45 @@ fn even_odd_sets_the_harmonic_ratio() {
     }
 }
 
+/// The ratio EVEN/ODD sets holds at the calibration level, peaks 12 dB over the ceiling
+/// (`u = 4`). Below it the 3rd harmonic falls twice as fast as the 2nd (it grows with the
+/// square of the level, the 2nd linearly), so at 50% the 2nd leads by about 6 dB at `u = 2` and
+/// 12 dB at `u = 1` (#59). The ends hold at every level: ODD has no 2nd harmonic, EVEN almost
+/// no 3rd. This is what the knob's hint says.
+#[test]
+fn even_odd_ratio_depends_on_level() {
+    for drive in [30.0, 100.0] {
+        let mut line = format!("drive {drive:>3}%, 50%, H2 - H3:");
+        for u in [1.0, 2.0, 4.0] {
+            let at = |even_odd: f32| {
+                let p = SaturationParams {
+                    drive,
+                    even_odd,
+                    ..params()
+                };
+                let (_, h2, h3) = stage_harmonics(&p, u);
+                (db(h2), db(h3))
+            };
+            let (h2, h3) = at(50.0);
+            let lead = h2 - h3;
+            line += &format!("  u = {u}: {lead:+.1} dB ({h2:.1} / {h3:.1} dBc)");
+            let expected = db(4.0 / u);
+            assert!(
+                (lead - expected).abs() < 3.0,
+                "drive {drive}, u = {u}: {lead} dB, expected {expected}"
+            );
+            let (h2, h3) = at(0.0);
+            assert!(
+                h2 < -120.0 && h3 > -90.0,
+                "drive {drive}, u = {u}, 0%: {h2} {h3}"
+            );
+            let (h2, h3) = at(100.0);
+            assert!(h2 - h3 > 40.0, "drive {drive}, u = {u}, 100%: {h2} {h3}");
+        }
+        eprintln!("{line}");
+    }
+}
+
 /// Residual `y − x·z^−L` of a run that changes parameters halfway.
 fn residual_with_switch(
     p0: &SaturationParams,

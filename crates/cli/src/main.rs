@@ -151,7 +151,9 @@ struct ParamArgs {
     /// Saturation drive, %, 0 to 100.
     #[arg(long)]
     sat_drive: Option<f32>,
-    /// Saturation EVEN/ODD, %: 0 adds odd harmonics only, 50 both equally, 100 even only.
+    /// Saturation ODD/EVEN, %: 0 adds odd harmonics only, 100 even only. At 50 the 2nd and 3rd
+    /// are equal on peaks 12 dB over the ceiling; on quieter ones the 2nd leads (12 dB at the
+    /// ceiling).
     #[arg(long)]
     sat_char: Option<f32>,
     /// Saturation mix, %, 0 to 100.

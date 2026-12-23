@@ -305,7 +305,8 @@ pub struct RkParams {
     /// Saturation drive.
     #[id = "sat_amt"]
     pub sat_amt: FloatParam,
-    /// EVEN/ODD: 3rd harmonic only at 0%, equal at 50%, 2nd only at 100%.
+    /// ODD/EVEN (ID `sat_char`, titled EVEN/ODD before #59): odd harmonics only at 0%, even
+    /// only at 100%; at 50% the 2nd and 3rd are equal on peaks 12 dB over the ceiling.
     #[id = "sat_char"]
     pub sat_char: FloatParam,
     /// Saturation mix.
@@ -443,7 +444,7 @@ impl Default for RkParams {
 
             sat_amt: float("Sat Drive", 30.0, linear(0.0, 100.0), PCT, 0, false),
             sat_char: float(
-                "Sat Even/Odd",
+                "Sat Odd/Even",
                 DEFAULT_EVEN_ODD,
                 linear(0.0, 100.0),
                 PCT,

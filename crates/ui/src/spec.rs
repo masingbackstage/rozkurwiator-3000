@@ -177,11 +177,11 @@ static SPECS: [ParamSpec; PARAM_COUNT] = [
     },
     ParamSpec {
         key: "sat_char",
-        label: "EVEN/ODD",
+        label: "ODD/EVEN",
         kind: float(0.0, 100.0, "%", 0, false, false),
         default: rozkurwiator_dsp::params::DEFAULT_EVEN_ODD,
         color: theme::SAT,
-        hint: "ODD: only the 3rd harmonic (edgy). 50%: 3rd and 2nd equal. EVEN: only the 2nd (warm). The clipper adds its own odd harmonics; DELTA SOLO SAT plays only what the saturation adds.",
+        hint: "ODD: odd harmonics only, EVEN: even only. 50%: 2nd and 3rd equal on peaks 12 dB over the ceiling, more 2nd below. The clipper adds odd ones; DELTA SOLO SAT plays only this.",
     },
     ParamSpec {
         key: "sat_mix",
