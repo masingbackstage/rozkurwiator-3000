@@ -21,12 +21,20 @@ at the origin:
 
 SHAPE mapping
 -------------
-SHAPE moves the curve's knee linearly in dB. The knee is the input level (dB relative to the
-threshold) where the curve's gain first drops 0.1 dB below unity. SHAPE 100% puts it at
-+0.1 dB, which is exactly the hard clip (σ = 0); SHAPE 0% puts it at -13.4 dB (σ ≈ 0.977, an
-erf-like curve):
+SHAPE moves the curve's knee in dB. The knee is the input level (dB relative to the
+threshold) where the curve's gain first drops 0.1 dB below unity. From SHAPE 0% (-13.4 dB,
+σ ≈ 0.98, an erf-like curve) up to SHAPE 97% the knee moves linearly towards +0.1 dB, the
+level where it would reach the hard clip (σ = 0):
 
-    knee_dB(SHAPE) = -13.4·(1 − S) + 0.1·S,   S = SHAPE / 100
+    knee_dB(SHAPE) = -13.4·(1 − S) + 0.1·S,   S = SHAPE / 100,   SHAPE ≤ 97%
+
+Above 97% the knee keeps moving linearly, but only up to -0.17 dB at 100% (σ ≈ 0.049, the
+knee the line gives at 98%). SHAPE 100% is the hardest knee, not a hard clip (#56): with
+oversampling, the decimation filter rings on the corner of a true hard clip, the output peaks
+then jitter by up to ~0.02 dB from one cycle to the next, and the ceiling control (trim, TP
+safety, limiter) turns that jitter into a noise floor of inharmonic lines (-79 dB at 8x on a
+99.6 Hz sine pushed 12 dB, against -118 dB at SHAPE 97%). A knee this small keeps the curve
+band-limited enough for those lines to stay at the SHAPE 97% level at PUSH 12 and 14.
 
 For each whole percent the script solves knee_dB(σ) = target for σ. The runtime interpolates
 linearly between the entries.
@@ -44,6 +52,10 @@ SQ2 = np.sqrt(2.0)
 KNEE_GR_DB = -0.1
 KNEE_SOFT_DB = -13.4
 KNEE_HARD_DB = 0.1
+# Above BEND_PCT the knee moves linearly to KNEE_TOP_DB at 100% instead of reaching the hard
+# clip (see "SHAPE mapping").
+BEND_PCT = 97
+KNEE_TOP_DB = -0.17
 POINTS = 101
 OUT = pathlib.Path(__file__).resolve().parents[2] / "crates/dsp/src/clipper/sigma_table.rs"
 
@@ -78,9 +90,16 @@ def sigma_for(target_db):
     return brentq(lambda s: knee_db(s) - target_db, 1e-6, 5.0, xtol=1e-12)
 
 
+def knee_target(pct):
+    if pct <= BEND_PCT:
+        s = np.linspace(0.0, 1.0, POINTS)[pct]
+        return KNEE_SOFT_DB * (1.0 - s) + KNEE_HARD_DB * s
+    bend = knee_target(BEND_PCT)
+    return bend + (KNEE_TOP_DB - bend) * (pct - BEND_PCT) / (100 - BEND_PCT)
+
+
 def render() -> str:
-    shapes = np.linspace(0.0, 1.0, POINTS)
-    sigmas = [sigma_for(KNEE_SOFT_DB * (1.0 - s) + KNEE_HARD_DB * s) for s in shapes]
+    sigmas = [sigma_for(knee_target(pct)) for pct in range(POINTS)]
     out = [
         "//! SHAPE → σ table for the detail clipper's curve family.",
         "//!",
@@ -88,14 +107,17 @@ def render() -> str:
         "//! (`uv run tools/clipper/shape_sigma.py`) instead.",
         "//!",
         "//! Entry `i` is σ for SHAPE = i %. SHAPE moves the knee (the level where the gain first",
-        f"//! drops {-KNEE_GR_DB} dB) linearly from {KNEE_SOFT_DB} dB re threshold at 0% to "
-        f"+{KNEE_HARD_DB} dB at 100%",
-        "//! (σ = 0, the hard clip).",
+        f"//! drops {-KNEE_GR_DB} dB) linearly from {KNEE_SOFT_DB} dB re threshold at 0% towards "
+        f"+{KNEE_HARD_DB} dB (σ = 0,",
+        f"//! the hard clip) up to {BEND_PCT}%, then on to {KNEE_TOP_DB} dB at 100%: SHAPE 100% is the "
+        "hardest knee,",
+        "//! not a hard clip, because oversampling turns a hard clip's corner into a noise floor",
+        "//! (#56). See the script for details.",
         "//!",
         "//! | SHAPE | σ | knee |",
         "//! |---|---|---|",
     ]
-    for pct in [0, 25, 50, 75, 90, 99, 100]:
+    for pct in [0, 25, 50, 75, 90, 97, 98, 99, 100]:
         s = sigmas[pct]
         k = knee_db(s) if s > 0 else KNEE_HARD_DB
         out.append(f"//! | {pct}% | {s:.4f} | {k:+.2f} dB |")

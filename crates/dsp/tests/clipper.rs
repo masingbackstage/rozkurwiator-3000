@@ -28,8 +28,25 @@ fn params(shape: f32, detail: f32, symmetry: f32) -> ClipperParams {
 
 /// Runs a mono signal through both channels of a fresh clipper and returns the left output.
 fn run(x: &[f32], fs: f32, factor: u32, p: &ClipperParams, trim: bool) -> Vec<f32> {
+    run_sigma(x, fs, factor, p, trim, None)
+}
+
+/// [`run`] with the curve forced to σ (`Some(0.0)` is the hard clip, which no SHAPE reaches
+/// since #56).
+fn run_sigma(
+    x: &[f32],
+    fs: f32,
+    factor: u32,
+    p: &ClipperParams,
+    trim: bool,
+    sigma: Option<f64>,
+) -> Vec<f32> {
     let mut c = DetailClipper::new(fs, 512);
     c.set_params(p);
+    if let Some(sigma) = sigma {
+        drop(c.install_shape_tables(ShapeTables::new(sigma)));
+        assert_eq!(c.sigma(), sigma);
+    }
     c.set_oversampling(factor);
     c.set_trim_enabled(trim);
     let mut l = x.to_vec();
@@ -90,8 +107,8 @@ fn off_is_delayed_input() {
     assert!(y[..lat].iter().all(|&v| v == 0.0));
 }
 
-/// Program material 1 dB below the threshold: bass, mids and some highs.
-fn below_threshold(fs: f64, len: usize) -> Vec<f32> {
+/// Program material `below_db` under the threshold: bass, mids and some highs.
+fn below_threshold(fs: f64, len: usize, below_db: f32) -> Vec<f32> {
     let mut x: Vec<f64> = (0..len)
         .map(|n| {
             let t = n as f64 / fs;
@@ -102,7 +119,7 @@ fn below_threshold(fs: f64, len: usize) -> Vec<f32> {
         })
         .collect();
     let pk = x.iter().fold(0.0f64, |m, v| m.max(v.abs()));
-    let g = f64::from(db_to_lin(CEILING_DB - 1.0)) / pk;
+    let g = f64::from(db_to_lin(CEILING_DB - below_db)) / pk;
     x.iter_mut().for_each(|v| *v *= g);
     to_f32(&x)
 }
@@ -115,17 +132,27 @@ fn max_error_db(y: &[f32], x: &[f32], lat: usize) -> f32 {
     lin_to_db(err)
 }
 
+/// The hard clip passes material 1 dB under the threshold unchanged, and so does SHAPE 100%
+/// (the hardest knee, #56) below its knee: bit-exact 5 dB under the threshold.
 #[test]
 fn transparent_below_threshold() {
     let fs = 48_000.0;
-    let x = below_threshold(48_000.0, 9000);
     let lat = DetailClipper::new(fs, 512).latency_samples();
-    for factor in [1, 2, 4, 8, 16] {
-        for detail in [0.0, 100.0] {
-            let y = run(&x, fs, factor, &params(100.0, detail, 0.0), true);
-            let err = max_error_db(&y, &x, lat);
-            println!("transparency {factor}x DETAIL {detail}%: {err:.1} dB");
-            assert!(err < -120.0, "{factor}x DETAIL {detail}%: {err} dB");
+    for (below_db, sigma, name) in [(1.0, Some(0.0), "hard clip"), (5.0, None, "SHAPE 100%")] {
+        let x = below_threshold(48_000.0, 9000, below_db);
+        for factor in [1, 2, 4, 8, 16] {
+            for detail in [0.0, 100.0] {
+                let p = params(100.0, detail, 0.0);
+                let y = run_sigma(&x, fs, factor, &p, true, sigma);
+                let err = max_error_db(&y, &x, lat);
+                println!(
+                    "transparency {name} -{below_db} dB {factor}x DETAIL {detail}%: {err:.1} dB"
+                );
+                assert!(err < -120.0, "{name} {factor}x DETAIL {detail}%: {err} dB");
+                if sigma.is_none() {
+                    assert_eq!(&y[lat..], &x[..x.len() - lat], "{factor}x DETAIL {detail}%");
+                }
+            }
         }
     }
 }
@@ -198,7 +225,7 @@ fn detail_zero_matches_reference_hard_clipper() {
     let c = DetailClipper::new(fs, 512);
     let trim_lat = c.latency_samples() - (96 + 48 + latency_samples(RateFamily::Hz48k));
     for factor in [1, 2, 4, 8, 16] {
-        let y = run(&x, fs, factor, &params(100.0, 0.0, 0.0), false);
+        let y = run_sigma(&x, fs, factor, &params(100.0, 0.0, 0.0), false, Some(0.0));
         let r = reference_hard_clip(&x, fs, factor, t);
         let shift = 96 + 48 + trim_lat;
         let err = y[shift..]

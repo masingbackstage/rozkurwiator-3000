@@ -8,6 +8,8 @@
 //!
 //! `f_σ(0) = 0`, `f_σ'(0) = 1`, `|f_σ| < 1`, and `f_σ` reaches ±1 (to `f64` precision) at
 //! `κ·|u| = 1 + 8σ`. σ = 0 is the hard clip; σ ≈ 0.98 (SHAPE 0%) is close to an erf curve.
+//! SHAPE 100% is σ ≈ 0.049, the hardest knee, not the hard clip (#56); σ = 0 is still built
+//! (for tests and references).
 //!
 //! The clipper runs in residual form, so it needs the residual `g(u) = f(u) − u` and, for
 //! first-order antiderivative anti-aliasing (ADAA1), its antiderivative
@@ -20,8 +22,10 @@
 //!
 //! [`ShapeTables`] samples `G`, `g` and `g'` on 4097 points of `0 ≤ u ≤ (1 + 8σ)/κ` and
 //! interpolates both `G` (from `G`, `g`) and `g` (from `g`, `g'`) with cubic Hermite
-//! polynomials in `f64`. Beyond the table the curve is exactly ±1. The hard clip (σ = 0)
-//! uses closed forms instead of a table.
+//! polynomials in `f64`. Beyond the table the curve is exactly ±1, and below
+//! `κ·|u| = 1 − 8σ` (where the residual is under 1e-16 of the threshold) it is exactly `u`:
+//! the nodes there are zero, so a signal that stays below passes bit-exactly. The hard clip
+//! (σ = 0) uses closed forms instead of a table.
 
 use super::sigma_table::SIGMA_BY_SHAPE;
 
@@ -41,8 +45,9 @@ const FRAC_1_SQRT_2PI: f64 = 0.398_942_280_401_432_7;
 const FRAC_2_SQRT_PI: f64 = std::f64::consts::FRAC_2_SQRT_PI;
 
 /// σ for a SHAPE setting in percent (`0..=100`), by linear interpolation in the measured
-/// table (`tools/clipper/shape_sigma.py`). Values below [`SIGMA_MIN`] return exactly 0. NaN
-/// reads as 100 (a hard clip), so a broken value cannot reach the output.
+/// table (`tools/clipper/shape_sigma.py`). Values below [`SIGMA_MIN`] return exactly 0, but
+/// no SHAPE reaches the hard clip: SHAPE 100% is the hardest knee, σ ≈ 0.049 (#56). NaN reads
+/// as 100, so a broken value cannot reach the output.
 pub fn sigma_for_shape(shape_pct: f32) -> f64 {
     let s = if shape_pct.is_nan() {
         100.0
@@ -217,9 +222,17 @@ impl ShapeTables {
         self.h = self.u_max / POINTS as f64;
         self.inv_h = 1.0 / self.h;
         let origin = residual_closed_form(0.0, sigma, k)[0];
+        // Below the lower tail the residual is under 1e-16 and `G` only rounding noise: zero
+        // them, so the curve is exactly linear there.
+        let u_lin = (1.0 - TAIL_SIGMAS * sigma) / k;
         for (i, node) in self.nodes.iter_mut().enumerate() {
-            let [big_g, g, dg] = residual_closed_form(i as f64 * self.h, sigma, k);
-            *node = [big_g - origin, g, dg];
+            let u = i as f64 * self.h;
+            *node = if u <= u_lin {
+                [0.0; 3]
+            } else {
+                let [big_g, g, dg] = residual_closed_form(u, sigma, k);
+                [big_g - origin, g, dg]
+            };
         }
         // Make the tail exact: f = 1 from u_max on.
         let last = &mut self.nodes[POINTS];
@@ -467,8 +480,11 @@ mod tests {
 
     #[test]
     fn sigma_table_endpoints() {
-        assert_eq!(sigma_for_shape(100.0), 0.0);
-        assert_eq!(sigma_for_shape(f32::NAN), 0.0);
+        // SHAPE 100% is the hardest knee, not the hard clip (#56); the bend at 97% leaves
+        // the lower settings as they were.
+        assert!((sigma_for_shape(100.0) - 0.0486).abs() < 1e-3);
+        assert_eq!(sigma_for_shape(f32::NAN), sigma_for_shape(100.0));
+        assert!((sigma_for_shape(97.0) - 0.0615).abs() < 1e-3);
         assert!((sigma_for_shape(75.0) - 0.2219).abs() < 1e-3);
         assert!((sigma_for_shape(0.0) - 0.98).abs() < 0.01);
         // Monotone: smoother at lower SHAPE.
@@ -493,7 +509,7 @@ mod tests {
 
     #[test]
     fn tables_match_closed_form() {
-        for sigma in [0.002, 0.0334, 0.2219, 0.4, 0.98] {
+        for sigma in [0.002, 0.0334, 0.0486, 0.2219, 0.4, 0.98] {
             let t = ShapeTables::new(sigma);
             let k = kappa(sigma);
             let origin = residual_closed_form(0.0, sigma, k)[0];
@@ -511,6 +527,24 @@ mod tests {
                 max_big < 1e-12,
                 "σ {sigma}: antiderivative error {max_big:e}"
             );
+        }
+    }
+
+    #[test]
+    fn hardest_knee_is_exactly_linear_below_its_tail() {
+        // SHAPE 100%: bit-exact up to 1 − 8σ ≈ 0.61 (−4.3 dB re threshold), so a signal
+        // that stays there passes unchanged.
+        let sigma = sigma_for_shape(100.0);
+        let t = ShapeTables::new(sigma);
+        let u_lin = (1.0 - TAIL_SIGMAS * sigma) / kappa(sigma);
+        assert!(u_lin > 0.6, "{u_lin}");
+        let h = t.h;
+        for i in 0..=1000 {
+            // Up to the last zero node (the interval past it interpolates towards the knee).
+            let u = (u_lin - h) * i as f64 / 1000.0;
+            assert_eq!(t.residual(u), 0.0, "u {u}");
+            assert_eq!(t.residual(-u), 0.0, "u {u}");
+            assert_eq!(t.antiderivative(u), 0.0, "u {u}");
         }
     }
 

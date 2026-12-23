@@ -122,7 +122,7 @@ pub struct ClipperParams {
     pub on: bool,
     /// Ceiling and clip threshold `T`, dBFS.
     pub ceiling_db: f32,
-    /// SHAPE, percent: 0 smoothest (erf-like), 100 hard clip.
+    /// SHAPE, percent: 0 smoothest (erf-like), 100 the hardest knee (σ ≈ 0.049, #56).
     pub shape: f32,
     /// DETAIL, percent: 0 is an ordinary clipper.
     pub detail: f32,

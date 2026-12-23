@@ -324,7 +324,7 @@ pub struct EngineParams {
     pub clip_on: bool,
     /// Which clipper runs (see [`ClipMode`]).
     pub clip_mode: ClipMode,
-    /// Clip curve, percent, `0` smoothest to `100` hard clip.
+    /// Clip curve, percent, `0` smoothest to `100` the hardest knee (just short of a hard clip).
     pub clip_shape: f32,
     /// Detail preservation, percent, `0` is an ordinary clipper.
     pub clip_detail: f32,
