@@ -49,11 +49,14 @@
 //!
 //! [`trim::Trim`] follows the clipper: a 0.5 ms additive lookahead correction driven by the
 //! BS.1770 4x true-peak detector, with a gain fallback, removes the overshoot (Gibbs ripple,
-//! and the `¼·Δ²x` above) that the decimation filter leaves. Target: [`TRIM_MARGIN_DB`]
-//! below `T`. Sample peaks never exceed it; the 4x true peak stays within 0.035 dB of it on
-//! the test corpus at every oversampling factor (white noise just over the threshold reads up to
-//! 0.1 dB at 1x, 0.06 dB above; the limiter takes that) (up to [`trim::INTERP_TOLERANCE_DB`] is left alone
-//! on purpose).
+//! and the `¼·Δ²x` above) that the decimation filter leaves. Target: [`TRIM_HEADROOM_DB`]
+//! above `T`. The overshoot below that is left to the limiter on purpose (#56): it varies a
+//! little from cycle to cycle on a clipped tone (the hard clip's corners ring through the
+//! decimation filter differently each time), and a correction that followed it turned that
+//! jitter into inharmonic lines up to -60 dB re full scale on a bass tone at Push +20 dB. The
+//! limiter takes a steady gain instead. Sample peaks never exceed the target; the 4x true
+//! peak stays close to it (white noise just over the threshold reads up to 0.1 dB above at
+//! 1x; the limiter takes that).
 //!
 //! # Oversampling switch
 //!
@@ -103,8 +106,9 @@ pub const SYMMETRY_DB: f64 = 6.0;
 pub const DC_BLOCK_HZ: f64 = 0.5;
 /// Fade of the DC removal when SYMMETRY leaves or reaches 0, ms.
 pub const DC_FADE_MS: f64 = 50.0;
-/// The trim's target sits this far below the ceiling, dB.
-pub const TRIM_MARGIN_DB: f32 = 0.0001;
+/// The trim's target sits this far above the ceiling, dB: smaller overshoot goes to the
+/// limiter (#56).
+pub const TRIM_HEADROOM_DB: f32 = 0.1;
 /// Crossfade between shape tables, ms.
 pub const SHAPE_FADE_MS: f64 = 10.0;
 /// σ change that triggers a table rebuild in [`DetailClipper::set_params`].
@@ -195,7 +199,7 @@ impl Derived {
             r: DETAIL_RHO * detail * t,
             cp_sym,
             cn_sym,
-            trim_target: db_to_lin(p.ceiling_db - TRIM_MARGIN_DB),
+            trim_target: db_to_lin(p.ceiling_db + TRIM_HEADROOM_DB),
         }
     }
 

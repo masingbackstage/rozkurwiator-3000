@@ -55,8 +55,8 @@ fn thd_db(x: &[f32], cycles: usize) -> f64 {
     10.0 * (harm / fund).log10()
 }
 
-/// A fading note is released smoothly with a fast manual release: the ripple hold and the LF
-/// hold do not take turns and turn the gain into a staircase.
+/// A fading note is released smoothly with a fast manual release: the ripple dead band and
+/// the LF hold do not take turns and turn the gain into a staircase.
 #[test]
 fn fading_tone_releases_without_steps() {
     let sr = 48_000.0f64;
@@ -88,10 +88,10 @@ fn fading_tone_releases_without_steps() {
 }
 
 /// Flat tops 1 dB over the target that sag by 0.02 dB and peak 0.001 dB differently every time
-/// (clipped bass on the sample grid, #20): the gain stays put. Once they are over it releases
-/// all the way back to exactly 1.
+/// (clipped bass on the sample grid, #20): the gain stays put (ripple dead band). Once they
+/// are over it releases all the way back to exactly 1.
 #[test]
-fn ripple_hold_keeps_the_gain_still() {
+fn ripple_dead_band_keeps_the_gain_still() {
     let n = 48_000;
     let top = db_to_lin_f64(1.0);
     let x: Vec<f32> = (0..3 * n)

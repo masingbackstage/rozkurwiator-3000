@@ -7,7 +7,9 @@
 use std::f32::consts::PI;
 use std::f64::consts::{FRAC_PI_2, FRAC_PI_4, TAU};
 
-use rozkurwiator_dsp::clipper::{ClipperParams, DetailClipper, ShapeTables, Trim, transfer};
+use rozkurwiator_dsp::clipper::{
+    ClipperParams, DetailClipper, ShapeTables, TRIM_HEADROOM_DB, Trim, transfer,
+};
 use rozkurwiator_dsp::oversampling::{MAX_FACTOR_LOG2, Oversampler, RateFamily, latency_samples};
 use rozkurwiator_dsp::true_peak::TruePeakDetector;
 use rozkurwiator_dsp::util::{db_to_lin, lin_to_db};
@@ -437,7 +439,8 @@ fn corpus(fs: f64, len: usize) -> Vec<(&'static str, Vec<f64>)> {
     out
 }
 
-/// Largest sample peak and 4x true peak over T (dB) for every corpus signal and drive.
+/// Largest sample peak and 4x true peak over T (dB) for every corpus signal and drive. Sample
+/// peaks stay at or below the trim's target, [`TRIM_HEADROOM_DB`] above T.
 fn ceiling_case(fs: f32, factor: u32, p: &ClipperParams, drives: &[f32], secs: f64) -> (f32, f32) {
     let len = (secs * f64::from(fs)) as usize;
     let t = db_to_lin(p.ceiling_db);
@@ -456,7 +459,7 @@ fn ceiling_case(fs: f32, factor: u32, p: &ClipperParams, drives: &[f32], secs: f
             let sp = lin_to_db(peak(&y) / t);
             let tp = lin_to_db(true_peak(&y) / t);
             assert!(
-                sp <= 0.0,
+                sp <= TRIM_HEADROOM_DB,
                 "{name} +{drive} dB {fs} Hz {factor}x {p:?}: sample peak {sp:+.4} dB over T"
             );
             worst_sp = worst_sp.max(sp);
@@ -466,9 +469,10 @@ fn ceiling_case(fs: f32, factor: u32, p: &ClipperParams, drives: &[f32], secs: f
     (worst_sp, worst_tp)
 }
 
-/// Allowed 4x true peak over T after the trim, dB. The trim's shift and gain move between
-/// samples, so the detector reads slightly more than it predicted; the error grows with the
-/// size of the correction. The limiter after the trim (M4) owns the final true-peak ceiling.
+/// Allowed 4x true peak over the trim's target after the trim, dB. The trim's shift and gain
+/// move between samples, so the detector reads slightly more than it predicted; the error
+/// grows with the size of the correction. The limiter after the trim (M4) owns the final
+/// true-peak ceiling.
 const TP_TOLERANCE_DB: f32 = 0.05;
 
 #[test]
@@ -484,7 +488,7 @@ fn ceiling_holds() {
             let p = params(shape, detail, symmetry);
             let (sp, tp) = ceiling_case(48_000.0, factor, &p, &[0.0, 12.0], 0.3);
             println!("ceiling {factor}x {shape}/{detail}/{symmetry}: SP {sp:+.4} TP {tp:+.4} dB");
-            worst = worst.max(tp - TP_TOLERANCE_DB);
+            worst = worst.max(tp - TRIM_HEADROOM_DB - TP_TOLERANCE_DB);
         }
     }
     assert!(worst <= 0.0, "true peak {worst:+.4} dB over the tolerance");
@@ -508,7 +512,7 @@ fn ceiling_holds_full_matrix() {
                 }
             }
             println!("ceiling {fs} Hz {factor}x: worst SP {wsp:+.4} dB, TP {wtp:+.4} dB re T");
-            worst = worst.max(wtp - TP_TOLERANCE_DB);
+            worst = worst.max(wtp - TRIM_HEADROOM_DB - TP_TOLERANCE_DB);
         }
     }
     assert!(worst <= 0.0, "true peak {worst:+.4} dB over the tolerance");
