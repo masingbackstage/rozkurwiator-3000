@@ -63,7 +63,8 @@
 //!   inharmonic lines (-87 to -93 dB at Push +24 dB, #20; up to -60 dB once the clipper left
 //!   its overshoot below 0.1 dB to the limiter, #56). Deeper dips release as before, and a
 //!   fading tone's gain trails its demand by at most 0.1 dB. The cost: up to 0.1 dB more gain
-//!   reduction than needed while the demand keeps changing by less than that.
+//!   reduction than needed while the demand keeps changing by less than that, with no time limit
+//!   (unlike the old 25 ms ripple hold); measured at 0.01–0.03 LU of loudness.
 //! - **Targets.** Sample target `T = ceiling − dither margin`; the dither margin is the
 //!   largest `|y − x|` the dither stage can add ([`Dither::peak_error`]). With `true_peak`, the
 //!   detector target is lower by `dither margin × (interpolation gain bound − 1)`, so the

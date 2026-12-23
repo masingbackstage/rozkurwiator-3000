@@ -265,11 +265,11 @@ impl PresetStore {
         &self.presets
     }
 
-    /// Index of the preset called `name`.
+    /// Index of the preset called `name`. A session may hold the old name of a renamed factory
+    /// preset; an exact name wins over that.
     pub fn position(&self, name: &str) -> Option<usize> {
-        // A session may hold the old name of a renamed factory preset.
-        let name = rozkurwiator_dsp::presets::current_name(name);
-        self.presets.iter().position(|p| p.name == name)
+        let exact = |name: &str| self.presets.iter().position(|p| p.name == name);
+        exact(name).or_else(|| exact(rozkurwiator_dsp::presets::current_name(name)))
     }
 
     /// The user preset directory.
@@ -291,6 +291,13 @@ impl PresetStore {
         let name = name.trim();
         if name.is_empty() {
             return NameCheck::Empty;
+        }
+        // An old factory name stays reserved: sessions still use it for the factory preset.
+        if rozkurwiator_dsp::presets::RENAMED
+            .iter()
+            .any(|(old, _)| old.eq_ignore_ascii_case(name))
+        {
+            return NameCheck::Factory;
         }
         match self
             .presets
@@ -776,6 +783,16 @@ mod tests {
         assert!(store.rename_user(&factory, "Mine").is_err());
         assert!(store.save_user(&factory, &with_drive(0.5), true).is_err());
         assert!(store.save_user("  ", &with_drive(0.5), true).is_err());
+        // Old names of renamed factory presets are reserved too (#55).
+        for (old, _) in rozkurwiator_dsp::presets::RENAMED {
+            assert!(matches!(store.check_name(old), NameCheck::Factory));
+            assert!(
+                store
+                    .save_user(&old.to_lowercase(), &with_drive(0.5), true)
+                    .is_err()
+            );
+            assert!(store.rename_user("BEBEN", old).is_err());
+        }
         assert_eq!(files(), 2);
         fs::remove_dir_all(dir).unwrap();
     }
