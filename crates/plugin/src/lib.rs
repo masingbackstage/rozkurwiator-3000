@@ -308,11 +308,14 @@ mod tests {
                 ("attack".to_owned(), ParamValue::F32(50.0)),
                 ("compare".to_owned(), ParamValue::String("wet".into())),
                 ("delta_solo".to_owned(), ParamValue::String("lim".into())),
+                ("sat_bypass".to_owned(), ParamValue::Bool(true)),
+                ("lim_bypass".to_owned(), ParamValue::Bool(true)),
             ]),
             fields: BTreeMap::new(),
         };
         load(&params, &mut state);
         assert_eq!(params.balance.value(), 40.0);
+        assert!(!params.engine_params().sat_on && !params.engine_params().lim_on);
         assert_eq!(params.engine_params().sat_freq_hz, 160.0);
         assert_eq!(params.attack.value(), 50.0);
         params
@@ -320,8 +323,8 @@ mod tests {
 
     /// State saved by an alpha build (module switches, before BALANCE, COMPARE and DELTA
     /// SOLO) loads into a running instance with the old behaviour: BALANCE 100 %, COMPARE
-    /// OFF, DELTA SOLO ALL, and saturation switched off becomes drive 0. Nothing retired
-    /// reaches nice-plug.
+    /// OFF, DELTA SOLO ALL, saturation switched off becomes drive 0, and every module runs
+    /// (no bypass, #61), whatever the instance had. Nothing retired reaches nice-plug.
     #[test]
     fn old_alpha_state_loads() {
         let params = busy_instance();
@@ -543,12 +546,16 @@ mod tests {
                 ("attack".to_owned(), ParamValue::F32(65.0)),
                 ("compare".to_owned(), ParamValue::String("dry".into())),
                 ("delta_solo".to_owned(), ParamValue::String("clip".into())),
+                ("sat_bypass".to_owned(), ParamValue::Bool(false)),
+                ("clip_bypass".to_owned(), ParamValue::Bool(true)),
+                ("lim_bypass".to_owned(), ParamValue::Bool(false)),
             ]),
             fields: BTreeMap::new(),
         };
         load(&params, &mut state);
         let p = params.engine_params();
         assert_eq!(p.balance, 70.0);
+        assert_eq!((p.sat_on, p.clip_on, p.lim_on), (true, false, true));
         assert_eq!(p.sat_amount, 30.0);
         assert_eq!(p.sat_character, 50.0);
         assert_eq!(p.sat_freq_hz, 80.0);

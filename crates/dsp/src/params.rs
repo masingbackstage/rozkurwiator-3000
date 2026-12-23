@@ -318,8 +318,8 @@ pub struct EngineParams {
     /// Output trim after the limiter, dB, `-12..=0`.
     pub out_trim_db: f32,
 
-    /// Saturation stage on. Diagnostic only (CLI `--no-sat`, tests): the plugin has no module
-    /// switches and always runs the whole chain. Off, the stage still delays by its latency.
+    /// Saturation module on: the plugin's SAT bypass (`sat_bypass`, #61) inverted, CLI `--sat`.
+    /// Switching fades; off, the stage still delays by its latency, so latency never changes.
     pub sat_on: bool,
     /// Saturation drive, percent, `0..=100`.
     pub sat_amount: f32,
@@ -331,7 +331,8 @@ pub struct EngineParams {
     /// OFF (the whole band), up to [`SAT_FREQ_MAX_HZ`].
     pub sat_freq_hz: f32,
 
-    /// Detail clipper stage on. Diagnostic only, like [`EngineParams::sat_on`].
+    /// Clipper module on (both modes and ATTACK): the plugin's CLIP bypass inverted, like
+    /// [`EngineParams::sat_on`].
     pub clip_on: bool,
     /// Which clipper runs (see [`ClipMode`]).
     pub clip_mode: ClipMode,
@@ -348,11 +349,13 @@ pub struct EngineParams {
     /// before the clipper ([`crate::attack`]). 0 is OFF. Part of the clipper: `clip_on` off disables it.
     pub attack: f32,
     /// BALANCE (LIM ↔ CLIP), percent, `0..=100`: how the gain reduction is shared. See
-    /// [`clip_offset_db`].
+    /// [`clip_offset_db`]. Only applies while both the clipper and the limiter run
+    /// ([`applied_clip_offset_db`]).
     pub balance: f32,
 
-    /// Limiter stage on. Diagnostic only, like [`EngineParams::sat_on`]; the TP safety stage
-    /// holds the ceiling either way.
+    /// Limiter module on: the plugin's LIM bypass inverted, like [`EngineParams::sat_on`]. The
+    /// TP safety stage (HARD LIMIT in the editor) holds the ceiling either way; it cannot be
+    /// switched off.
     pub lim_on: bool,
     /// Limiter lookahead, ms, `0.5..=5`.
     pub lim_lookahead_ms: f32,
@@ -380,6 +383,55 @@ pub struct EngineParams {
     pub compare: Compare,
     /// Host bypass: output the dry signal, delayed by the reported latency.
     pub bypass: bool,
+}
+
+/// Where the clipper's threshold sits while it runs without the limiter (#61), dB re the
+/// ceiling: [`CLIP_ALONE_TRIM_HEADROOM_DB`](crate::clipper::CLIP_ALONE_TRIM_HEADROOM_DB)
+/// under HARD LIMIT's target, which with `true_peak` is a further
+/// [`TP_SAFETY_ALONE_MARGIN_DB`](crate::limiter::TP_SAFETY_ALONE_MARGIN_DB) under the ceiling
+/// (-0.3 dB; -0.2 dB without). The trim leaves overshoot up to that headroom alone, so its
+/// target is HARD LIMIT's, which has only inter-sample peaks left to catch. Higher, HARD LIMIT
+/// would ride the hard clip's cycle-to-cycle overshoot and add inharmonic lines (-78 dB on a
+/// bass tone, `tests/chain_aliasing.rs`).
+pub fn clip_alone_offset_db(true_peak: bool) -> f32 {
+    let target = if true_peak {
+        crate::limiter::TP_SAFETY_ALONE_MARGIN_DB
+    } else {
+        0.0
+    };
+    -(crate::clipper::CLIP_ALONE_TRIM_HEADROOM_DB + target)
+}
+
+/// The clipper's threshold above the ceiling that the engine applies, dB (#61). BALANCE shares
+/// the work between the clipper and the limiter, so it applies only while both run
+/// ([`clip_offset_db`]); the editor greys it out otherwise. A clipper alone clips just under
+/// the ceiling ([`clip_alone_offset_db`]); with the clipper bypassed the offset does not
+/// matter and is 0.
+pub fn applied_clip_offset_db(
+    push_db: f32,
+    balance: f32,
+    clip_on: bool,
+    lim_on: bool,
+    true_peak: bool,
+) -> f32 {
+    match (clip_on, lim_on) {
+        (true, true) => clip_offset_db(push_db, balance),
+        (true, false) => clip_alone_offset_db(true_peak),
+        (false, _) => 0.0,
+    }
+}
+
+impl EngineParams {
+    /// [`applied_clip_offset_db`] for these settings.
+    pub fn applied_clip_offset_db(&self) -> f32 {
+        applied_clip_offset_db(
+            self.push_db,
+            self.balance,
+            self.clip_on,
+            self.lim_on,
+            self.true_peak,
+        )
+    }
 }
 
 impl Default for EngineParams {
@@ -522,6 +574,38 @@ mod tests {
                 assert!((step - 0.3).abs() < 1e-4, "Push {push}, {b}%: {step} dB");
             }
         }
+    }
+
+    #[test]
+    fn balance_applies_only_with_clipper_and_limiter() {
+        let p = EngineParams {
+            push_db: 14.0,
+            balance: 40.0,
+            ..EngineParams::default()
+        };
+        assert_eq!(p.applied_clip_offset_db(), clip_offset_db(14.0, 40.0));
+        assert!(p.applied_clip_offset_db() > 3.0);
+        for (clip_on, lim_on, want) in [
+            (true, false, clip_alone_offset_db(p.true_peak)),
+            (false, true, 0.0),
+            (false, false, 0.0),
+        ] {
+            for balance in [0.0, 40.0, 100.0] {
+                let q = EngineParams {
+                    clip_on,
+                    lim_on,
+                    balance,
+                    ..p
+                };
+                assert_eq!(q.applied_clip_offset_db(), want, "{clip_on} {lim_on}");
+            }
+        }
+        assert!(p.true_peak);
+        assert!((clip_alone_offset_db(true) + 0.3).abs() < 1e-6);
+        assert!((clip_alone_offset_db(false) + 0.2).abs() < 1e-6);
+        // Saturation has nothing to do with it.
+        let q = EngineParams { sat_on: false, ..p };
+        assert_eq!(q.applied_clip_offset_db(), p.applied_clip_offset_db());
     }
 
     #[test]

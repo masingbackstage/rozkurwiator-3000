@@ -14,7 +14,7 @@ use egui::{
     Rect, Response, Sense, Ui, ViewportCommand, pos2, vec2,
 };
 
-use rozkurwiator_dsp::params::{MAX_CLIP_OFFSET_DB, clip_offset_db};
+use rozkurwiator_dsp::params::{MAX_CLIP_OFFSET_DB, applied_clip_offset_db};
 
 use crate::curve::{CurveParams, Transfer};
 use crate::display::{self, History, ScopeMarks, ScopeView, ScopeZoom, Tab};
@@ -45,6 +45,9 @@ const HINT_LEARN_OFF: Hint = (
 );
 /// How long a Learn result stays in the hint line, seconds.
 const LEARN_NOTE_SECONDS: f64 = 8.0;
+/// HARD LIMIT gain reduction above which its tag lights, dB. With the limiter on it stays
+/// under a few thousandths of a dB.
+const HARD_LIMIT_LIT_DB: f32 = 0.01;
 const HINT_AB: Hint = ("A/B", "Two settings slots for comparison.");
 const HINT_COPY: Hint = ("COPY", "Copies the current slot to the other one.");
 const HINT_PRESET: Hint = ("PRESET", "Factory and user presets.");
@@ -108,6 +111,30 @@ const HINT_M_IN: Hint = ("IN", "Input peak level.");
 const HINT_M_OUT: Hint = ("OUT", "Output peak level.");
 const HINT_M_CLIP: Hint = ("CLP", "Clipper gain reduction.");
 const HINT_M_LIM: Hint = ("LIM", "Limiter gain reduction.");
+const HINT_BALANCE_OFF: &str = "BALANCE shares the work between the clipper and the limiter, so it works only while both are on. Switch them on in their module headers.";
+
+/// Whether the module of a power switch (#61) runs: its bypass parameter is off.
+fn module_on(host: &dyn ParamHost, bypass: ParamId) -> bool {
+    !ParamId::is_on(host.normalized(bypass))
+}
+
+/// The clipper's threshold above the ceiling, dB, as the engine applies it: BALANCE counts
+/// only while the clipper and the limiter both run (#61).
+fn clip_offset(host: &dyn ParamHost) -> f32 {
+    let plain = |id: ParamId| id.unnormalize(host.normalized(id));
+    applied_clip_offset_db(
+        plain(ParamId::Push),
+        plain(ParamId::Balance),
+        module_on(host, ParamId::ClipBypass),
+        module_on(host, ParamId::LimBypass),
+        ParamId::is_on(host.normalized(ParamId::TruePeak)),
+    )
+}
+
+/// A power symbol, 7 × 7 art pixels, top row first.
+const POWER_ICON: [&str; 7] = [
+    "...#...", ".#.#.#.", "#..#..#", "#.....#", "#.....#", ".#...#.", "..###..",
+];
 
 /// Mockup-pixel to screen mapping for one frame.
 #[derive(Debug, Clone, Copy)]
@@ -277,6 +304,8 @@ struct MeterDisplay {
     out_hold: f32,
     clip: f32,
     lim: f32,
+    /// HARD LIMIT gain reduction, dB, decaying like `clip` and `lim`.
+    safety: f32,
     readout: MeterReadout,
 }
 
@@ -289,6 +318,7 @@ impl Default for MeterDisplay {
             out_hold: -120.0,
             clip: 0.0,
             lim: 0.0,
+            safety: 0.0,
             readout: MeterReadout::default(),
         }
     }
@@ -305,6 +335,7 @@ impl MeterDisplay {
         let decay = 0.9_f32.powf(chunks);
         self.clip = r.clip_gr_db.max(0.0).max(self.clip * decay);
         self.lim = r.lim_gr_db.max(0.0).max(self.lim * decay);
+        self.safety = r.safety_now_db.max(0.0).max(self.safety * decay);
         self.readout = r;
     }
 }
@@ -792,12 +823,15 @@ impl EditorUi {
         {
             value = v;
         }
-        // AUTO REL sets the release itself, so the knob is locked. A drag in progress finishes.
-        let locked = id == ParamId::LimRel
-            && host.normalized(ParamId::AutoRel) > 0.5
+        // AUTO REL sets the release itself, so the knob is locked, and so is BALANCE unless the
+        // clipper and the limiter both run (#61). A drag in progress finishes.
+        let auto_release = id == ParamId::LimRel && host.normalized(ParamId::AutoRel) > 0.5;
+        let balance_off = id == ParamId::Balance
+            && !(module_on(host, ParamId::ClipBypass) && module_on(host, ParamId::LimBypass));
+        let locked = (auto_release || balance_off)
             && self.drag_value.is_none_or(|(drag_id, _)| drag_id != id);
         let dim = dim || locked;
-        let value_text = if locked {
+        let value_text = if locked && auto_release {
             "AUTO".to_owned()
         } else {
             id.format(value)
@@ -826,7 +860,11 @@ impl EditorUi {
         if locked && resp.hovered() {
             self.set_hint(
                 spec.label,
-                "AUTO REL sets the release. Turn it off to set the time by hand.",
+                if auto_release {
+                    "AUTO REL sets the release. Turn it off to set the time by hand."
+                } else {
+                    HINT_BALANCE_OFF
+                },
             );
         } else if resp.hovered() || resp.dragged() {
             ui.ctx().set_cursor_icon(CursorIcon::ResizeVertical);
@@ -1209,11 +1247,21 @@ impl EditorUi {
             now,
         );
         let mid = y + 12.0 + 20.0 * U / 2.0 - 4.0;
-        draw.text(20.0, mid, "LIM", 8.0, theme::LIM);
-        draw.text_right(120.0, mid, "CLIP", 8.0, theme::CLIP);
-        let plain = |id: ParamId| id.unnormalize(host.normalized(id));
-        let offset = clip_offset_db(plain(ParamId::Push), plain(ParamId::Balance));
-        let text = format!("CLIP AT +{offset:.1} dB");
+        let both = module_on(host, ParamId::ClipBypass) && module_on(host, ParamId::LimBypass);
+        let (lim, clip) = if both {
+            (theme::LIM, theme::CLIP)
+        } else {
+            (theme::FAINT, theme::FAINT)
+        };
+        draw.text(20.0, mid, "LIM", 8.0, lim);
+        draw.text_right(120.0, mid, "CLIP", 8.0, clip);
+        let offset = clip_offset(host);
+        let clip_on = module_on(host, ParamId::ClipBypass);
+        let text = if clip_on {
+            format!("CLIP AT {offset:+.1} dB")
+        } else {
+            "CLIPPER OFF".to_owned()
+        };
         let ty = y + 12.0 + 20.0 * U + 18.0;
         draw.text_centered(70.0, ty, &text, 8.0, theme::DIM);
         let r = self.interact(
@@ -1224,10 +1272,38 @@ impl EditorUi {
             Sense::hover(),
         );
         if r.hovered() {
-            self.hint = Some((
-                "CLIP THRESHOLD".to_owned(),
+            let text = if !clip_on {
+                "The clipper is off.".to_owned()
+            } else if !module_on(host, ParamId::LimBypass) {
+                format!(
+                    "The limiter is off, so the clipper clips just under the ceiling ({offset:+.1} dB), whatever BALANCE says."
+                )
+            } else {
                 format!(
                     "The clipper starts {offset:.1} dB above the ceiling: (100% - BALANCE) of {MAX_CLIP_OFFSET_DB:.0} dB, or of Push while that is lower. The limiter brings the rest down."
+                )
+            };
+            self.hint = Some(("CLIP THRESHOLD".to_owned(), text));
+        }
+
+        // HARD LIMIT (#61): the TP safety stage, always on, whatever is switched off. Lit
+        // while it reduces gain.
+        let (hx, hy, hw, hh) = (20.0, 440.0, 100.0, 14.0);
+        let working = self.meters.safety > HARD_LIMIT_LIT_DB;
+        let (fill, text) = if working {
+            (theme::LIM, theme::BTN_ON_TEXT)
+        } else {
+            (theme::BTN, theme::LIM)
+        };
+        draw.boxed(hx, hy, hw, hh, 2.0, theme::EDGE, fill);
+        draw.text_centered(70.0, hy + 3.0, "HARD LIMIT", 8.0, text);
+        let r = self.interact(ui, draw, "hard-limit", (hx, hy, hw, hh), Sense::hover());
+        if r.hovered() {
+            self.hint = Some((
+                "HARD LIMIT".to_owned(),
+                format!(
+                    "Always on: whatever is off and however hard PUSH goes, the output stays under the CEILING. A safety net, not a sound; lit while it holds the level down. Now: {:.1} dB. Since RESET: {:.1} dB max.",
+                    self.meters.safety, self.meters.readout.safety_gr_db
                 ),
             ));
         }
@@ -1300,16 +1376,16 @@ impl EditorUi {
             Tab::Curve => {
                 let params = CurveParams {
                     ceiling_db,
-                    sat_on: true,
+                    sat_on: module_on(host, ParamId::SatBypass),
                     sat_amount: plain(ParamId::SatAmt),
                     sat_character: plain(ParamId::SatChar),
                     sat_mix: plain(ParamId::SatMix),
-                    clip_on: true,
+                    clip_on: module_on(host, ParamId::ClipBypass),
                     clip_transparent: ParamId::is_on(host.normalized(ParamId::ClipMode)),
                     clip_shape: plain(ParamId::ClipShape),
                     clip_symmetry: plain(ParamId::ClipSym),
                     // BALANCE: the same offset as the CLIP AT label under the knob.
-                    clip_offset_db: clip_offset_db(plain(ParamId::Push), plain(ParamId::Balance)),
+                    clip_offset_db: clip_offset(host),
                 };
                 display::draw_curve(&mut self.display_buf, &params, &self.transfer);
             }
@@ -1519,7 +1595,7 @@ impl EditorUi {
                     self.hint = Some((
                         "TRUE PEAK".to_owned(),
                         format!(
-                            "Highest output true peak since RESET. TP safety backstop: {:.2} dB max reduction (normally 0).",
+                            "Highest output true peak since RESET. HARD LIMIT: {:.2} dB max reduction (normally 0 with the limiter on).",
                             r.safety_gr_db
                         ),
                     ));
@@ -1621,19 +1697,71 @@ impl EditorUi {
         }
     }
 
-    /// A module panel with its title strip. Modules have no on/off switch (#9): the chain
-    /// always runs, and each module's knobs set how much it does.
-    fn module_header(draw: &Draw, x: f32, w: f32, title: &str) {
+    /// A module panel with its title strip and, at the top right, the module's power switch
+    /// (#61): lit in the module's colour while it runs. Returns whether it runs.
+    #[allow(clippy::too_many_arguments)]
+    fn module_header(
+        &mut self,
+        ui: &Ui,
+        draw: &Draw,
+        host: &mut dyn ParamHost,
+        x: f32,
+        w: f32,
+        bypass: ParamId,
+        now: f64,
+    ) -> bool {
+        let spec = bypass.spec();
         Self::panel(draw, x, 472.0, w, 178.0);
         draw.fill(x + 2.0, 474.0, w - 4.0, 22.0, theme::EDGE);
         draw.fill(x + 2.0, 474.0, w - 4.0, 20.0, theme::STRIP);
-        draw.text(x + 10.0, 480.0, title, 8.0, theme::MODULE_NAME);
+        draw.text(x + 10.0, 480.0, spec.label, 8.0, theme::MODULE_NAME);
+        let on = module_on(host, bypass);
+        let (ix, iy) = (x + w - 8.0 - 7.0 * U, 477.0);
+        let resp = self.interact(
+            ui,
+            draw,
+            spec.key,
+            (ix - 3.0, 474.0, 7.0 * U + 6.0, 20.0),
+            Sense::click(),
+        );
+        let color = match (on, resp.hovered()) {
+            (true, _) => spec.color,
+            (false, true) => theme::TEXT,
+            (false, false) => theme::FAINT,
+        };
+        for (row, line) in POWER_ICON.iter().enumerate() {
+            for (col, c) in line.bytes().enumerate() {
+                if c == b'#' {
+                    draw.fill(ix + col as f32 * U, iy + row as f32 * U, U, U, color);
+                }
+            }
+        }
+        self.host_menu_on_right_click(ui, &resp, bypass);
+        if resp.hovered() {
+            let state = if on { "ON" } else { "OFF" };
+            self.hint = Some((format!("{} {state}", spec.label), spec.hint.to_owned()));
+            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+        }
+        if resp.clicked() {
+            self.toggle_param(host, bypass, now);
+        }
+        module_on(host, bypass)
     }
 
     fn modules(&mut self, ui: &Ui, draw: &Draw, host: &mut dyn ParamHost, now: f64) {
+        // A module that is off keeps its controls, at 40% (#61).
+        let mut faded = draw.painter.clone();
+        faded.multiply_opacity(0.4);
+        let faded = Draw {
+            painter: &faded,
+            px: draw.px,
+        };
+        let body = |on: bool| if on { draw } else { &faded };
+
         // Saturation and clipper: four medium knobs each in 91.75-px cells with a 4-px gap,
         // centred vertically.
-        Self::module_header(draw, 10.0, 399.0, "SATURATION");
+        let on = self.module_header(ui, draw, host, 10.0, 399.0, ParamId::SatBypass, now);
+        let d = body(on);
         let col = |x0: f32, i: usize| x0 + i as f32 * (91.75 + 4.0) + 91.75 / 2.0;
         for (i, id) in [
             ParamId::SatAmt,
@@ -1646,7 +1774,7 @@ impl EditorUi {
         {
             self.knob(
                 ui,
-                draw,
+                d,
                 host,
                 id,
                 KnobSize::Medium,
@@ -1659,16 +1787,17 @@ impl EditorUi {
 
         // EVEN/ODD: what its two ends mean, in the value row (#32).
         let (cx, y) = (col(20.0, 1), 534.0 + 8.0 + 4.0 + 52.0 + 4.0);
-        draw.text((cx - EVEN_ODD_LABELS).round(), y, "ODD", 8.0, theme::DIM);
-        draw.text_right((cx + EVEN_ODD_LABELS).round(), y, "EVEN", 8.0, theme::DIM);
+        d.text((cx - EVEN_ODD_LABELS).round(), y, "ODD", 8.0, theme::DIM);
+        d.text_right((cx + EVEN_ODD_LABELS).round(), y, "EVEN", 8.0, theme::DIM);
 
         // Clipper: the mode in the top right corner, below it that mode's knobs (#27).
         // ATTACK (#45) works in front of both modes and stays in place.
         let transparent = ParamId::is_on(host.normalized(ParamId::ClipMode));
-        Self::module_header(draw, 417.0, 399.0, "CLIPPER");
+        let on = self.module_header(ui, draw, host, 417.0, 399.0, ParamId::ClipBypass, now);
+        let d = body(on);
         let (_, hovered) = self.segmented(
             ui,
-            draw,
+            d,
             host,
             ParamId::ClipMode,
             crate::spec::CLIP_MODE_CHOICES,
@@ -1693,7 +1822,7 @@ impl EditorUi {
         for &(i, id) in knobs {
             self.knob(
                 ui,
-                draw,
+                d,
                 host,
                 id,
                 KnobSize::Medium,
@@ -1705,11 +1834,13 @@ impl EditorUi {
         }
 
         // Limiter: 2 × 2 grid of 121-px cells.
-        Self::module_header(draw, 824.0, 266.0, "LIMITER");
+        // TRUE PEAK stays lit: HARD LIMIT follows it, too.
+        let on = self.module_header(ui, draw, host, 824.0, 266.0, ParamId::LimBypass, now);
+        let d = body(on);
         let lcol = |i: usize| 834.0 + i as f32 * 125.0 + 60.5;
         self.knob(
             ui,
-            draw,
+            d,
             host,
             ParamId::LimLook,
             KnobSize::Small,
@@ -1720,7 +1851,7 @@ impl EditorUi {
         );
         self.knob(
             ui,
-            draw,
+            d,
             host,
             ParamId::LimRel,
             KnobSize::Small,
@@ -1731,7 +1862,7 @@ impl EditorUi {
         );
         self.knob(
             ui,
-            draw,
+            d,
             host,
             ParamId::LimLink,
             KnobSize::Small,
@@ -1742,7 +1873,7 @@ impl EditorUi {
         );
         self.toggle(
             ui,
-            draw,
+            d,
             host,
             ParamId::AutoRel,
             (961.0, 586.0, 117.0, 20.0),
@@ -2682,6 +2813,105 @@ mod tests {
             assert_eq!(host.log, [("begin", shape), ("end", shape)]);
             assert!(!editor.undo.is_open(shape));
             assert!(editor.drag_value.is_none());
+        }
+    }
+
+    /// The power switch at the top right of each module header (#61) toggles its bypass as
+    /// one gesture, with undo. BALANCE is locked unless the clipper and the limiter both run.
+    #[test]
+    fn module_power_switches_and_balance_lock() {
+        let ctx = Context::default();
+        let mut editor = EditorUi::new(None);
+        editor.setup(&ctx);
+        let mut host = LogHost {
+            values: ParamId::ALL.map(ParamId::default_normalized).to_vec(),
+            log: Vec::new(),
+            preset: String::new(),
+            menus: Vec::new(),
+        };
+        let mut frame = 0;
+        let mut run = |editor: &mut EditorUi, host: &mut LogHost, events: Vec<Event>| {
+            frame += 1;
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(
+                    pos2(0.0, 0.0),
+                    vec2(EditorUi::BASE_SIZE.0, EditorUi::BASE_SIZE.1),
+                )),
+                time: Some(f64::from(frame) / 60.0),
+                events,
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| editor.ui(ui, host, &mut NoTelemetry));
+            output.textures_delta.clear();
+        };
+        let left = |pos, pressed| Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        let center = |key: &str| {
+            ctx.read_response(Id::unique(("rk", key)))
+                .unwrap()
+                .rect
+                .center()
+        };
+        run(&mut editor, &mut host, vec![]);
+        run(&mut editor, &mut host, vec![]);
+        for id in ParamId::MODULE_BYPASSES {
+            let p = center(id.key());
+            // In the title strip, right of the middle of the module.
+            assert!((474.0..494.0).contains(&p.y), "{id:?} at {p:?}");
+            for want in [1.0, 0.0] {
+                run(&mut editor, &mut host, vec![Event::PointerMoved(p)]);
+                run(&mut editor, &mut host, vec![left(p, true)]);
+                run(&mut editor, &mut host, vec![left(p, false)]);
+                assert_eq!(host.values[id.index()], want, "{id:?}");
+                assert_eq!(host.log, [("begin", id), ("end", id)], "{id:?}");
+                host.log.clear();
+            }
+            run(&mut editor, &mut host, vec![left(p, true)]);
+            run(&mut editor, &mut host, vec![left(p, false)]);
+            assert_eq!(host.values[id.index()], 1.0, "{id:?}");
+            editor.do_undo(&mut host);
+            assert_eq!(host.values[id.index()], 0.0, "{id:?} undo");
+            host.log.clear();
+        }
+
+        // Drag BALANCE up with each module off, then with all on.
+        let balance = ParamId::Balance.index();
+        for (off, moves) in [
+            (Some(ParamId::ClipBypass), false),
+            (Some(ParamId::LimBypass), false),
+            (Some(ParamId::SatBypass), true),
+            (None, true),
+        ] {
+            if let Some(id) = off {
+                host.values[id.index()] = 1.0;
+            }
+            host.values[balance] = 0.5;
+            run(&mut editor, &mut host, vec![]);
+            let p = center("balance");
+            run(&mut editor, &mut host, vec![Event::PointerMoved(p)]);
+            run(&mut editor, &mut host, vec![left(p, true)]);
+            for dy in [10.0, 20.0, 30.0] {
+                run(
+                    &mut editor,
+                    &mut host,
+                    vec![Event::PointerMoved(p - vec2(0.0, dy))],
+                );
+            }
+            run(
+                &mut editor,
+                &mut host,
+                vec![left(p - vec2(0.0, 30.0), false)],
+            );
+            assert_eq!(host.values[balance] > 0.5, moves, "{off:?}");
+            assert_eq!(host.log.is_empty(), !moves, "{off:?}");
+            host.log.clear();
+            if let Some(id) = off {
+                host.values[id.index()] = 0.0;
+            }
         }
     }
 

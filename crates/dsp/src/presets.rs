@@ -164,8 +164,9 @@ pub fn find(name: &str) -> Option<&'static FactoryPreset> {
 
 impl EngineParams {
     /// Sets one parameter from its plain value. Returns `false` for an unknown key (including
-    /// the retired module switches `sat_on`, `clip_on` and `lim_on`). Toggles are on at
-    /// `≥ 0.5`; choices take the index.
+    /// the retired module switches `sat_on`, `clip_on` and `lim_on`; the module bypasses of
+    /// #61 are `sat_bypass`, `clip_bypass` and `lim_bypass`). Toggles are on at `≥ 0.5`;
+    /// choices take the index.
     pub fn set_plain(&mut self, key: &str, value: f32) -> bool {
         let on = value >= 0.5;
         let index = value.round().max(0.0) as usize;
@@ -177,6 +178,9 @@ impl EngineParams {
             "sat_char" => self.sat_character = value,
             "sat_mix" => self.sat_mix = value,
             "sat_freq" => self.sat_freq_hz = value,
+            "sat_bypass" => self.sat_on = !on,
+            "clip_bypass" => self.clip_on = !on,
+            "lim_bypass" => self.lim_on = !on,
             "clip_shape" => self.clip_shape = value,
             "clip_detail" => self.clip_detail = value,
             "clip_sym" => self.clip_symmetry = value,
@@ -301,5 +305,10 @@ mod tests {
         // Retired module switches (#9) are unknown keys: the chain always runs.
         assert!(!q.set_plain("lim_on", 0.0));
         assert!(q.lim_on);
+        // The module bypasses (#61).
+        assert!(q.set_plain("lim_bypass", 1.0));
+        assert!(!q.lim_on);
+        assert!(q.set_plain("sat_bypass", 1.0) && q.set_plain("clip_bypass", 0.0));
+        assert!(!q.sat_on && q.clip_on);
     }
 }

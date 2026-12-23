@@ -86,6 +86,19 @@ fn process_and_reset_do_not_allocate() {
             auto_release: false,
             ..base
         },
+        // Module bypasses (#61): the clipper off, then everything off.
+        EngineParams {
+            clip_on: false,
+            ..base
+        },
+        EngineParams {
+            oversampling: Oversampling::X8,
+            sat_on: false,
+            clip_on: false,
+            lim_on: false,
+            ..base
+        },
+        base,
     ];
 
     reset_violation_count();

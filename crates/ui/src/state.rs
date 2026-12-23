@@ -173,7 +173,8 @@ impl Snapshot {
     /// Slots always hold every snapshot parameter, so one saved before a parameter existed
     /// is brought up to date ([`Snapshot::apply_legacy`]): a slot without `balance` gets
     /// BALANCE 100 % instead of keeping the current value, and one without `clip_mode` gets
-    /// the detail clipper, and one without `attack` gets OFF.
+    /// the detail clipper, one without `attack` gets OFF, and one without the module bypasses
+    /// (#61) gets every module on.
     pub fn apply_param_map(&mut self, map: &ParamSnapshot) {
         for (key, &value) in map {
             if let Some(id) = ParamId::from_key(key).filter(|id| id.in_snapshot())
@@ -187,8 +188,13 @@ impl Snapshot {
                 self.set(id, id.default_normalized());
             }
         }
-        if !map.contains_key(ParamId::Attack.key()) {
-            self.set(ParamId::Attack, ParamId::Attack.default_normalized());
+        // Before the module bypasses (#61) every module ran.
+        for id in [ParamId::Attack]
+            .into_iter()
+            .chain(ParamId::MODULE_BYPASSES)
+            .filter(|id| !map.contains_key(id.key()))
+        {
+            self.set(id, id.default_normalized());
         }
         let before_freq = !map.contains_key(ParamId::SatFreq.key());
         if before_freq {
@@ -399,6 +405,32 @@ mod tests {
         live.apply_param_map(&map);
         assert_eq!(live.get(ParamId::Attack), 0.0);
         assert_eq!(live.to_param_map(), Snapshot::default().to_param_map());
+    }
+
+    /// A slot saved before #61 has no module bypasses: every module runs, whatever is live. A
+    /// current slot keeps its bypasses, and the retired alpha switches (`lim_on` = 0) are not
+    /// bypasses.
+    #[test]
+    fn old_ab_slot_runs_every_module() {
+        let mut live = Snapshot::default();
+        for id in ParamId::MODULE_BYPASSES {
+            live.set(id, 1.0);
+        }
+        let mut map = live.to_param_map();
+        for id in ParamId::MODULE_BYPASSES {
+            assert_eq!(map.remove(id.key()), Some(1.0));
+        }
+        map.insert("lim_on".into(), 0.0);
+        let mut s = live;
+        s.apply_param_map(&map);
+        for id in ParamId::MODULE_BYPASSES {
+            assert_eq!(s.get(id), 0.0, "{id:?}");
+        }
+        let mut s = Snapshot::default();
+        s.apply_param_map(&live.to_param_map());
+        for id in ParamId::MODULE_BYPASSES {
+            assert_eq!(s.get(id), 1.0, "{id:?}");
+        }
     }
 
     /// A slot that lacks values (damaged or edited by hand) keeps the live ones: they are

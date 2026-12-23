@@ -612,6 +612,37 @@ mod tests {
         }
     }
 
+    /// Module bypasses (#61) are part of a preset. A file without them (every format up to 6,
+    /// and the factory presets) runs every module, whatever is live, and the retired alpha
+    /// switches (`clip_on` = 0) are not bypasses.
+    #[test]
+    fn presets_carry_the_module_bypasses() {
+        let mut live = Snapshot::default();
+        for id in ParamId::MODULE_BYPASSES {
+            live.set(id, 1.0);
+        }
+        for json in [
+            r#"{"name":"x","format":6,"params":{"push":10}}"#,
+            r#"{"name":"x","format":1,"params":{"push":10,"clip_on":0,"lim_on":0}}"#,
+        ] {
+            let s = Preset::from_json(json).unwrap().snapshot(&live);
+            for id in ParamId::MODULE_BYPASSES {
+                assert_eq!(s.get(id), 0.0, "{json}: {id:?}");
+            }
+        }
+        for p in factory_presets() {
+            let s = p.snapshot(&live);
+            assert!(ParamId::MODULE_BYPASSES.iter().all(|&id| s.get(id) == 0.0));
+        }
+        let mut one = Snapshot::default();
+        one.set(ParamId::ClipBypass, 1.0);
+        let json = Preset::from_snapshot("y", &one).to_json();
+        assert!(json.contains("\"clip_bypass\": 1.0"), "{json}");
+        let back = Preset::from_json(&json).unwrap().snapshot(&live);
+        let on: Vec<f32> = ParamId::MODULE_BYPASSES.map(|id| back.get(id)).into();
+        assert_eq!(on, [0.0, 1.0, 0.0]);
+    }
+
     /// A user preset saved before #32 keeps its saturation curve; missing values mean the
     /// defaults of its time (DRIVE 30%, EVEN/ODD 20% in format 1 and 50% later).
     #[test]

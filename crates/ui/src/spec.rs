@@ -44,10 +44,13 @@ pub enum ParamId {
     DeltaSolo,
     Compare,
     Bypass,
+    SatBypass,
+    ClipBypass,
+    LimBypass,
 }
 
 /// Number of parameters.
-pub const PARAM_COUNT: usize = 26;
+pub const PARAM_COUNT: usize = 29;
 
 /// How a normalized value maps to the plain value of a float parameter.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -165,7 +168,7 @@ static SPECS: [ParamSpec; PARAM_COUNT] = [
         kind: float(0.0, 100.0, "%", 0, false, false),
         default: rozkurwiator_dsp::params::DEFAULT_BALANCE,
         color: theme::CLIP,
-        hint: "How gain reduction is shared: the clipper takes more towards CLIP (denser, edgier), the limiter towards LIM (cleaner, may pump). 50% is about even.",
+        hint: "How gain reduction is shared: the clipper takes more towards CLIP (denser, edgier), the limiter towards LIM (cleaner, may pump). 50% is about even. Works only while the clipper and the limiter are both on.",
     },
     ParamSpec {
         key: "sat_amt",
@@ -342,7 +345,7 @@ static SPECS: [ParamSpec; PARAM_COUNT] = [
         kind: Kind::Choice(DELTA_SOLO_CHOICES),
         default: 0.0,
         color: theme::DELTA,
-        hint: "Which module DELTA plays: ALL, or only what saturation, the clipper or the limiter adds. The three add up to ALL. TP safety is never in delta.",
+        hint: "Which module DELTA plays: ALL, or only what saturation, the clipper or the limiter adds. The three add up to ALL. A module switched off plays silence. HARD LIMIT is never in delta.",
     },
     ParamSpec {
         key: "compare",
@@ -360,7 +363,34 @@ static SPECS: [ParamSpec; PARAM_COUNT] = [
         color: theme::NEUTRAL,
         hint: "Host bypass.",
     },
+    ParamSpec {
+        key: "sat_bypass",
+        label: "SATURATION",
+        kind: Kind::Toggle,
+        default: 0.0,
+        color: theme::SAT,
+        hint: BYPASS_HINT,
+    },
+    ParamSpec {
+        key: "clip_bypass",
+        label: "CLIPPER",
+        kind: Kind::Toggle,
+        default: 0.0,
+        color: theme::CLIP,
+        hint: BYPASS_HINT,
+    },
+    ParamSpec {
+        key: "lim_bypass",
+        label: "LIMITER",
+        kind: Kind::Toggle,
+        default: 0.0,
+        color: theme::LIM,
+        hint: BYPASS_HINT,
+    },
 ];
+
+/// Hint of the module power switches (#61).
+const BYPASS_HINT: &str = "Switches the module on (lit) or off. Off, it passes the sound through untouched; the latency stays the same. HARD LIMIT still holds the ceiling.";
 
 impl ParamId {
     /// All parameters in declaration order.
@@ -391,6 +421,9 @@ impl ParamId {
         ParamId::DeltaSolo,
         ParamId::Compare,
         ParamId::Bypass,
+        ParamId::SatBypass,
+        ParamId::ClipBypass,
+        ParamId::LimBypass,
     ];
 
     /// Position in [`ParamId::ALL`].
@@ -422,6 +455,11 @@ impl ParamId {
             ParamId::Delta | ParamId::DeltaSolo | ParamId::Compare | ParamId::Bypass
         )
     }
+
+    /// The module power switches (#61), in chain order. The parameters are bypasses: on means
+    /// the module is off.
+    pub const MODULE_BYPASSES: [ParamId; 3] =
+        [ParamId::SatBypass, ParamId::ClipBypass, ParamId::LimBypass];
 
     /// Normalized value from which the knob is in the red: DRIVE past 3% nominal THD (#31).
     pub fn redline(self) -> Option<f32> {
@@ -624,5 +662,10 @@ mod tests {
         assert!(!ParamId::Bypass.in_snapshot());
         assert!(ParamId::Oversampling.in_snapshot());
         assert!(ParamId::Push.undoable());
+        // Module bypasses are part of the sound: presets, A/B and undo keep them (#61).
+        for id in ParamId::MODULE_BYPASSES {
+            assert!(id.in_snapshot() && id.undoable());
+            assert_eq!(id.default_normalized(), 0.0);
+        }
     }
 }

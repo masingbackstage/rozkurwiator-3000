@@ -223,7 +223,8 @@ impl Sim {
         let a_det = 1.0 - (-TAU * 1500.0 / FS).exp();
         let a_rel = 1.0 - (-1.0 / (host.plain(ParamId::LimRel) / 1000.0 * FS)).exp();
         let trim = lin(host.plain(ParamId::OutTrim));
-        let (clip_on, lim_on) = (true, true);
+        let on = |id: ParamId| !ParamId::is_on(host.normalized(id));
+        let (clip_on, lim_on) = (on(ParamId::ClipBypass), on(ParamId::LimBypass));
 
         let (mut in_pk, mut out_pk, mut pre_pk, mut post_pk, mut push_pk, mut min_g) =
             (0f32, 0f32, 0f32, 0f32, 0f32, 1f32);
@@ -397,17 +398,20 @@ impl Sim {
 fn curve_params(host: &DemoHost) -> rozkurwiator_ui::curve::CurveParams {
     rozkurwiator_ui::curve::CurveParams {
         ceiling_db: host.plain(ParamId::Ceiling),
-        sat_on: true,
+        sat_on: !ParamId::is_on(host.normalized(ParamId::SatBypass)),
         sat_amount: host.plain(ParamId::SatAmt),
         sat_character: host.plain(ParamId::SatChar),
         sat_mix: host.plain(ParamId::SatMix),
-        clip_on: true,
+        clip_on: !ParamId::is_on(host.normalized(ParamId::ClipBypass)),
         clip_transparent: ParamId::is_on(host.normalized(ParamId::ClipMode)),
         clip_shape: host.plain(ParamId::ClipShape),
         clip_symmetry: host.plain(ParamId::ClipSym),
-        clip_offset_db: rozkurwiator_dsp::params::clip_offset_db(
+        clip_offset_db: rozkurwiator_dsp::params::applied_clip_offset_db(
             host.plain(ParamId::Push),
             host.plain(ParamId::Balance),
+            !ParamId::is_on(host.normalized(ParamId::ClipBypass)),
+            !ParamId::is_on(host.normalized(ParamId::LimBypass)),
+            ParamId::is_on(host.normalized(ParamId::TruePeak)),
         ),
     }
 }
@@ -735,10 +739,11 @@ fn render(out: &Path, shot: &Shot, sim_seconds: f32, display: Display) {
             .native_pixels_per_point = Some(ppp);
         // Keep the simulation running between frames (800 samples at 60 fps).
         telemetry.sim.chunk(&host, 256);
-        let output = ctx.run_ui(input, |ui| {
+        let mut output = ctx.run_ui(input, |ui| {
             editor.ui(ui, &mut host, &mut telemetry);
         });
         renderer.apply(&output.textures_delta);
+        output.textures_delta.clear();
         last = Some(output);
     }
     let output = last.expect("at least one frame");
@@ -862,6 +867,22 @@ fn main() {
             zoom: 2.0,
             scope: over_ceiling,
             params: &[(ParamId::Push, 18.0)],
+            ..Shot::DEFAULT
+        },
+        // Module power switches (#61): the clipper switched off with a click on its icon,
+        // BALANCE locked (its hint shown), HARD LIMIT always lit.
+        Shot {
+            name: "bypass-clipper",
+            tab: Tab::Curve,
+            click: Some((801.0, 484.0)),
+            hover: Some((70.0, 310.0)),
+            ..Shot::DEFAULT
+        },
+        // The limiter off, the HARD LIMIT hint.
+        Shot {
+            name: "bypass-limiter",
+            hover: Some((70.0, 447.0)),
+            params: &[(ParamId::LimBypass, 1.0), (ParamId::Push, 18.0)],
             ..Shot::DEFAULT
         },
         // BALANCE 0: the clipper threshold 6 dB above the ceiling, the limiter does the rest.

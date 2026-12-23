@@ -109,12 +109,18 @@ pub const DC_FADE_MS: f64 = 50.0;
 /// The trim's target sits this far above the ceiling, dB: smaller overshoot goes to the
 /// limiter (#56).
 pub const TRIM_HEADROOM_DB: f32 = 0.1;
+/// The trim's headroom while the clipper runs without the limiter (#61), dB. Nothing after the
+/// trim takes the overshoot with a steady gain then, so the trim leaves all of it below HARD
+/// LIMIT's target: a hard clip's overshoot reads up to 0.107 dB (4x true peak) at 8x driven
+/// 24 dB over the threshold, and a trim that corrected that made inharmonic lines at
+/// -82 dB on a bass tone.
+pub const CLIP_ALONE_TRIM_HEADROOM_DB: f32 = 0.2;
 /// Crossfade between shape tables, ms.
 pub const SHAPE_FADE_MS: f64 = 10.0;
 /// σ change that triggers a table rebuild in [`DetailClipper::set_params`].
 pub const SHAPE_REBUILD_STEP: f64 = 0.005;
-/// Fade of the clip error when the module is switched on or off, and crossfade between the
-/// old and the new path when the oversampling factor changes, ms.
+/// Fade of the clip error when the module is switched on or off (an S-curve), and crossfade
+/// between the old and the new path when the oversampling factor changes, ms.
 pub const FADE_MS: f64 = 10.0;
 /// Below this step (in the signal's units) ADAA1 falls back to the midpoint value.
 const ADAA_EPS: f64 = 1e-6;
@@ -190,7 +196,7 @@ struct Derived {
 }
 
 impl Derived {
-    fn new(p: &ClipperParams) -> Self {
+    fn new(p: &ClipperParams, trim_headroom_db: f32) -> Self {
         let t = f64::from(db_to_lin(p.ceiling_db));
         let (cp_sym, cn_sym) = p.symmetric_thresholds();
         let detail = f64::from(p.detail / 100.0).clamp(0.0, 1.0);
@@ -199,18 +205,54 @@ impl Derived {
             r: DETAIL_RHO * detail * t,
             cp_sym,
             cn_sym,
-            trim_target: db_to_lin(p.ceiling_db + TRIM_HEADROOM_DB),
+            trim_target: db_to_lin(p.ceiling_db + trim_headroom_db),
         }
     }
 
     /// Threshold of one polarity: `clamp(min(T − ENV_MARGIN·env, c_sym), T/4, T)`.
     #[inline(always)]
     fn threshold(&self, env: f64, c_sym: f64) -> f64 {
-        // `max` then `min` is `clamp(lo, T)` for `lo ≤ T`, and vectorizes.
-        (self.t - ENV_MARGIN * env)
-            .min(c_sym)
-            .max(MIN_THRESHOLD * self.t)
-            .min(self.t)
+        threshold(self.t, env, c_sym)
+    }
+
+    /// Whether the clip thresholds differ from `other`'s.
+    fn thresholds_differ(&self, other: &Derived) -> bool {
+        self.t != other.t || self.cp_sym != other.cp_sym || self.cn_sym != other.cn_sym
+    }
+}
+
+/// Threshold of one polarity at ceiling `t`: `clamp(min(t − ENV_MARGIN·env, c_sym), t/4, t)`.
+#[inline(always)]
+fn threshold(t: f64, env: f64, c_sym: f64) -> f64 {
+    // `max` then `min` is `clamp(lo, t)` for `lo ≤ t`, and vectorizes.
+    (t - ENV_MARGIN * env)
+        .min(c_sym)
+        .max(MIN_THRESHOLD * t)
+        .min(t)
+}
+
+/// A threshold change spread over one block: the thresholds move linearly from `from`'s to
+/// the current ones, reaching them at the block's last oversampled sample (#61). Without it,
+/// a threshold that glides in steps from block to block steps the clip error of every
+/// clipped sample, which is heard as a burst of high-frequency noise.
+#[derive(Debug, Clone, Copy)]
+struct ThresholdRamp {
+    from: Derived,
+    /// Weight of the new thresholds per oversampled sample (the first sample has `step`).
+    step: f64,
+}
+
+impl ThresholdRamp {
+    /// `(t, cp_sym, cn_sym)` at oversampled sample `j` of the block.
+    #[inline(always)]
+    fn at(&self, d: &Derived, j: usize) -> (f64, f64, f64) {
+        let a = ((j + 1) as f64 * self.step).min(1.0);
+        let f = &self.from;
+        (
+            f.t + a * (d.t - f.t),
+            f.cp_sym + a * (d.cp_sym - f.cp_sym),
+            f.cn_sym + a * (d.cn_sym - f.cn_sym),
+        )
     }
 }
 
@@ -442,37 +484,66 @@ impl OsPath {
 
     /// Replaces the oversampled body `xu` by the clip error. `hu` is the oversampled high
     /// band (empty when the ride is off).
-    fn run(&mut self, xu: &mut [f32], hu: &[f32], d: &Derived, fade: Fade, rt: &RideTable) {
+    fn run(
+        &mut self,
+        xu: &mut [f32],
+        hu: &[f32],
+        d: &Derived,
+        from: Option<Derived>,
+        fade: Fade,
+        rt: &RideTable,
+    ) {
         #[cfg(target_arch = "x86_64")]
         if crate::simd::avx2() {
             // SAFETY: AVX2 is available (runtime check).
-            unsafe { self.run_avx2(xu, hu, d, fade, rt) };
+            unsafe { self.run_avx2(xu, hu, d, from, fade, rt) };
             return;
         }
-        self.run_generic(xu, hu, d, fade, rt);
+        self.run_generic(xu, hu, d, from, fade, rt);
     }
 
     #[cfg(target_arch = "x86_64")]
     #[target_feature(enable = "avx2")]
-    fn run_avx2(&mut self, xu: &mut [f32], hu: &[f32], d: &Derived, fade: Fade, rt: &RideTable) {
-        self.run_generic(xu, hu, d, fade, rt);
+    fn run_avx2(
+        &mut self,
+        xu: &mut [f32],
+        hu: &[f32],
+        d: &Derived,
+        from: Option<Derived>,
+        fade: Fade,
+        rt: &RideTable,
+    ) {
+        self.run_generic(xu, hu, d, from, fade, rt);
     }
 
     #[inline(always)]
-    fn run_generic(&mut self, xu: &mut [f32], hu: &[f32], d: &Derived, fade: Fade, rt: &RideTable) {
+    fn run_generic(
+        &mut self,
+        xu: &mut [f32],
+        hu: &[f32],
+        d: &Derived,
+        from: Option<Derived>,
+        fade: Fade,
+        rt: &RideTable,
+    ) {
         let total = xu.len();
         let ride = d.r > 0.0;
+        let ramp = from.map(|from| ThresholdRamp {
+            from,
+            step: 1.0 / total as f64,
+        });
         let mut j0 = 0;
         while j0 < total {
             let m = CHUNK.min(total - j0);
             let hu = if ride { &hu[j0..j0 + m] } else { &[][..] };
-            self.chunk(&mut xu[j0..j0 + m], hu, j0, d, fade, rt);
+            self.chunk(&mut xu[j0..j0 + m], hu, j0, d, ramp, fade, rt);
             j0 += m;
         }
     }
 
     /// One chunk of at most [`CHUNK`] samples; `j0` is its offset in the block (for the
-    /// table crossfade).
+    /// table crossfade and the threshold ramp).
+    #[allow(clippy::too_many_arguments)]
     #[inline(always)]
     fn chunk(
         &mut self,
@@ -480,6 +551,7 @@ impl OsPath {
         hu: &[f32],
         j0: usize,
         d: &Derived,
+        ramp: Option<ThresholdRamp>,
         fade: Fade,
         rt: &RideTable,
     ) {
@@ -514,19 +586,37 @@ impl OsPath {
             self.h_prev = sc.h[m];
             self.env_p.process_block(&sc.g1[..m], &mut sc.cp[..m]);
             self.env_n.process_block(&sc.g0[..m], &mut sc.cn[..m]);
-            for cp in &mut sc.cp[..m] {
-                *cp = d.threshold(*cp, d.cp_sym);
-            }
-            for cn in &mut sc.cn[..m] {
-                *cn = d.threshold(*cn, d.cn_sym);
+            if let Some(ramp) = ramp {
+                for (j, (cp, cn)) in sc.cp[..m].iter_mut().zip(&mut sc.cn[..m]).enumerate() {
+                    let (t, cp_sym, cn_sym) = ramp.at(d, j0 + j);
+                    *cp = threshold(t, *cp, cp_sym);
+                    *cn = threshold(t, *cn, cn_sym);
+                }
+            } else {
+                for cp in &mut sc.cp[..m] {
+                    *cp = d.threshold(*cp, d.cp_sym);
+                }
+                for cn in &mut sc.cn[..m] {
+                    *cn = d.threshold(*cn, d.cn_sym);
+                }
             }
         } else {
             for (b, &x) in sc.b[..m].iter_mut().zip(&sc.xs[..m]) {
                 *b = f64::from(x);
             }
-            sc.cp[..m].fill(d.cp_sym);
-            sc.cn[..m].fill(d.cn_sym);
+            if let Some(ramp) = ramp {
+                for (j, (cp, cn)) in sc.cp[..m].iter_mut().zip(&mut sc.cn[..m]).enumerate() {
+                    let (_, cp_sym, cn_sym) = ramp.at(d, j0 + j);
+                    *cp = cp_sym;
+                    *cn = cn_sym;
+                }
+            } else {
+                sc.cp[..m].fill(d.cp_sym);
+                sc.cn[..m].fill(d.cn_sym);
+            }
         }
+        // Thresholds held over the chunk let the clip reuse each segment's end value.
+        let steady = !ride && ramp.is_none();
 
         // Body delayed into line with the envelope.
         sc.bd[0] = self.b_prev;
@@ -557,14 +647,14 @@ impl OsPath {
         let cur = fade.cur_slot;
         let other = 1 - cur;
         sc.a[0] = self.clip_adaa_prev[cur];
-        clip_quotients(sc, m, fade.cur, !ride);
+        clip_quotients(sc, m, fade.cur, steady);
         for (e, a) in sc.e[..m].iter_mut().zip(sc.a[..=m].windows(2)) {
             *e = 0.5 * (a[1] + a[0]);
         }
         self.clip_adaa_prev[cur] = sc.a[m];
         if let Some((next, start, step)) = fade.next {
             sc.a[0] = self.clip_adaa_prev[other];
-            clip_quotients(sc, m, next, !ride);
+            clip_quotients(sc, m, next, steady);
             for (j, (y, (&e_cur, a))) in xu
                 .iter_mut()
                 .zip(sc.e[..m].iter().zip(sc.a[..=m].windows(2)))
@@ -616,12 +706,14 @@ impl Wet {
 
     /// Clips one block of the delayed input and its high band (empty when the ride is off)
     /// at `factor`; the decimated error goes to `err`.
+    #[allow(clippy::too_many_arguments)]
     fn process(
         &mut self,
         xd: &[f32],
         high: &[f32],
         factor: u32,
         d: &Derived,
+        from: Option<Derived>,
         fade: Fade,
         rt: &RideTable,
     ) {
@@ -631,7 +723,7 @@ impl Wet {
         } else {
             self.os_h.process_up(high, factor)
         };
-        self.os.run(xu, hu, d, fade, rt);
+        self.os.run(xu, hu, d, from, fade, rt);
         self.os_x.process_down(&mut self.err[..xd.len()]);
     }
 }
@@ -723,6 +815,7 @@ impl Channel {
         run: PathRun,
         next: Option<(PathRun, &[f32])>,
         d: &Derived,
+        from: Option<Derived>,
         dc: DcBlock,
         rt: &RideTable,
         weights: &[f32],
@@ -747,9 +840,9 @@ impl Channel {
         let xd = &self.xd[..n];
         let high = if ride { &self.high[..n] } else { &[][..] };
         let (slot, factor, fade) = run;
-        self.wet[slot].process(xd, high, factor, d, fade, rt);
+        self.wet[slot].process(xd, high, factor, d, from, fade, rt);
         if let Some(((next, factor, fade), mix)) = next {
-            self.wet[next].process(xd, high, factor, d, fade, rt);
+            self.wet[next].process(xd, high, factor, d, from, fade, rt);
             let [a, b] = &mut self.wet;
             let (cur, new) = if slot == 0 { (a, b) } else { (b, a) };
             for ((e, &e_new), &m) in cur.err[..n].iter_mut().zip(&new.err).zip(mix) {
@@ -819,6 +912,11 @@ pub struct DetailClipper {
     pending_sigma: Option<f64>,
     params: ClipperParams,
     derived: Derived,
+    /// The values the last processed sample was clipped with: a threshold change ramps from
+    /// them over the next block ([`ThresholdRamp`]).
+    applied: Derived,
+    /// The trim's target above the threshold, dB ([`DetailClipper::set_trim_headroom_db`]).
+    trim_headroom_db: f32,
     /// The oversampled path is live (on, or fading out).
     running: bool,
     /// Nothing processed since `new` or `reset`: parameter changes apply without a fade.
@@ -882,7 +980,9 @@ impl DetailClipper {
             fade: None,
             pending_sigma: None,
             params,
-            derived: Derived::new(&params),
+            derived: Derived::new(&params, TRIM_HEADROOM_DB),
+            applied: Derived::new(&params, TRIM_HEADROOM_DB),
+            trim_headroom_db: TRIM_HEADROOM_DB,
             running: params.on,
             fresh: true,
             trim_on: true,
@@ -962,7 +1062,7 @@ impl DetailClipper {
     /// ([`DetailClipper::set_external_tables`]).
     pub fn set_params(&mut self, p: &ClipperParams) {
         self.params = *p;
-        self.derived = Derived::new(p);
+        self.derived = Derived::new(p, self.trim_headroom_db);
         let sigma = sigma_for_shape(p.shape);
         if self.external_tables {
             self.wanted_sigma = sigma;
@@ -1079,6 +1179,18 @@ impl DetailClipper {
         self.trim_on = enabled;
     }
 
+    /// Sets how far above the clip threshold the trim's target sits, dB
+    /// ([`TRIM_HEADROOM_DB`] by default). Overshoot below it is left to whatever follows. Takes
+    /// effect with the next [`DetailClipper::set_params`].
+    pub fn set_trim_headroom_db(&mut self, headroom_db: f32) {
+        self.trim_headroom_db = headroom_db;
+    }
+
+    /// The trim's headroom set last, dB.
+    pub fn trim_headroom_db(&self) -> f32 {
+        self.trim_headroom_db
+    }
+
     /// The effective oversampling factor in use (a requested change takes effect at the end
     /// of the crossfade).
     pub fn oversampling(&self) -> u32 {
@@ -1175,7 +1287,9 @@ impl DetailClipper {
             } else {
                 self.gate = (self.gate - self.gate_step).max(0.0);
             }
-            *w = self.gate as f32;
+            // An S-curve: a straight fade's corners put a burst of high frequencies on the
+            // clip error (up to -81 dBFS above 8 kHz on a pushed 50 Hz + 1 kHz, #61).
+            *w = (self.gate * self.gate * (3.0 - 2.0 * self.gate)) as f32;
         }
         if !on && self.gate == 0.0 {
             self.running = false;
@@ -1199,7 +1313,8 @@ impl DetailClipper {
             },
             step: self.dc_step,
         };
-        if self.fresh {
+        let fresh = self.fresh;
+        if fresh {
             for ch in &mut self.channels {
                 ch.dc_w = dc.target;
             }
@@ -1219,6 +1334,10 @@ impl DetailClipper {
             .switch
             .filter(|_| switching)
             .map(|sw| (1 - self.path, sw.factor, fade(sw.factor)));
+        // The thresholds the block ramps from, if they changed (#61).
+        let from =
+            (!fresh && self.derived.thresholds_differ(&self.applied)).then_some(self.applied);
+        self.applied = self.derived;
         let target = self.derived.trim_target;
         let half = 0.5 * self.derived.t as f32;
         let mut max_ratio: f32 = 1.0;
@@ -1240,6 +1359,7 @@ impl DetailClipper {
                     run,
                     next.map(|run| (run, &self.switch_mix[..n])),
                     &self.derived,
+                    from,
                     dc,
                     &self.ride_table,
                     weights,

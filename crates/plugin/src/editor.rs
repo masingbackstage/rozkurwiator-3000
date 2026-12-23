@@ -147,6 +147,18 @@ macro_rules! with_param {
                 let $p = &params.bypass;
                 $body
             }
+            ParamId::SatBypass => {
+                let $p = &params.sat_bypass;
+                $body
+            }
+            ParamId::ClipBypass => {
+                let $p = &params.clip_bypass;
+                $body
+            }
+            ParamId::LimBypass => {
+                let $p = &params.lim_bypass;
+                $body
+            }
         }
     }};
 }

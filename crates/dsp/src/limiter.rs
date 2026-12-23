@@ -70,9 +70,10 @@
 //!   detector target is lower by `dither margin × (interpolation gain bound − 1)`, so the
 //!   noise cannot lift an interpolated peak over the ceiling either, and the main limiter
 //!   keeps a further [`TP_MARGIN_DB`] so the TP safety stage rarely has work to do. The TP
-//!   safety stage limits to the same targets without the extra margin, then clamps samples at
-//!   the sample target and counts every clamp ([`Limiter::clamp_count`]); tests assert the
-//!   count stays at zero.
+//!   safety stage limits to the same targets without the extra margin (only
+//!   [`TP_SAFETY_MARGIN_DB`], or [`TP_SAFETY_ALONE_MARGIN_DB`] while the main limiter is not
+//!   fully on), then clamps samples at the sample target and counts every clamp
+//!   ([`Limiter::clamp_count`]); tests assert the count stays at zero.
 
 use crate::dither::Dither;
 use crate::params::EngineParams;
@@ -94,8 +95,17 @@ pub const TP_MARGIN_DB: f32 = 0.03;
 /// Headroom of the TP safety stage in true-peak mode, dB: the refined 8x detector reads at
 /// most 0.004 dB below the true peak up to 0.45·fs.
 pub const TP_SAFETY_MARGIN_DB: f32 = 0.005;
+/// Headroom of the TP safety stage in true-peak mode while the main limiter is not fully on
+/// (bypassed or fading, #61; [`Limiter::set_tp_safety_margin_db`]), dB. The safety stage is
+/// then the only limiter, and its gain moves within the interpolation filter's span as fast
+/// as its 0.25 ms lookahead allows:
+/// with 0.005 dB, true peaks came out up to 0.026 dB over the ceiling (saturated white noise,
+/// Push +24 dB, 44.1 kHz); with 0.1 dB the worst is 0.069 dB under it.
+pub const TP_SAFETY_ALONE_MARGIN_DB: f32 = 0.1;
 /// Release of the TP safety stage, ms (manual release, LF hold on).
 pub const TP_SAFETY_RELEASE_MS: f32 = 20.0;
+/// Glide of the TP safety stage's target when its margin changes, ms (#61).
+pub const MARGIN_GLIDE_MS: f32 = 20.0;
 /// Auto release after isolated peaks and under light limiting (density 0), ms. Fast enough to
 /// give the level back between hits. Fixed: with AUTO on, the Release knob does nothing.
 pub const AUTO_FAST_MS: f32 = 30.0;
@@ -578,6 +588,15 @@ pub struct Limiter {
     xfade_pos: usize,
     xfade_len: usize,
     xfading: bool,
+    /// Margin of the TP safety stage in true-peak mode, dB, and the one in `target`.
+    tp_safety_margin_db: f32,
+    target_margin_db: f32,
+    /// A glide of `target` towards `glide_to`: samples left and change per sample.
+    glide_to: f32,
+    glide_step: f32,
+    glide_left: u32,
+    /// Nothing processed since `new` or `reset`.
+    fresh: bool,
     /// 1 when the limiter is on, ramps to 0 when it is switched off.
     on: f32,
     on_step: f32,
@@ -658,6 +677,12 @@ impl Limiter {
                 contact_tol: 1.0,
             },
             target: 1.0,
+            tp_safety_margin_db: TP_SAFETY_MARGIN_DB,
+            target_margin_db: TP_SAFETY_MARGIN_DB,
+            glide_to: 1.0,
+            glide_step: 0.0,
+            glide_left: 0,
+            fresh: true,
             clamp_level: 1.0,
             link: 1.0,
             true_peak: true,
@@ -720,11 +745,11 @@ impl Limiter {
         // nominal level so rounding alone can never make it fire.
         self.clamp_level = nominal * (1.0 - 0.5 * ROUNDING_MARGIN);
         let sample_target = nominal * (1.0 - ROUNDING_MARGIN);
-        self.target = if p.true_peak {
+        let target = if p.true_peak {
             // Dither noise can lift an interpolated value by up to Σ|c| times its peak size.
             let bound = f64::from(self.ch[0].det.interpolation_gain_bound());
             let extra = f64::from(db_to_lin(if self.safety {
-                -TP_SAFETY_MARGIN_DB
+                -self.tp_safety_margin_db
             } else {
                 -TP_MARGIN_DB
             }));
@@ -732,6 +757,22 @@ impl Limiter {
         } else {
             sample_target
         };
+        // A change of the TP safety margin alone glides (#61); anything else applies at once.
+        let margin_moved = self.target_margin_db != self.tp_safety_margin_db;
+        self.target_margin_db = self.tp_safety_margin_db;
+        if self.safety && p.true_peak && margin_moved && !self.fresh {
+            let len = ms_to_samples(MARGIN_GLIDE_MS, self.sample_rate).max(1);
+            self.glide_left = len as u32;
+            self.glide_step = (target - self.target) / len as f32;
+            self.glide_to = target;
+        } else if self.glide_left > 0 {
+            // A glide is running: keep its end time, aim it at the current target.
+            self.glide_step = (target - self.target) / self.glide_left as f32;
+            self.glide_to = target;
+        } else {
+            self.target = target;
+            self.glide_to = target;
+        }
 
         self.wanted_len = if self.safety {
             self.lmax
@@ -748,7 +789,16 @@ impl Limiter {
     pub fn process(&mut self, left: &mut [f32], right: &mut [f32]) {
         let n = left.len().min(right.len());
         self.block_min_gain = 1.0;
+        self.fresh = false;
         for i in 0..n {
+            if self.glide_left > 0 {
+                self.glide_left -= 1;
+                self.target = if self.glide_left == 0 {
+                    self.glide_to
+                } else {
+                    self.target + self.glide_step
+                };
+            }
             let k = i % DETECT_PIECE;
             if k == 0 {
                 let m = (n - i).min(DETECT_PIECE);
@@ -843,7 +893,9 @@ impl Limiter {
                     gc = gc.min(self.target / guard_peak[c]);
                 }
                 if self.on < 1.0 {
-                    gc = 1.0 - self.on * (1.0 - gc);
+                    // An S-curve: a straight fade's corners are heard on a limited signal (#61).
+                    let w = self.on * self.on * (3.0 - 2.0 * self.on);
+                    gc = 1.0 - w * (1.0 - gc);
                 }
                 self.block_min_gain = self.block_min_gain.min(gc);
                 let mut y = delayed[c] * gc;
@@ -912,6 +964,27 @@ impl Limiter {
         };
         self.block_min_gain = 1.0;
         self.clamp_hits = 0;
+        self.fresh = true;
+        self.target = self.glide_to;
+        self.glide_left = 0;
+    }
+
+    /// Sets the TP safety stage's true-peak headroom, dB ([`TP_SAFETY_MARGIN_DB`] by
+    /// default, [`TP_SAFETY_ALONE_MARGIN_DB`] while the main limiter is not fully on). Takes
+    /// effect with the next [`Limiter::set_params`]; once the stage has run, a change glides
+    /// over [`MARGIN_GLIDE_MS`]. Ignored by the main limiter.
+    pub fn set_tp_safety_margin_db(&mut self, margin_db: f32) {
+        self.tp_safety_margin_db = margin_db;
+    }
+
+    /// Whether the target has reached the last margin set (no glide running).
+    pub fn margin_settled(&self) -> bool {
+        self.glide_left == 0 && self.target_margin_db == self.tp_safety_margin_db
+    }
+
+    /// Whether the limiter is on and not fading in or out.
+    pub fn is_fully_on(&self) -> bool {
+        self.params.enabled && self.on >= 1.0
     }
 
     /// Largest gain reduction in the last processed block, dB (positive, 0 when idle).
