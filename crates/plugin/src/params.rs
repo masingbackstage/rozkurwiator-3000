@@ -188,7 +188,9 @@ pub struct EditorSize {
 
 /// Parameter IDs of earlier versions that no longer exist. Never reuse them.
 ///
-/// - `sat_on`, `clip_on`, `lim_on`: module switches, removed in #9 (the chain always runs).
+/// - `sat_on`, `clip_on`, `lim_on`: module switches, removed in #9. The module bypasses of #61
+///   have new IDs (`sat_bypass`, `clip_bypass`, `lim_bypass`): an alpha state's `sat_on` =
+///   false keeps meaning drive 0, as it has since #9.
 /// - `matched_bypass`: replaced by the three-way `compare` in #11.
 /// - `sat_tilt`, `sat_side`, `ms`: TILT, SIDE DRIVE and M/S, removed in #33.
 ///
@@ -203,6 +205,9 @@ pub const RETIRED_IDS: &[&str] = &[
     "sat_side",
     "ms",
 ];
+
+/// The module bypasses (#61), in chain order.
+pub const BYPASS_IDS: [&str; 3] = ["sat_bypass", "clip_bypass", "lim_bypass"];
 
 /// Brings saved parameter values from earlier versions up to date, before nice-plug loads
 /// them.
@@ -229,6 +234,8 @@ pub const RETIRED_IDS: &[&str] = &[
 ///
 /// - `attack` (#45): OFF, there was no gain ride in front of the clipper.
 ///
+/// - `sat_bypass`, `clip_bypass`, `lim_bypass` (#61): off, every module ran.
+///
 /// Every rule adds the ID it looks for, so migrating twice changes nothing.
 ///
 /// Retired IDs ([`RETIRED_IDS`]) are removed. The missing-ID rule applies only to a state
@@ -250,6 +257,11 @@ pub fn migrate_state(params: &mut BTreeMap<String, ParamValue>) {
         params
             .entry("attack".to_owned())
             .or_insert(ParamValue::F32(0.0));
+        for id in BYPASS_IDS {
+            params
+                .entry(id.to_owned())
+                .or_insert(ParamValue::Bool(false));
+        }
         if !params.contains_key("clip_mode") {
             params.insert(
                 "clip_mode".to_owned(),
@@ -378,6 +390,18 @@ pub struct RkParams {
     #[id = "bypass"]
     pub bypass: BoolParam,
 
+    // Module bypasses (#61). Each fades, keeps the latency, and leaves HARD LIMIT (the TP
+    // safety stage) running.
+    /// SATURATION bypassed.
+    #[id = "sat_bypass"]
+    pub sat_bypass: BoolParam,
+    /// CLIPPER bypassed (both modes and ATTACK).
+    #[id = "clip_bypass"]
+    pub clip_bypass: BoolParam,
+    /// LIMITER bypassed.
+    #[id = "lim_bypass"]
+    pub lim_bypass: BoolParam,
+
     // Persisted state
     /// Target loudness for the meters and Learn, LUFS.
     #[persist = "target_lufs"]
@@ -496,6 +520,9 @@ impl Default for RkParams {
             delta_solo: EnumParam::new("Delta Solo", DeltaSoloChoice::All),
             compare: EnumParam::new("Compare", CompareChoice::Off),
             bypass: BoolParam::new("Bypass", false).make_bypass(),
+            sat_bypass: BoolParam::new("Sat Bypass", false),
+            clip_bypass: BoolParam::new("Clip Bypass", false),
+            lim_bypass: BoolParam::new("Lim Bypass", false),
 
             target_lufs: Arc::new(AtomicF32::new(DEFAULT_TARGET_LUFS)),
             ab: Arc::new(RwLock::new(AbState::default())),
@@ -523,20 +550,20 @@ impl RkParams {
             sat_character: self.sat_char.value(),
             sat_mix: self.sat_mix.value(),
             sat_freq_hz: sat_freq_from_octaves(self.sat_freq.value()),
-            sat_on: true,
+            sat_on: !self.sat_bypass.value(),
             clip_shape: self.clip_shape.value(),
             clip_detail: self.clip_detail.value(),
             clip_symmetry: self.clip_sym.value(),
             clip_mode: self.clip_mode.value().into(),
             clip_speed: self.clip_speed.value(),
             attack: self.attack.value(),
-            clip_on: true,
+            clip_on: !self.clip_bypass.value(),
             lim_lookahead_ms: self.lim_look.value(),
             lim_release_ms: self.lim_rel.value(),
             auto_release: self.auto_rel.value(),
             lim_link: self.lim_link.value(),
             true_peak: self.true_peak.value(),
-            lim_on: true,
+            lim_on: !self.lim_bypass.value(),
             oversampling: self.oversampling.value().into(),
             offline16: self.offline16.value(),
             dither: self.dither.value().into(),
@@ -551,6 +578,7 @@ impl RkParams {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use nice_plug::params::InternalParamMut;
 
     /// Every parameter ID. Changing this list is a breaking change for saved projects.
     const IDS: &[&str] = &[
@@ -580,6 +608,9 @@ mod tests {
         "delta_solo",
         "compare",
         "bypass",
+        "sat_bypass",
+        "clip_bypass",
+        "lim_bypass",
     ];
 
     #[test]
@@ -596,6 +627,26 @@ mod tests {
     #[test]
     fn defaults_match_engine_defaults() {
         assert_eq!(RkParams::default().engine_params(), EngineParams::default());
+    }
+
+    #[test]
+    fn module_bypasses_reach_the_engine() {
+        let p = RkParams::default();
+        let e = p.engine_params();
+        assert!(e.sat_on && e.clip_on && e.lim_on);
+        for (param, id) in [&p.sat_bypass, &p.clip_bypass, &p.lim_bypass]
+            .into_iter()
+            .zip(BYPASS_IDS)
+        {
+            // SAFETY: nothing else reads or writes the parameter.
+            unsafe { param._internal_set_plain_value(true) };
+            let e = p.engine_params();
+            let on = [e.sat_on, e.clip_on, e.lim_on];
+            let want = BYPASS_IDS.map(|other| other != id);
+            assert_eq!(on, want, "{id}");
+            // SAFETY: as above.
+            unsafe { param._internal_set_plain_value(false) };
+        }
     }
 
     #[test]

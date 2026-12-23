@@ -144,8 +144,8 @@ struct ParamArgs {
     /// Output trim, dB, -12 to 0.
     #[arg(long, allow_negative_numbers = true)]
     out_trim: Option<f32>,
-    /// Diagnostic: saturation stage on or off. The plugin has no module switches; this is for
-    /// measurements (the stage keeps its latency).
+    /// Saturation module on or off: the plugin's SAT power switch (#61). Off, the stage only
+    /// delays (the latency stays the same).
     #[arg(long)]
     sat: Option<Switch>,
     /// Saturation drive, %, 0 to 100.
@@ -162,7 +162,7 @@ struct ParamArgs {
     /// Saturate only above this frequency, Hz, 20 to 2000; 0 or "off" saturates the whole band.
     #[arg(long, value_parser = sat_freq_arg)]
     sat_freq: Option<f32>,
-    /// Diagnostic: clipper stage on or off (not a plugin parameter).
+    /// Clipper module on or off (both modes and ATTACK): the plugin's CLIP power switch.
     #[arg(long)]
     clip: Option<Switch>,
     /// Clipper mode: the detail clipper, or the experimental transparent clip.
@@ -187,8 +187,8 @@ struct ParamArgs {
     /// BALANCE, %, 0 (more limiter) to 100 (the clipper does it all), about even at 50.
     #[arg(long)]
     balance: Option<f32>,
-    /// Diagnostic: limiter stage on or off (not a plugin parameter; TP safety still holds the
-    /// ceiling).
+    /// Limiter module on or off: the plugin's LIM power switch. HARD LIMIT (the TP safety
+    /// stage) still holds the ceiling.
     #[arg(long)]
     lim: Option<Switch>,
     /// Limiter lookahead, ms, 0.5 to 5.
@@ -221,13 +221,13 @@ struct ParamArgs {
     /// With --delta: play only one module's work (the three add up to all).
     #[arg(long, value_enum, default_value = "all")]
     delta_solo: DeltaSoloArg,
-    /// Diagnostic: disable saturation (same as --sat off).
+    /// Switch saturation off (same as --sat off).
     #[arg(long)]
     no_sat: bool,
-    /// Diagnostic: disable the clipper (same as --clip off).
+    /// Switch the clipper off (same as --clip off).
     #[arg(long)]
     no_clip: bool,
-    /// Diagnostic: disable the limiter (same as --lim off).
+    /// Switch the limiter off (same as --lim off).
     #[arg(long)]
     no_lim: bool,
 }

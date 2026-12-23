@@ -70,9 +70,10 @@
 //!   detector target is lower by `dither margin × (interpolation gain bound − 1)`, so the
 //!   noise cannot lift an interpolated peak over the ceiling either, and the main limiter
 //!   keeps a further [`TP_MARGIN_DB`] so the TP safety stage rarely has work to do. The TP
-//!   safety stage limits to the same targets without the extra margin, then clamps samples at
-//!   the sample target and counts every clamp ([`Limiter::clamp_count`]); tests assert the
-//!   count stays at zero.
+//!   safety stage limits to the same targets without the extra margin (only
+//!   [`TP_SAFETY_MARGIN_DB`], or [`TP_SAFETY_ALONE_MARGIN_DB`] while the main limiter is not
+//!   fully on), then clamps samples at the sample target and counts every clamp
+//!   ([`Limiter::clamp_count`]); tests assert the count stays at zero.
 
 use crate::dither::Dither;
 use crate::params::EngineParams;
@@ -94,6 +95,12 @@ pub const TP_MARGIN_DB: f32 = 0.03;
 /// Headroom of the TP safety stage in true-peak mode, dB: the refined 8x detector reads at
 /// most 0.004 dB below the true peak up to 0.45·fs.
 pub const TP_SAFETY_MARGIN_DB: f32 = 0.005;
+/// Headroom of the TP safety stage in true-peak mode while the main limiter is not fully on
+/// (bypassed or fading, #61), dB. The safety stage is then the only limiter, and its gain
+/// moves within the interpolation filter's span as fast as its 0.25 ms lookahead allows:
+/// with 0.005 dB, true peaks came out up to 0.026 dB over the ceiling (saturated white noise,
+/// Push +24 dB, 44.1 kHz); with 0.1 dB the worst is 0.069 dB under it.
+pub const TP_SAFETY_ALONE_MARGIN_DB: f32 = 0.1;
 /// Release of the TP safety stage, ms (manual release, LF hold on).
 pub const TP_SAFETY_RELEASE_MS: f32 = 20.0;
 /// Auto release after isolated peaks and under light limiting (density 0), ms. Fast enough to
@@ -140,7 +147,9 @@ const ROUNDING_MARGIN: f32 = 8.0 * f32::EPSILON;
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct LimiterParams {
     /// Limiter on. Off ramps the gain to unity over 5 ms (the TP safety stage still holds the
-    /// ceiling). Ignored by the TP safety stage, which is always on.
+    /// ceiling). The TP safety stage is always on; for it this says whether the main limiter
+    /// before it is fully on, and off widens its true-peak margin to
+    /// [`TP_SAFETY_ALONE_MARGIN_DB`].
     pub enabled: bool,
     /// Output ceiling, dBFS (dBTP with `true_peak`).
     pub ceiling_db: f32,
@@ -723,8 +732,10 @@ impl Limiter {
         self.target = if p.true_peak {
             // Dither noise can lift an interpolated value by up to Σ|c| times its peak size.
             let bound = f64::from(self.ch[0].det.interpolation_gain_bound());
-            let extra = f64::from(db_to_lin(if self.safety {
+            let extra = f64::from(db_to_lin(if self.safety && p.enabled {
                 -TP_SAFETY_MARGIN_DB
+            } else if self.safety {
+                -TP_SAFETY_ALONE_MARGIN_DB
             } else {
                 -TP_MARGIN_DB
             }));
@@ -912,6 +923,11 @@ impl Limiter {
         };
         self.block_min_gain = 1.0;
         self.clamp_hits = 0;
+    }
+
+    /// Whether the limiter is on and not fading in or out.
+    pub fn is_fully_on(&self) -> bool {
+        self.params.enabled && self.on >= 1.0
     }
 
     /// Largest gain reduction in the last processed block, dB (positive, 0 when idle).

@@ -22,7 +22,7 @@
 //!
 //! # Clipper and limiter share Push (BALANCE, #15)
 //!
-//! The clipper's threshold sits [`clip_offset_db`] above the internal ceiling:
+//! The clipper's threshold sits [`clip_offset_db`](crate::params::clip_offset_db) above the internal ceiling:
 //! `o = (1 − BALANCE) · min(Push, 6 dB)`, and the limiter brings down what the clipper leaves
 //! above it, so the harder Push goes, the more both work. Only the threshold moves; the
 //! clipper stays scale-invariant (its ride budget and trim follow `T·10^(o/20)`). The offset
@@ -43,10 +43,38 @@
 //! clipper module: DELTA SOLO plays it in CLIP, the CLIP GR meter shows ride plus clipping.
 //! OFF (the default) leaves every sample as it is.
 //!
+//! # Module bypass and HARD LIMIT (#61)
+//!
+//! Saturation, clipper (both modes and ATTACK) and limiter can each be bypassed
+//! ([`EngineParams::sat_on`], `clip_on`, `lim_on`; the plugin's `sat_bypass`, `clip_bypass`,
+//! `lim_bypass`). A bypassed stage fades out (saturation and clipper 10 ms, limiter 5 ms) and
+//! then only delays, so toggling never clicks and the latency stays the same. The chain keeps
+//! its order, SAT > CLIP > LIM.
+//!
+//! - **HARD LIMIT.** The TP safety stage and the sample clamp after it always run and cannot
+//!   be bypassed. Whatever is bypassed and however hard Push goes, the output stays under the
+//!   ceiling (in true peak with TRUE PEAK on). With the limiter bypassed it does the limiter's
+//!   job, with 0.25 ms of lookahead and a fixed 20 ms release, so it is a safety net, not a
+//!   sound. With TRUE PEAK on it then keeps 0.1 dB of headroom
+//!   ([`crate::limiter::TP_SAFETY_ALONE_MARGIN_DB`]) instead of 0.005 dB, from the block the
+//!   limiter is switched off until it has faded fully back in.
+//! - **BALANCE** applies only while the clipper and the limiter both run
+//!   ([`applied_clip_offset_db`]). Otherwise the one left takes the whole job: a clipper
+//!   alone clips at HARD LIMIT's target (its threshold 0.1 dB under it, so its trim's target
+//!   is HARD LIMIT's: [`crate::params::clip_alone_offset_db`], -0.2 dB with TRUE PEAK on and
+//!   -0.1 dB off), a limiter alone limits with no clipper in front.
+//! - **DELTA SOLO** of a bypassed module is silent: the module changes nothing. ALL plays
+//!   what the modules still running do; HARD LIMIT is never in delta (as before, #8).
+//! - **COMPARE** compares the output as it is, bypassed modules and HARD LIMIT included: the
+//!   match gain keeps following the wet signal while COMPARE is OFF, and a comparison freezes
+//!   it as usual.
+//! - **Learn** searches with the chain as it is (bypasses included), so the Push it finds is
+//!   the one that reaches the target with what is heard.
+//!
 //! # Latency
 //!
 //! Every stage has a constant latency for a sample rate, whatever its settings, oversampling
-//! factor or on/off state (switched-off stages keep delaying), so the total is constant:
+//! factor or on/off state (bypassed stages keep delaying), so the total is constant:
 //! saturation (oversampling round trip) + clipper (split, envelope, round trip, trim) + limiter
 //! (5 ms lookahead + detector) + TP safety (0.25 ms + detector):
 //!
@@ -115,7 +143,9 @@ use crate::dither::Dither;
 use crate::limiter::{Limiter, LimiterParams};
 use crate::loudness::LoudnessMeter;
 use crate::matching::LoudnessMatch;
-use crate::params::{ClipMode, Compare, DeltaSolo, DitherMode, EngineParams, clip_offset_db};
+use crate::params::{
+    ClipMode, Compare, DeltaSolo, DitherMode, EngineParams, applied_clip_offset_db,
+};
 use crate::saturation::{Saturation, SaturationParams};
 use crate::telemetry::{Loudness, MeterFrame};
 use crate::true_peak::TruePeakDetector;
@@ -699,7 +729,9 @@ impl Engine {
             .saturating_add(safety_hits.min(u64::from(u32::MAX)) as u32);
         meter.in_loudness = self.in_meters.readings();
         meter.out_loudness = self.out_meters.readings();
-        meter.clip_offset_db = lin_to_db(self.clip_offset.value).max(0.0);
+        // Negative only for a clipper without the limiter (#61); no −0.0000 from rounding.
+        let offset = lin_to_db(self.clip_offset.value);
+        meter.clip_offset_db = if offset.abs() < 1e-4 { 0.0 } else { offset };
         meter.comparing = self.compare != Compare::Off;
         self.meter = meter;
     }
@@ -713,7 +745,10 @@ impl Engine {
         self.push.target = db_to_lin(push_db);
         self.ceiling.target = ceiling;
         self.out_trim.target = db_to_lin(finite(p.out_trim_db, 0.0).clamp(-48.0, 0.0));
-        self.clip_offset.target = db_to_lin(clip_offset_db(push_db, finite(p.balance, 100.0)));
+        // BALANCE only while the clipper and the limiter both run (#61).
+        let balance = finite(p.balance, 100.0);
+        let offset = applied_clip_offset_db(push_db, balance, p.clip_on, p.lim_on, p.true_peak);
+        self.clip_offset.target = db_to_lin(offset);
         if self.fresh {
             self.push.snap();
             self.ceiling.snap();
@@ -761,7 +796,12 @@ impl Engine {
             ..LimiterParams::from_engine(p, self.sample_rate)
         };
         self.limiter.set_params(&lim);
-        self.safety.set_params(&lim);
+        // HARD LIMIT keeps a wider true-peak margin while it is the only limiter: from the
+        // block the limiter is switched off until it has faded fully back in (#61).
+        self.safety.set_params(&LimiterParams {
+            enabled: self.limiter.is_fully_on(),
+            ..lim
+        });
         self.dither.set_mode(p.dither);
 
         // COMPARE: freeze the match gain when a comparison starts.
@@ -1120,9 +1160,9 @@ mod tests {
         );
     }
 
-    /// Delta shows what the modules do, not the backstops (#8): with every module switched off
-    /// (diagnostic switches) and the signal pushed 12 dB over the ceiling, TP safety does all
-    /// the limiting, and delta stays silent.
+    /// Delta shows what the modules do, not the backstops (#8): with every module bypassed and
+    /// the signal pushed 12 dB over the ceiling, TP safety (HARD LIMIT) does all the limiting,
+    /// and delta stays silent.
     #[test]
     fn delta_excludes_tp_safety_on_loud_signals() {
         let fs = 48_000.0;
@@ -1490,6 +1530,158 @@ mod tests {
             let y = run(&mut e, &input, &p);
             let latency = e.latency_samples() as usize;
             assert_eq!(&y[latency..], &input[..input.len() - latency]);
+        }
+    }
+
+    /// The eight combinations of the module bypasses (#61), SAT, CLIP, LIM on or off.
+    fn bypass_combinations() -> impl Iterator<Item = (bool, bool, bool)> {
+        (0..8).map(|k| (k & 1 == 0, k & 2 == 0, k & 4 == 0))
+    }
+
+    /// Bypassing never changes the latency: an impulse comes out after the same number of
+    /// samples with every combination.
+    #[test]
+    fn bypass_keeps_the_latency() {
+        for (sat_on, clip_on, lim_on) in bypass_combinations() {
+            let p = EngineParams {
+                push_db: 0.0,
+                sat_on,
+                clip_on,
+                lim_on,
+                ..quiet_params()
+            };
+            let mut e = Engine::new();
+            let mut x = vec![0.0f32; 4000];
+            x[100] = 0.25;
+            let y = run(&mut e, &x, &p);
+            let at = (0..y.len()).max_by(|&a, &b| y[a].abs().total_cmp(&y[b].abs()));
+            let latency = e.latency_samples() as usize;
+            assert_eq!(latency, Engine::latency_at(48_000.0) as usize);
+            assert_eq!(at, Some(100 + latency), "{sat_on} {clip_on} {lim_on}");
+        }
+    }
+
+    /// DELTA SOLO of a bypassed module is silent (it changes nothing), and the others still
+    /// add up to ALL.
+    #[test]
+    fn bypassed_module_solo_is_silent() {
+        let x = busy_signal(48_000.0, 24_000, 0.5);
+        for (solo, off) in [
+            (DeltaSolo::Sat, (false, true, true)),
+            (DeltaSolo::Clip, (true, false, true)),
+            (DeltaSolo::Lim, (true, true, false)),
+        ] {
+            let p = EngineParams {
+                sat_on: off.0,
+                clip_on: off.1,
+                lim_on: off.2,
+                sat_amount: 60.0,
+                ..pushed()
+            };
+            let on = delta_of(&x, &pushed(), solo);
+            assert!(peak(&on[6000..]) > 0.01, "{solo:?} does nothing when on");
+            let y = delta_of(&x, &p, solo);
+            assert!(peak(&y) < 1e-5, "{solo:?} bypassed: {}", peak(&y));
+            let all = delta_of(&x, &p, DeltaSolo::All);
+            let sum: Vec<f32> = [DeltaSolo::Sat, DeltaSolo::Clip, DeltaSolo::Lim]
+                .into_iter()
+                .map(|s| delta_of(&x, &p, s))
+                .reduce(|a, b| a.iter().zip(&b).map(|(a, b)| a + b).collect())
+                .unwrap();
+            let err = all
+                .iter()
+                .zip(&sum)
+                .fold(0.0f32, |m, (a, b)| m.max((a - b).abs()));
+            assert!(err < 1e-5, "{solo:?} bypassed: sum off by {err}");
+        }
+    }
+
+    /// BALANCE only applies while the clipper and the limiter both run (#61): with one of them
+    /// bypassed every BALANCE gives the same output, and a clipper alone sits under the
+    /// ceiling.
+    #[test]
+    fn balance_is_ignored_with_clipper_or_limiter_bypassed() {
+        let x = busy_signal(48_000.0, 12_000, 0.5);
+        let render = |balance, clip_on, lim_on| {
+            let mut e = Engine::new();
+            let p = EngineParams {
+                balance,
+                clip_on,
+                lim_on,
+                ..pushed()
+            };
+            let y = run(&mut e, &x, &p);
+            (y, e.meter().clip_offset_db)
+        };
+        for (clip_on, lim_on, want) in [
+            (true, false, crate::params::clip_alone_offset_db(true)),
+            (false, true, 0.0),
+            (false, false, 0.0),
+        ] {
+            let (a, offset) = render(0.0, clip_on, lim_on);
+            let (b, _) = render(100.0, clip_on, lim_on);
+            assert_eq!(a, b, "clip {clip_on}, lim {lim_on}");
+            assert!((offset - want).abs() < 1e-4, "{offset}");
+        }
+        // With both on it does change the sound.
+        let (a, offset) = render(0.0, true, true);
+        assert_ne!(a, render(100.0, true, true).0);
+        assert!(
+            (offset - crate::params::MAX_CLIP_OFFSET_DB).abs() < 1e-3,
+            "{offset}"
+        );
+    }
+
+    /// Toggling a bypass fades (#61): the output never steps. A 50 Hz tone pushed hard into
+    /// the chain, each module switched mid-way; the largest sample-to-sample move during the
+    /// switch stays near that of the steady renders on either side, while the two renders
+    /// differ by far more than that, so a hard switch would show as a jump.
+    #[test]
+    fn bypass_toggles_do_not_click() {
+        let fs = 48_000.0;
+        let n = 24_000;
+        let switch = 12_032;
+        let x: Vec<f32> = (0..n)
+            .map(|i| 0.5 * (std::f32::consts::TAU * 50.0 * i as f32 / fs).sin())
+            .collect();
+        let step = |y: &[f32]| {
+            y.windows(2)
+                .skip(4000)
+                .fold(0.0f32, |m, w| m.max((w[1] - w[0]).abs()))
+        };
+        for module in 0..3 {
+            let with = |on: bool| {
+                let mut p = EngineParams {
+                    sat_amount: 100.0,
+                    ..pushed()
+                };
+                match module {
+                    0 => p.sat_on = on,
+                    1 => p.clip_on = on,
+                    _ => p.lim_on = on,
+                }
+                p
+            };
+            let steady = |on| run(&mut Engine::new(), &x, &with(on));
+            let (a, b) = (steady(true), steady(false));
+            let mut e = Engine::new();
+            let (mut l, mut r) = (x.clone(), x.clone());
+            for (k, (cl, cr)) in l.chunks_mut(256).zip(r.chunks_mut(256)).enumerate() {
+                e.process(cl, cr, &with(k * 256 < switch));
+            }
+            let lat = e.latency_samples() as usize;
+            let jump =
+                (switch + lat..switch + lat + 2400).fold(0.0f32, |m, i| m.max((a[i] - b[i]).abs()));
+            let limit = step(&a).max(step(&b));
+            let moved = step(&l);
+            assert!(
+                moved <= 1.2 * limit + 1e-3,
+                "module {module}: step {moved} vs steady {limit}"
+            );
+            assert!(
+                jump > 4.0 * limit,
+                "module {module}: renders differ by {jump}"
+            );
         }
     }
 
