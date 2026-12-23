@@ -46,6 +46,23 @@ struct Signal {
     right: Vec<f32>,
 }
 
+/// White noise from a fixed LCG, uncorrelated channels, −6 dBFS peak.
+fn white_noise(len: usize) -> Signal {
+    let mut state = 0x2545_f491_4f6c_dd1du64;
+    let mut noise = || {
+        state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        ((state >> 40) as f32 / (1u64 << 24) as f32 * 2.0 - 1.0) * 0.5
+    };
+    let (left, right): (Vec<f32>, Vec<f32>) = (0..len).map(|_| (noise(), noise())).unzip();
+    Signal {
+        name: "white_noise",
+        left,
+        right,
+    }
+}
+
 /// The corpus and the extra signals, `seconds` long, with 50 ms of silence appended.
 fn signals(sr: u32, seconds: f64) -> Vec<Signal> {
     let len = (seconds * f64::from(sr)) as usize;
@@ -57,20 +74,7 @@ fn signals(sr: u32, seconds: f64) -> Vec<Signal> {
             right: s.right,
         })
         .collect();
-    // White noise from a fixed LCG, uncorrelated channels, −6 dBFS peak.
-    let mut state = 0x2545_f491_4f6c_dd1du64;
-    let mut noise = || {
-        state = state
-            .wrapping_mul(6_364_136_223_846_793_005)
-            .wrapping_add(1_442_695_040_888_963_407);
-        ((state >> 40) as f32 / (1u64 << 24) as f32 * 2.0 - 1.0) * 0.5
-    };
-    let (l, r): (Vec<f32>, Vec<f32>) = (0..len).map(|_| (noise(), noise())).unzip();
-    out.push(Signal {
-        name: "white_noise",
-        left: l,
-        right: r,
-    });
+    out.push(white_noise(len));
     let sine: Vec<f32> = (0..len)
         .map(|i| (std::f64::consts::TAU * 10_000.0 * i as f64 / f64::from(sr)).sin() as f32)
         .map(|v| 0.9 * v)
@@ -281,6 +285,47 @@ fn ceiling_holds_with_every_bypass() {
     // every module on it has (next to) nothing to do.
     assert!(rows[7].safety_gr_db > 20.0, "{:?}", rows[7]);
     assert!(rows[0].safety_gr_db < 1.0, "{:?}", rows[0]);
+}
+
+/// HARD LIMIT as the only limiter keeps a wider true-peak margin (0.1 dB instead of
+/// 0.005 dB, `TP_SAFETY_ALONE_MARGIN_DB`): saturated white noise at Push +24 dB, 44.1 kHz,
+/// clipper and limiter off. With the narrow margin it read +0.02 dBTP (BS.1770) at 4x; the
+/// gain moves within the interpolation filter's span as fast as the 0.25 ms lookahead allows.
+#[test]
+fn hard_limit_alone_holds_true_peak() {
+    let sr = 44_100;
+    let mut sig = white_noise(sr as usize);
+    let fade = sr as usize / 100;
+    for ch in [&mut sig.left, &mut sig.right] {
+        for (i, v) in ch.iter_mut().take(fade).enumerate() {
+            *v *= i as f32 / fade as f32;
+        }
+        ch.resize(ch.len() + sr as usize / 20, 0.0);
+    }
+    let ceiling_db = -0.1f32;
+    for os in [Oversampling::X4, Oversampling::X8] {
+        let p = EngineParams {
+            push_db: 24.0,
+            ceiling_db,
+            oversampling: os,
+            true_peak: true,
+            sat_on: true,
+            clip_on: false,
+            lim_on: false,
+            ..presets::find("Loud -4 LUFS").expect("Loud preset").params()
+        };
+        let out = render::render(&sig.left, &sig.right, sr as f32, &p, 512, false);
+        let tp = Analysis::measure(sr, &[&out.left, &out.right])
+            .unwrap()
+            .true_peak()
+            - f64::from(ceiling_db);
+        println!(
+            "{os:?}: true peak {tp:+.4} dB re ceiling, HARD LIMIT {:.1} dB",
+            out.safety_gr_max_db
+        );
+        assert!(out.safety_gr_max_db > 20.0, "{os:?}: HARD LIMIT idle");
+        assert!(tp <= 1e-3, "{os:?}: true peak {tp:+.4} dB over the ceiling");
+    }
 }
 
 #[test]

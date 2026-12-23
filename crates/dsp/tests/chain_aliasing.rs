@@ -198,39 +198,45 @@ fn tone_lines(p: &EngineParams) -> [f64; 3] {
     band_lines_db(&l[(1.5 * FS) as usize..], F)
 }
 
-/// The #56 setting: Push +12 dB, ceiling 0 dBFS, DETAIL 0%, saturation and limiter off (the
-/// TP safety still runs). SHAPE 100% (a hard clip) is as clean as SHAPE 97% at every factor.
-/// The hard clip's corners ring through the decimation filter a little differently every
-/// cycle; while the trim corrected that overshoot, it turned the jitter into lines up to
-/// -79 dB at 8x (SHAPE 97%: -100, -104, -118 dB).
+/// The #56 setting: Push +12 dB, ceiling 0 dBFS, DETAIL 0%, limiter off (the TP safety still
+/// runs), saturation off and on. SHAPE 100% (a hard clip) is as clean as SHAPE 97% at every
+/// factor, up to Push +24 dB. The hard clip's corners ring through the decimation filter a
+/// little differently every cycle; while the trim corrected that overshoot, it turned the
+/// jitter into lines up to -79 dB at 8x (SHAPE 97%: -100, -104, -118 dB). Without the limiter
+/// the trim leaves 0.2 dB alone (#61): with 0.1 dB, the overshoot at Push +24 (0.107 dB at 8x)
+/// made lines at -82 dB, and with HARD LIMIT riding it at the ceiling, -78 dB.
 #[test]
 fn shape_100_is_as_clean_as_shape_97() {
-    for os in [
-        Oversampling::X1,
-        Oversampling::X2,
-        Oversampling::X4,
-        Oversampling::X8,
-    ] {
-        let p = |clip_shape| EngineParams {
-            push_db: 12.0,
-            ceiling_db: 0.0,
-            clip_shape,
-            clip_detail: 0.0,
-            sat_on: false,
-            lim_on: false,
-            oversampling: os,
-            ..EngineParams::default()
-        };
-        let soft = tone_lines(&p(97.0));
-        let hard = tone_lines(&p(100.0));
-        println!("{os:?}: SHAPE 97% {soft:.1?} dB, SHAPE 100% {hard:.1?} dB");
-        for band in 0..3 {
-            assert!(
-                hard[band] <= soft[band] + 3.0,
-                "{os:?} band {band}: SHAPE 100% {:.1} dB vs 97% {:.1} dB",
-                hard[band],
-                soft[band]
+    for (push_db, sat_on) in [(12.0, false), (24.0, false), (24.0, true)] {
+        for os in [
+            Oversampling::X1,
+            Oversampling::X2,
+            Oversampling::X4,
+            Oversampling::X8,
+        ] {
+            let p = |clip_shape| EngineParams {
+                push_db,
+                ceiling_db: 0.0,
+                clip_shape,
+                clip_detail: 0.0,
+                sat_on,
+                lim_on: false,
+                oversampling: os,
+                ..EngineParams::default()
+            };
+            let soft = tone_lines(&p(97.0));
+            let hard = tone_lines(&p(100.0));
+            println!(
+                "Push +{push_db} SAT {sat_on} {os:?}: SHAPE 97% {soft:.1?} dB, SHAPE 100% {hard:.1?} dB"
             );
+            for band in 0..3 {
+                assert!(
+                    hard[band] <= soft[band] + 3.0 && hard[band] < -95.0,
+                    "Push +{push_db} SAT {sat_on} {os:?} band {band}: SHAPE 100% {:.1} dB vs 97% {:.1} dB",
+                    hard[band],
+                    soft[band]
+                );
+            }
         }
     }
 }

@@ -320,7 +320,7 @@ pub fn scope_range(ceiling: f32, peak: f32) -> f32 {
 pub struct ScopeMarks {
     /// Output ceiling, dBFS (blue dashed lines).
     pub ceiling_db: f32,
-    /// Clipper threshold above the ceiling, dB (red dashed lines when above 0).
+    /// Clipper threshold above the ceiling, dB (red dashed lines when not 0).
     pub clip_offset_db: f32,
     /// Delta monitoring: the output trace is the delta signal (yellow), no input trace.
     pub delta: bool,
@@ -349,8 +349,9 @@ pub fn draw_scope(buf: &mut PixelBuf, scope: &ScopeSnapshot, view: &ScopeView, m
     let mid = (h / 2.0).floor();
     let yy = |v: f32| mid - v.clamp(-sc * 1.1, sc * 1.1) / sc * (h / 2.0 - 4.0);
     buf.hdash(mid, theme::CV_ZERO, 1, 1);
-    let thr = ceil * 10f32.powf(marks.clip_offset_db.max(0.0) / 20.0);
-    if marks.clip_offset_db > 0.05 {
+    // The clipper alone sits just under the ceiling (#61).
+    let thr = ceil * 10f32.powf(marks.clip_offset_db / 20.0);
+    if marks.clip_offset_db.abs() > 0.05 {
         buf.hdash(yy(thr).round(), theme::CLIP, 1, 3);
         buf.hdash(yy(-thr).round(), theme::CLIP, 1, 3);
     }
@@ -677,7 +678,8 @@ impl CurveLayout {
 /// saturation output. Both share a fixed scale of sample values, so the ceiling (blue) moves
 /// with CEILING. The clipper plot marks its thresholds in red, on both axes, and shows the
 /// values of the lines. Drive changes only the first plot's curve; SHAPE and SYMMETRY only
-/// the second's. The limiter depends on time and has no curve: it holds the blue line.
+/// the second's. The limiter depends on time and has no curve: it holds the blue line. With
+/// the clipper off the second plot is the input stopped at the ceiling, in blue.
 pub fn draw_curve(buf: &mut PixelBuf, params: &CurveParams, transfer: &Transfer) {
     let (w, h) = (buf.width() as f32, buf.height() as f32);
     buf.clear(theme::WELL);
@@ -707,7 +709,12 @@ pub fn draw_curve(buf: &mut PixelBuf, params: &CurveParams, transfer: &Transfer)
         }
     }
     sat_panel.plot(buf, &|x| (transfer.saturation)(x, params), theme::SAT);
-    clip_panel.plot(buf, &|x| (transfer.clipper)(x, params), theme::CLIP);
+    if params.clip_on {
+        clip_panel.plot(buf, &|x| (transfer.clipper)(x, params), theme::CLIP);
+    } else {
+        // No clipper: what passes stops at the ceiling (the limiter or HARD LIMIT), in blue.
+        clip_panel.plot(buf, &|x| x.clamp(-ceil, ceil), theme::LIM);
+    }
 
     // Edges of the plots.
     let below = h - STAGE_STRIP;

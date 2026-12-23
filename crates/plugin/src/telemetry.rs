@@ -67,6 +67,8 @@ struct Shared {
     clamp_count: AtomicU32,
     /// TP safety gain reduction since the last reset, dB.
     safety_gr: AtomicF32,
+    /// TP safety gain reduction, dB, max since last read.
+    safety_now: AtomicF32,
     /// Matched-bypass attenuation, dB, and whether a comparison runs.
     match_gain_db: AtomicF32,
     comparing: AtomicBool,
@@ -109,6 +111,7 @@ pub fn channel(params: Arc<RkParams>) -> (AudioTelemetry, GuiTelemetry) {
         true_peak: AtomicF32::new(NO_VALUE),
         clamp_count: AtomicU32::new(0),
         safety_gr: AtomicF32::new(0.0),
+        safety_now: AtomicF32::new(0.0),
         match_gain_db: AtomicF32::new(0.0),
         comparing: AtomicBool::new(false),
         clip_offset_db: AtomicF32::new(0.0),
@@ -432,6 +435,8 @@ impl AudioTelemetry {
         s.clamp_count.store(self.clamps, Ordering::Relaxed);
         self.safety_gr = self.safety_gr.max(meter.safety_gr_db);
         s.safety_gr.store(self.safety_gr, Ordering::Relaxed);
+        s.safety_now
+            .fetch_max(meter.safety_gr_db, Ordering::Relaxed);
         s.match_gain_db
             .store(meter.match_gain_db, Ordering::Relaxed);
         s.comparing.store(meter.comparing, Ordering::Relaxed);
@@ -528,6 +533,7 @@ impl TelemetrySource for GuiTelemetry {
             true_peak_db: s.true_peak.load(Ordering::Relaxed),
             clamp_count: s.clamp_count.load(Ordering::Relaxed),
             safety_gr_db: s.safety_gr.load(Ordering::Relaxed),
+            safety_now_db: s.safety_now.swap(0.0, Ordering::Relaxed),
             match_gain_db: s.match_gain_db.load(Ordering::Relaxed),
             comparing: s.comparing.load(Ordering::Relaxed),
             clip_offset_db: s.clip_offset_db.load(Ordering::Relaxed),
@@ -889,6 +895,8 @@ mod tests {
         assert_eq!(r.integrated_lufs, -9.0);
         assert_eq!(r.clamp_count, 4);
         assert_eq!(r.safety_gr_db, 0.5, "max since reset");
+        assert_eq!(r.safety_now_db, 0.5, "max since the last read");
+        assert_eq!(gui.read_meters().safety_now_db, 0.0, "cleared by the read");
         audio.reset_meters();
         let r = gui.read_meters();
         assert!(r.true_peak_db.is_nan());

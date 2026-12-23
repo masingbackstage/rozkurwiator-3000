@@ -27,8 +27,9 @@
 //! above it, so the harder Push goes, the more both work. Only the threshold moves; the
 //! clipper stays scale-invariant (its ride budget and trim follow `T·10^(o/20)`). The offset
 //! is smoothed like Push (20 ms one-pole on the linear factor) and, while it moves, the
-//! clipper runs in [`CLIP_STEP`]-sample pieces with the current value, so turning Push or
-//! BALANCE (or a Learn result) moves the threshold without a step.
+//! clipper runs in [`CLIP_STEP`]-sample pieces with the current value; inside each piece the
+//! clipper ramps its thresholds linearly from the previous value per oversampled sample, so
+//! turning Push or BALANCE (or a Learn result) moves the threshold without a step.
 //!
 //! The clipper has two modes ([`ClipMode`]): the detail clipper, and the experimental
 //! transparent clip (#27, [`crate::clipper::transparent`]), a gain ride applied to the detail
@@ -56,13 +57,20 @@
 //!   ceiling (in true peak with TRUE PEAK on). With the limiter bypassed it does the limiter's
 //!   job, with 0.25 ms of lookahead and a fixed 20 ms release, so it is a safety net, not a
 //!   sound. With TRUE PEAK on it then keeps 0.1 dB of headroom
-//!   ([`crate::limiter::TP_SAFETY_ALONE_MARGIN_DB`]) instead of 0.005 dB, from the block the
-//!   limiter is switched off until it has faded fully back in.
+//!   ([`crate::limiter::TP_SAFETY_ALONE_MARGIN_DB`]) instead of 0.005 dB: the margin glides
+//!   there over [`crate::limiter::MARGIN_GLIDE_MS`] once the limiter is switched off, and back
+//!   once it has faded fully back in. That holds the ceiling as BS.1770 measures true peak; a
+//!   finer reference (16x, 64 taps per phase) reads up to +0.06 dB over on saturated white
+//!   noise pushed 24 dB, the gain moving faster than its interpolation filter is long.
 //! - **BALANCE** applies only while the clipper and the limiter both run
 //!   ([`applied_clip_offset_db`]). Otherwise the one left takes the whole job: a clipper
-//!   alone clips at HARD LIMIT's target (its threshold 0.1 dB under it, so its trim's target
-//!   is HARD LIMIT's: [`crate::params::clip_alone_offset_db`], -0.2 dB with TRUE PEAK on and
-//!   -0.1 dB off), a limiter alone limits with no clipper in front.
+//!   alone clips just under HARD LIMIT's target: its trim leaves 0.2 dB of overshoot alone
+//!   instead of 0.1 dB, and its threshold sits that far under the target
+//!   ([`crate::params::clip_alone_offset_db`]: -0.3 dB with TRUE PEAK on, -0.2 dB off). A
+//!   limiter alone limits with no clipper in front. A bypassed clipper keeps the threshold it
+//!   would run with, so switching it changes nothing but its own fade. When the limiter is
+//!   switched, the threshold glides like a BALANCE move (see above); switched off, the limiter
+//!   keeps working until the threshold has come down, then fades out.
 //! - **DELTA SOLO** of a bypassed module is silent: the module changes nothing. ALL plays
 //!   what the modules still running do; HARD LIMIT is never in delta (as before, #8).
 //! - **COMPARE** compares the output as it is, bypassed modules and HARD LIMIT included: the
@@ -138,9 +146,11 @@
 
 use crate::attack::AttackRide;
 use crate::clipper::transparent::TransparentClip;
-use crate::clipper::{ClipperParams, DetailClipper, ShapeTables};
+use crate::clipper::{
+    CLIP_ALONE_TRIM_HEADROOM_DB, ClipperParams, DetailClipper, ShapeTables, TRIM_HEADROOM_DB,
+};
 use crate::dither::Dither;
-use crate::limiter::{Limiter, LimiterParams};
+use crate::limiter::{self, Limiter, LimiterParams};
 use crate::loudness::LoudnessMeter;
 use crate::matching::LoudnessMatch;
 use crate::params::{
@@ -162,6 +172,9 @@ pub const GAIN_SMOOTH_MS: f32 = 20.0;
 
 /// While the clipper offset glides, the clipper runs in pieces of this many samples.
 pub const CLIP_STEP: usize = 32;
+/// The limiter switched off with the clipper on starts fading out once the clipper's threshold
+/// is within this much of where it clips alone, dB (#61).
+const HANDOVER_DB: f32 = 0.01;
 
 /// Crossfade between routes (wet, dry, delta), ms.
 pub const ROUTE_FADE_MS: f32 = 10.0;
@@ -204,6 +217,14 @@ pub struct Engine {
     out_trim: Smoother,
     /// Clipper threshold above the internal ceiling, linear (≥ 1).
     clip_offset: Smoother,
+    /// First of the two one-poles `clip_offset` glides through: the threshold starts and ends
+    /// its glides without a kink, which a clipped signal would hear as a click (#61).
+    clip_offset_in: Smoother,
+    /// How far the limiter-off settings are in, 0..1 (#61): the trim's wider headroom
+    /// follows it per piece, HARD LIMIT's wider true-peak margin glides alongside. 1 whenever
+    /// the limiter is not fully on.
+    alone: Ramp,
+    alone_target: f32,
     /// Clipper settings with the threshold at the internal ceiling.
     clip_params: ClipperParams,
     /// Fresh after `prepare`/`reset`: the first parameters apply without smoothing.
@@ -510,7 +531,10 @@ impl Engine {
             push: Smoother::new(GAIN_SMOOTH_MS, sample_rate),
             ceiling: Smoother::new(GAIN_SMOOTH_MS, sample_rate),
             out_trim: Smoother::new(GAIN_SMOOTH_MS, sample_rate),
-            clip_offset: Smoother::new(GAIN_SMOOTH_MS, sample_rate),
+            clip_offset: Smoother::new(0.5 * GAIN_SMOOTH_MS, sample_rate),
+            clip_offset_in: Smoother::new(0.5 * GAIN_SMOOTH_MS, sample_rate),
+            alone: Ramp::new(limiter::MARGIN_GLIDE_MS, sample_rate),
+            alone_target: 0.0,
             clip_params: ClipperParams {
                 ceiling_db: 0.0,
                 ..ClipperParams::default()
@@ -729,9 +753,14 @@ impl Engine {
             .saturating_add(safety_hits.min(u64::from(u32::MAX)) as u32);
         meter.in_loudness = self.in_meters.readings();
         meter.out_loudness = self.out_meters.readings();
-        // Negative only for a clipper without the limiter (#61); no −0.0000 from rounding.
+        // Negative only for a clipper without the limiter (#61); no −0.0000 from rounding. A
+        // bypassed clipper has no threshold to show.
         let offset = lin_to_db(self.clip_offset.value);
-        meter.clip_offset_db = if offset.abs() < 1e-4 { 0.0 } else { offset };
+        meter.clip_offset_db = if offset.abs() < 1e-4 || !params.clip_on {
+            0.0
+        } else {
+            offset
+        };
         meter.comparing = self.compare != Compare::Off;
         self.meter = meter;
     }
@@ -745,15 +774,23 @@ impl Engine {
         self.push.target = db_to_lin(push_db);
         self.ceiling.target = ceiling;
         self.out_trim.target = db_to_lin(finite(p.out_trim_db, 0.0).clamp(-48.0, 0.0));
-        // BALANCE only while the clipper and the limiter both run (#61).
+        // BALANCE only while the clipper and the limiter both run (#61). A bypassed clipper keeps
+        // the threshold it would run with, so switching it moves nothing but its own fade.
         let balance = finite(p.balance, 100.0);
-        let offset = applied_clip_offset_db(push_db, balance, p.clip_on, p.lim_on, p.true_peak);
-        self.clip_offset.target = db_to_lin(offset);
+        let offset = applied_clip_offset_db(push_db, balance, true, p.lim_on, p.true_peak);
+        self.clip_offset_in.target = db_to_lin(offset);
+        // The limiter-off settings come in before the limiter lets go, and leave once it is
+        // fully back (#61).
+        let fully_on = self.limiter.is_fully_on() || (self.fresh && p.lim_on);
+        self.alone_target = if p.lim_on && fully_on { 0.0 } else { 1.0 };
         if self.fresh {
             self.push.snap();
             self.ceiling.snap();
             self.out_trim.snap();
+            self.clip_offset_in.snap();
+            self.clip_offset.target = self.clip_offset_in.target;
             self.clip_offset.snap();
+            self.alone.snap(self.alone_target);
         }
 
         let factor = self.effective_oversampling(p);
@@ -772,6 +809,7 @@ impl Engine {
             self.transparent.weight()
         };
         let hold_ride = p.clip_on && ride > 0.0 && !self.clipper.is_settled();
+        self.clipper.set_trim_headroom_db(self.trim_headroom_db());
         self.clip_params = ClipperParams {
             ceiling_db: lin_to_db(self.clip_offset.value),
             on: p.clip_on && (!transparent || ride < 1.0),
@@ -790,18 +828,29 @@ impl Engine {
             .min(self.ceiling.value)
             .min(self.last_aligned_ceiling);
         let margin = Dither::peak_error(p.dither, self.sample_rate) / lowest.max(1e-3);
+        // HARD LIMIT keeps a wider true-peak margin while it is the only limiter (#61).
+        self.safety
+            .set_tp_safety_margin_db(if self.alone_target == 1.0 {
+                limiter::TP_SAFETY_ALONE_MARGIN_DB
+            } else {
+                limiter::TP_SAFETY_MARGIN_DB
+            });
+        // The limiter switched off: it keeps working until the limiter-off settings are in and,
+        // with the clipper on, the clipper's threshold has glided down to where it clips alone,
+        // so HARD LIMIT never has to catch the glide (#61).
+        let gliding = p.clip_on
+            && self.clip_offset.value > self.clip_offset_in.target * db_to_lin(HANDOVER_DB);
+        let handing_over = !p.lim_on
+            && !self.fresh
+            && (self.alone.value < 1.0 || !self.safety.margin_settled() || gliding);
         let lim = LimiterParams {
+            enabled: p.lim_on || handing_over,
             ceiling_db: 0.0,
             dither_margin: margin,
             ..LimiterParams::from_engine(p, self.sample_rate)
         };
         self.limiter.set_params(&lim);
-        // HARD LIMIT keeps a wider true-peak margin while it is the only limiter: from the
-        // block the limiter is switched off until it has faded fully back in (#61).
-        self.safety.set_params(&LimiterParams {
-            enabled: self.limiter.is_fully_on(),
-            ..lim
-        });
+        self.safety.set_params(&lim);
         self.dither.set_mode(p.dither);
 
         // COMPARE: freeze the match gain when a comparison starts.
@@ -824,6 +873,12 @@ impl Engine {
         }
     }
 
+    /// The clipper trim's headroom: [`TRIM_HEADROOM_DB`] with the limiter, gliding to
+    /// [`CLIP_ALONE_TRIM_HEADROOM_DB`] without it (#61).
+    fn trim_headroom_db(&self) -> f32 {
+        TRIM_HEADROOM_DB + (CLIP_ALONE_TRIM_HEADROOM_DB - TRIM_HEADROOM_DB) * self.alone.value
+    }
+
     /// Runs the clipper with its threshold at the (smoothed) offset above the ceiling: in one
     /// go when the offset is steady, in [`CLIP_STEP`] pieces while it glides. ATTACK rides the
     /// gain in front of it, also in pieces: its ride and the clipping are not deepest at the
@@ -832,18 +887,26 @@ impl Engine {
         let mut start = 0;
         let n = left.len();
         while start < n {
-            let steady = self.clip_offset.value == self.clip_offset.target;
+            let steady = self.clip_offset.value == self.clip_offset_in.target
+                && self.clip_offset_in.value == self.clip_offset_in.target
+                && self.alone.value == self.alone_target;
             let end = if steady && self.attack.is_idle() {
                 n
             } else {
                 (start + CLIP_STEP).min(n)
             };
             for _ in start..end {
+                self.clip_offset.target = self.clip_offset_in.next();
                 self.clip_offset.next();
+                self.alone.next(self.alone_target);
             }
             let ceiling_db = lin_to_db(self.clip_offset.value);
-            if ceiling_db != self.clip_params.ceiling_db {
+            let headroom_db = self.trim_headroom_db();
+            if ceiling_db != self.clip_params.ceiling_db
+                || headroom_db != self.clipper.trim_headroom_db()
+            {
                 self.clip_params.ceiling_db = ceiling_db;
+                self.clipper.set_trim_headroom_db(headroom_db);
                 self.clipper.set_params(&self.clip_params);
             }
             let (l, r) = (&mut left[start..end], &mut right[start..end]);
@@ -1682,6 +1745,86 @@ mod tests {
                 jump > 4.0 * limit,
                 "module {module}: renders differ by {jump}"
             );
+        }
+    }
+
+    /// Power above 8 kHz of `y` in 1024-sample Hann frames every 256 samples, dBFS.
+    fn hf_frames_db(y: &[f32], fs: f32) -> Vec<f32> {
+        use rustfft::FftPlanner;
+        use rustfft::num_complex::Complex;
+        const N: usize = 1024;
+        let w: Vec<f32> = (0..N)
+            .map(|i| 0.5 - 0.5 * (std::f32::consts::TAU * i as f32 / N as f32).cos())
+            .collect();
+        let norm = 2.0 / w.iter().map(|v| v * v).sum::<f32>();
+        let fft = FftPlanner::new().plan_fft_forward(N);
+        let k0 = (8000.0 / fs * N as f32) as usize;
+        y.windows(N)
+            .step_by(256)
+            .map(|frame| {
+                let mut buf: Vec<Complex<f32>> = frame
+                    .iter()
+                    .zip(&w)
+                    .map(|(&v, &w)| Complex::new(v * w, 0.0))
+                    .collect();
+                fft.process(&mut buf);
+                let p: f32 = buf[k0..N / 2].iter().map(|c| c.norm_sqr()).sum();
+                10.0 * (p * norm).max(1e-30).log10()
+            })
+            .collect()
+    }
+
+    /// Toggling a bypass adds no burst of high-frequency noise (#61): 50 Hz + 1 kHz at Push
+    /// +9 dB, 8x, each module switched off and on. The energy above 8 kHz in the 250 ms after
+    /// the switch stays within 3 dB of the steady level on either side (about -104 dBFS). When
+    /// the limiter's switch moved the clipper's threshold in steps (one per 32 samples) it rose
+    /// to -55 dBFS, and the clipper's switch to -64 dBFS.
+    #[test]
+    fn bypass_toggles_add_no_hf_burst() {
+        let fs = 48_000.0;
+        let n = 48_000;
+        let switch = 19_200;
+        let x: Vec<f32> = (0..n)
+            .map(|i| {
+                // In f64: an f32 phase would add noise at -65 dBFS above 8 kHz.
+                let t = std::f64::consts::TAU * i as f64 / f64::from(fs);
+                (0.3 * (50.0 * t).sin() + 0.1 * (1000.0 * t).sin()) as f32
+            })
+            .collect();
+        for module in 0..3 {
+            for turn_on in [false, true] {
+                let with = |on: bool| {
+                    let mut p = EngineParams {
+                        push_db: 9.0,
+                        oversampling: crate::params::Oversampling::X8,
+                        ..EngineParams::default()
+                    };
+                    match module {
+                        0 => p.sat_on = on,
+                        1 => p.clip_on = on,
+                        _ => p.lim_on = on,
+                    }
+                    p
+                };
+                let mut e = Engine::new();
+                let (mut l, mut r) = (x.clone(), x.clone());
+                for (k, (cl, cr)) in l.chunks_mut(256).zip(r.chunks_mut(256)).enumerate() {
+                    e.process(cl, cr, &with((k * 256 < switch) != turn_on));
+                }
+                let at = (switch + e.latency_samples() as usize) / 256;
+                let hf = hf_frames_db(&l, fs);
+                let max = |r: std::ops::Range<usize>| {
+                    hf[r].iter().fold(f32::NEG_INFINITY, |m, &v| m.max(v))
+                };
+                let before = max(at - 48..at - 8);
+                let around = max(at - 4..at + 47);
+                let after = max(at + 56..hf.len());
+                assert!(
+                    around <= before.max(after) + 3.0,
+                    "module {module} on {turn_on}: {around:.1} dBFS at the switch, steady \
+                     {before:.1} / {after:.1}"
+                );
+            }
         }
     }
 

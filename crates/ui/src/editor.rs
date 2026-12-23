@@ -45,6 +45,9 @@ const HINT_LEARN_OFF: Hint = (
 );
 /// How long a Learn result stays in the hint line, seconds.
 const LEARN_NOTE_SECONDS: f64 = 8.0;
+/// HARD LIMIT gain reduction above which its tag lights, dB. With the limiter on it stays
+/// under a few thousandths of a dB.
+const HARD_LIMIT_LIT_DB: f32 = 0.01;
 const HINT_AB: Hint = ("A/B", "Two settings slots for comparison.");
 const HINT_COPY: Hint = ("COPY", "Copies the current slot to the other one.");
 const HINT_PRESET: Hint = ("PRESET", "Factory and user presets.");
@@ -301,6 +304,8 @@ struct MeterDisplay {
     out_hold: f32,
     clip: f32,
     lim: f32,
+    /// HARD LIMIT gain reduction, dB, decaying like `clip` and `lim`.
+    safety: f32,
     readout: MeterReadout,
 }
 
@@ -313,6 +318,7 @@ impl Default for MeterDisplay {
             out_hold: -120.0,
             clip: 0.0,
             lim: 0.0,
+            safety: 0.0,
             readout: MeterReadout::default(),
         }
     }
@@ -329,6 +335,7 @@ impl MeterDisplay {
         let decay = 0.9_f32.powf(chunks);
         self.clip = r.clip_gr_db.max(0.0).max(self.clip * decay);
         self.lim = r.lim_gr_db.max(0.0).max(self.lim * decay);
+        self.safety = r.safety_now_db.max(0.0).max(self.safety * decay);
         self.readout = r;
     }
 }
@@ -1279,17 +1286,24 @@ impl EditorUi {
             self.hint = Some(("CLIP THRESHOLD".to_owned(), text));
         }
 
-        // HARD LIMIT (#61): the TP safety stage, always on, whatever is switched off.
+        // HARD LIMIT (#61): the TP safety stage, always on, whatever is switched off. Lit
+        // while it reduces gain.
         let (hx, hy, hw, hh) = (20.0, 440.0, 100.0, 14.0);
-        draw.boxed(hx, hy, hw, hh, 2.0, theme::EDGE, theme::LIM);
-        draw.text_centered(70.0, hy + 3.0, "HARD LIMIT", 8.0, theme::BTN_ON_TEXT);
+        let working = self.meters.safety > HARD_LIMIT_LIT_DB;
+        let (fill, text) = if working {
+            (theme::LIM, theme::BTN_ON_TEXT)
+        } else {
+            (theme::BTN, theme::LIM)
+        };
+        draw.boxed(hx, hy, hw, hh, 2.0, theme::EDGE, fill);
+        draw.text_centered(70.0, hy + 3.0, "HARD LIMIT", 8.0, text);
         let r = self.interact(ui, draw, "hard-limit", (hx, hy, hw, hh), Sense::hover());
         if r.hovered() {
             self.hint = Some((
                 "HARD LIMIT".to_owned(),
                 format!(
-                    "Always on: whatever is off and however hard PUSH goes, the output stays under the CEILING. A safety net, not a sound. Since RESET: {:.1} dB max.",
-                    self.meters.readout.safety_gr_db
+                    "Always on: whatever is off and however hard PUSH goes, the output stays under the CEILING. A safety net, not a sound; lit while it holds the level down. Now: {:.1} dB. Since RESET: {:.1} dB max.",
+                    self.meters.safety, self.meters.readout.safety_gr_db
                 ),
             ));
         }

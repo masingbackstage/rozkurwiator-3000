@@ -386,21 +386,20 @@ pub struct EngineParams {
 }
 
 /// Where the clipper's threshold sits while it runs without the limiter (#61), dB re the
-/// ceiling: [`TRIM_HEADROOM_DB`](crate::clipper::TRIM_HEADROOM_DB) under HARD LIMIT's target,
-/// which with `true_peak` is a further
+/// ceiling: [`CLIP_ALONE_TRIM_HEADROOM_DB`](crate::clipper::CLIP_ALONE_TRIM_HEADROOM_DB)
+/// under HARD LIMIT's target, which with `true_peak` is a further
 /// [`TP_SAFETY_ALONE_MARGIN_DB`](crate::limiter::TP_SAFETY_ALONE_MARGIN_DB) under the ceiling
-/// (-0.2 dB; -0.1 dB without). The trim leaves overshoot up to that headroom to the limiter
-/// (#56); with the limiter bypassed its target is then HARD LIMIT's, which has only
-/// inter-sample peaks left to catch. Higher, HARD LIMIT would ride the hard clip's
-/// cycle-to-cycle overshoot and add inharmonic lines (-78 dB on a bass tone,
-/// `tests/chain_aliasing.rs`).
+/// (-0.3 dB; -0.2 dB without). The trim leaves overshoot up to that headroom alone, so its
+/// target is HARD LIMIT's, which has only inter-sample peaks left to catch. Higher, HARD LIMIT
+/// would ride the hard clip's cycle-to-cycle overshoot and add inharmonic lines (-78 dB on a
+/// bass tone, `tests/chain_aliasing.rs`).
 pub fn clip_alone_offset_db(true_peak: bool) -> f32 {
     let target = if true_peak {
         crate::limiter::TP_SAFETY_ALONE_MARGIN_DB
     } else {
         0.0
     };
-    -(crate::clipper::TRIM_HEADROOM_DB + target)
+    -(crate::clipper::CLIP_ALONE_TRIM_HEADROOM_DB + target)
 }
 
 /// The clipper's threshold above the ceiling that the engine applies, dB (#61). BALANCE shares
@@ -602,8 +601,8 @@ mod tests {
             }
         }
         assert!(p.true_peak);
-        assert!((clip_alone_offset_db(true) + 0.2).abs() < 1e-6);
-        assert!((clip_alone_offset_db(false) + 0.1).abs() < 1e-6);
+        assert!((clip_alone_offset_db(true) + 0.3).abs() < 1e-6);
+        assert!((clip_alone_offset_db(false) + 0.2).abs() < 1e-6);
         // Saturation has nothing to do with it.
         let q = EngineParams { sat_on: false, ..p };
         assert_eq!(q.applied_clip_offset_db(), p.applied_clip_offset_db());
