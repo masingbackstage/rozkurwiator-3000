@@ -350,10 +350,10 @@ fn transparency_below_the_ceiling() {
     }
 }
 
-/// The idle chain is a pure delay: with saturation off and the hardest knee (SHAPE 100%,
-/// exactly linear up to 4.3 dB under the clip threshold), a signal well under the ceiling
-/// comes out bit-identical at every oversampling factor and with every stage switched on. (At
-/// softer SHAPE the knee is never exactly linear: see `transparency_below_the_ceiling`.)
+/// The idle chain is a pure delay: with saturation off and a hard-knee clipper (SHAPE 100%),
+/// a signal under the ceiling comes out bit-identical at every oversampling factor and with
+/// every stage switched on. (At SHAPE < 100% the soft knee is never exactly linear: see
+/// `transparency_below_the_ceiling`.)
 #[test]
 fn idle_chain_is_a_pure_delay() {
     let sr = 48_000u32;

@@ -221,7 +221,7 @@ static SPECS: [ParamSpec; PARAM_COUNT] = [
         kind: float(0.0, 100.0, "%", 0, false, false),
         default: 75.0,
         color: theme::CLIP,
-        hint: "Clipper curve, from the smoothest curve (0%) to the hardest knee (100%). 100% is just short of a hard clip, which would add a noise floor with oversampling.",
+        hint: "Clipper curve, from the smoothest curve (0%) to a hard clip (100%).",
     },
     ParamSpec {
         key: "clip_detail",

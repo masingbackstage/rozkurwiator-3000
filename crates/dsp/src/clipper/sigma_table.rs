@@ -4,10 +4,8 @@
 //! (`uv run tools/clipper/shape_sigma.py`) instead.
 //!
 //! Entry `i` is σ for SHAPE = i %. SHAPE moves the knee (the level where the gain first
-//! drops 0.1 dB) linearly from -13.4 dB re threshold at 0% towards +0.1 dB (σ = 0,
-//! the hard clip) up to 97%, then on to -0.17 dB at 100%: SHAPE 100% is the hardest knee,
-//! not a hard clip, because oversampling turns a hard clip's corner into a noise floor
-//! (#56). See the script for details.
+//! drops 0.1 dB) linearly from -13.4 dB re threshold at 0% to +0.1 dB at 100%
+//! (σ = 0, the hard clip).
 //!
 //! | SHAPE | σ | knee |
 //! |---|---|---|
@@ -16,10 +14,8 @@
 //! | 50% | 0.3179 | -6.65 dB |
 //! | 75% | 0.2219 | -3.28 dB |
 //! | 90% | 0.1287 | -1.25 dB |
-//! | 97% | 0.0615 | -0.31 dB |
-//! | 98% | 0.0574 | -0.26 dB |
-//! | 99% | 0.0531 | -0.22 dB |
-//! | 100% | 0.0486 | -0.17 dB |
+//! | 99% | 0.0334 | -0.04 dB |
+//! | 100% | 0.0000 | +0.10 dB |
 
 /// σ for SHAPE = 0, 1, ..., 100 %.
 pub const SIGMA_BY_SHAPE: [f64; 101] = [
@@ -121,7 +117,7 @@ pub const SIGMA_BY_SHAPE: [f64; 101] = [
     0.08377489268430931,
     0.07310251834090724,
     0.061517834277325,
-    0.05739330223545049,
-    0.053102958795116464,
     0.04861522791005444,
+    0.03337587242446955,
+    0.0,
 ];
