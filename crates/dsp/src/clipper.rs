@@ -13,7 +13,7 @@
 //! c±   = clamp(min(T − 1.06·env±, c±_sym), T/4, T)                          │
 //! e    = c·g(b / c)     (g = f − identity: the clip's residual, ADAA1)      ┘
 //!        (at 1x ride and e sample by sample, without ADAA: a memoryless clipper)
-//! y1   = x_aligned + ↓e − DC(↓e)  ─►  trim  ─►  out
+//! y1   = x_aligned + ↓e − DC(↓e)  ─►  trim (sample peaks at 1x)  ─►  out
 //! ```
 //!
 //! Quiet highs `H` ride over the clipper inside a budget `r`; the body `b` is clipped at a
@@ -21,15 +21,24 @@
 //! the body is not clipped the output is exactly the delayed input. DETAIL 0% (`r = 0`) is an
 //! ordinary clipper.
 //!
-//! - At 1x (the effective factor: OS 1x in real time, or 2x at 88.2/96 kHz) nothing is
-//!   anti-aliased (#57): the ride is `r·tanh(H/r)` and the clip error `c·g(b/c)` of the same
-//!   sample, so DETAIL 0% is exactly a plain memoryless clipper (`y = c·f(x/c)`, to `f32`
-//!   rounding) and a one-sample impulse leaves as one sample. With DETAIL the ride still
-//!   lowers the threshold around the impulse's low band; a soft SHAPE bends a little there
-//!   too, so SHAPE 0% at DETAIL 100% reads −3.4 to +0.2 dB for an impulse 24 dB over the
-//!   threshold (the hard clip and SHAPE 75% stay flat). Latency, alignment (both evaluate at
-//!   the sample the averaged ADAA1 is centred on) and the oversampling switch are the same
-//!   as at the other factors. Until alpha.4, 1x ran the averaged ADAA1 below, which turned a
+//! - At 1x nothing in the clipper is anti-aliased (#57). That is the effective factor,
+//!   which counts from 48 kHz: OS 1x, and also OS 2x at 88.2/96 kHz and OS 2x and 4x at
+//!   176.4/192 kHz. The ride is `r·tanh(H/r)` and the clip error `c·g(b/c)` of the same
+//!   sample, and the trim reads sample peaks only, which a memoryless clip never puts over
+//!   its target, so it passes the signal unchanged (true peak is left to the limiter and
+//!   HARD LIMIT; a plain clip reads +1 to +6 dB between samples). DETAIL 0% with SYMMETRY 0%
+//!   is then exactly a plain memoryless clipper (`y = c·f(x/c)`, to `f32` rounding; with
+//!   SYMMETRY the error's DC is removed, which moves the output off the curve by that DC)
+//!   and a one-sample impulse leaves as one sample. With DETAIL the ride lowers the
+//!   threshold around the impulse, and the impulse's low band (the split's pre- and
+//!   post-ringing, about `0.2·level` next to it) rides the neighbours; a soft SHAPE already
+//!   bends there, so it clips them a little. That is the limit: SHAPE ≤ 50% with DETAIL ≥ 50%
+//!   at high levels (SHAPE 0% DETAIL 100%: 0.46 dB of spread at +12 dB, 1.7 dB at +18 dB,
+//!   −3.4 to +0.2 dB at +24 dB; SHAPE 50% DETAIL 100% 0.6 dB at +24 dB). The hard clip and
+//!   every DETAIL 0% stay at one sample; SHAPE 75% within 0.05 dB (`linear_analysis.rs`).
+//!   Latency, alignment (both evaluate at the sample the averaged ADAA1 is centred on) and
+//!   the oversampling switch are the same as at the other factors. Saturation keeps its
+//!   ADAA1 at 1x. Until alpha.4, 1x ran the averaged ADAA1 below, which turned a
 //!   needle of 4.07 into −0.58 / 2.91 / −0.58; the trim then spread a correction over 49
 //!   samples and DETAIL's averaged ride deepened it near 1.2 kHz (the tester's setting:
 //!   −1.9 dB lows, −16 to −20 dB at 1.2 kHz, +2.8 dB at 20 kHz).
@@ -40,7 +49,9 @@
 //!   20 kHz at +12 dB). Only a sample 8 dB above everything within ±1 ms counts, so tones,
 //!   sweeps, noise and drums never reach it (`g = 1` exactly), only clicks do. It looks
 //!   ahead inside the split's delay. It runs at 2x and above; at 1x the memoryless clip
-//!   does not need it, and its gain fades in or out along a switch to or from 1x.
+//!   does not need it. Along a switch between 1x and a higher factor it runs for the whole
+//!   switch, and a switch up from 1x waits until the needles it did not ride have left the
+//!   clipper before the new path's error comes in (see `NeedleUse`).
 //! - The split ([`split`]) runs at base rate. `xd` and `H` are upsampled by two
 //!   [`Oversampler`]s; the ride, envelope and clip run at the oversampled rate, and only the
 //!   clip's error `e` is decimated (residual form), so clean audio is only delayed.
@@ -77,15 +88,18 @@
 //! decimation filter differently each time), and a correction that followed it turned that
 //! jitter into inharmonic lines up to -60 dB re full scale on a bass tone at Push +20 dB. The
 //! limiter takes a steady gain instead. Sample peaks never exceed the target; the 4x true
-//! peak stays close to it (white noise just over the threshold reads up to 0.1 dB above at
-//! 1x; the limiter takes that).
+//! peak stays close to it at 2x and above. At 1x the trim reads sample peaks only
+//! ([`trim::Reading`]), which makes it an exact no-op after the memoryless clip; along a
+//! switch between 1x and a higher factor the two readings are blended with the crossfade.
 //!
 //! # Oversampling switch
 //!
 //! Each channel has two oversampled paths. One runs; a change of the factor restarts the
 //! other one at the new factor and runs both until the new one's start-up transient is over,
 //! then crossfades their errors. Split, dry delay and trim are shared and never stop, so the
-//! signal stays clipped and the limiter does not see the switch (#42).
+//! signal stays clipped and the limiter does not see the switch (#42). A switch up from 1x
+//! waits [`DetailClipper`]'s dry delay longer (about 4 ms) before the crossfade, for the
+//! needle stage.
 //!
 //! # Latency
 //!
@@ -104,7 +118,7 @@ pub mod trim;
 
 pub use ride::RideTable;
 pub use shape::{ShapeTables, sigma_for_shape};
-pub use trim::Trim;
+pub use trim::{Reading, Trim};
 
 use crate::oversampling::{MAX_FACTOR_LOG2, Oversampler, RateFamily, latency_samples};
 use crate::params::{ClipMode, EngineParams};
@@ -243,6 +257,12 @@ impl Derived {
     fn thresholds_differ(&self, other: &Derived) -> bool {
         self.t != other.t || self.cp_sym != other.cp_sym || self.cn_sym != other.cn_sym
     }
+}
+
+/// Weight of the trim's true-peak reading at the effective `factor`: 0 after the memoryless
+/// 1x clip (sample peaks only, so the trim is an exact no-op there), else 1.
+fn trim_tp_weight(factor: u32) -> f32 {
+    if factor > 1 { 1.0 } else { 0.0 }
 }
 
 /// Threshold of one polarity at ceiling `t`: `clamp(min(t − ENV_MARGIN·env, c_sym), t/4, t)`.
@@ -446,14 +466,21 @@ struct Fade<'a> {
     cur_slot: usize,
 }
 
-/// How much of the needle stage's gain applies in a block: none at 1x, all of it at 2x and
-/// above, and a ramp along the crossfade of an oversampling switch between the two.
-#[derive(Debug, Clone, Copy)]
-enum NeedleUse<'a> {
+/// Whether the needle stage's gain applies in a block: not at 1x, at 2x and above, and for
+/// the whole of a switch between 1x and a higher factor.
+///
+/// There is no ramp along that switch on purpose. A gain ramp `1 − w·(1 − g)` with `w`
+/// following the crossfade (tried first) lags the crossfade: the gain applies at the input,
+/// the crossfade to the error `dry.delay()` samples later, and at a partial `w` the
+/// oversampled path still sees most of the needle and spreads its error. Needles in the
+/// crossfade left neighbours up to 0.65·T (1x → 2x, hard clip). Its low-band correction was
+/// also only approximate (`w·LP((1 − g)·x)` in place of `LP(w·(1 − g)·x)`). With the stage
+/// fully on during the switch the needle reaches both paths at the threshold, and the 1x
+/// path reads it like 2x does (−0.7 dB at SHAPE 75%) for the 10 ms of the switch only.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NeedleUse {
     Off,
     On,
-    /// Weight per sample: the gain becomes `1 − w·(1 − g)`, the low-band correction `w·low`.
-    Ramp(&'a [f32]),
 }
 
 /// The oversampled-rate part of one channel: ride, envelope, body delay and clip.
@@ -890,13 +917,6 @@ impl Channel {
                 low.fill(0.0);
                 false
             }
-            NeedleUse::Ramp(w) => {
-                for ((g, low), &w) in gain.iter_mut().zip(low.iter_mut()).zip(w) {
-                    *g = 1.0 - w * (1.0 - *g);
-                    *low *= w;
-                }
-                true
-            }
         }
     }
 
@@ -1076,11 +1096,15 @@ pub struct DetailClipper {
     /// Samples left before a restarted oversampled path produces valid error.
     warmup: usize,
     warmup_len: usize,
-    /// Per-sample gate values and [`OsSwitch`] weights of the current chunk, and the needle
-    /// stage's weight along a switch between 1x and a higher factor.
+    /// Extra warm-up of a switch from 1x to a higher factor: the needle stage turns on when
+    /// the switch starts, and the new path's error waits until every sample the stage did not
+    /// ride has left the clipper (the dry delay, input to error).
+    needle_lead: usize,
+    /// Per-sample gate values and [`OsSwitch`] weights of the current chunk.
     weights: Vec<f32>,
     switch_mix: Vec<f32>,
-    needle_mix: Vec<f32>,
+    /// Weight of the trim's true-peak reading along a 1x ↔ higher switch, per sample.
+    trim_mix: Vec<f32>,
     /// The needle stage may run (at 2x and above; [`DetailClipper::set_needle_enabled`]).
     needle_on: bool,
     /// Tables are built by the caller ([`DetailClipper::set_external_tables`]).
@@ -1104,7 +1128,8 @@ impl DetailClipper {
             Channel::new(sample_rate, max_block, env_base),
         ];
         let trims = [Trim::new(sample_rate), Trim::new(sample_rate)];
-        let latency = channels[0].dry.delay() + trims[0].latency_samples();
+        let needle_lead = channels[0].dry.delay();
+        let latency = needle_lead + trims[0].latency_samples();
         let meter_delay = std::array::from_fn(|_| {
             let mut d = DelayLine::new();
             d.allocate(latency);
@@ -1148,7 +1173,8 @@ impl DetailClipper {
                 + 4,
             weights: vec![0.0; max_block],
             switch_mix: vec![0.0; max_block],
-            needle_mix: vec![0.0; max_block],
+            needle_lead,
+            trim_mix: vec![0.0; max_block],
             needle_on: true,
             external_tables: false,
             wanted_sigma: sigma,
@@ -1169,14 +1195,10 @@ impl DetailClipper {
         }
     }
 
-    /// Weight of the needle stage at `factor`: 0 at 1x, where the clip is memoryless and
-    /// takes a needle down to the threshold by itself, else 1.
-    fn needle_weight(&self, factor: u32) -> f32 {
-        if self.needle_on && factor > 1 {
-            1.0
-        } else {
-            0.0
-        }
+    /// Whether the needle stage runs at `factor`: not at 1x, where the clip is memoryless and
+    /// takes a needle down to the threshold by itself.
+    fn needle_runs(&self, factor: u32) -> bool {
+        self.needle_on && factor > 1
     }
 
     /// Applies the requested factor at once (while nothing is heard of the oversampled path).
@@ -1193,9 +1215,14 @@ impl DetailClipper {
     fn advance_switch(&mut self, n: usize) -> bool {
         if self.switch.is_none() && self.factor_target != self.factor {
             self.configure(1 - self.path, self.factor_target);
+            let lead = if self.factor == 1 && self.factor_target > 1 {
+                self.needle_lead
+            } else {
+                0
+            };
             self.switch = Some(OsSwitch {
                 factor: self.factor_target,
-                warmup: self.warmup_len,
+                warmup: self.warmup_len + lead,
                 mix: 0.0,
             });
         }
@@ -1507,19 +1534,24 @@ impl DetailClipper {
         let from =
             (!fresh && self.derived.thresholds_differ(&self.applied)).then_some(self.applied);
         self.applied = self.derived;
-        // The needle stage is off at 1x; a switch between 1x and a higher factor brings it in
-        // or out along the crossfade.
-        let w_now = self.needle_weight(self.factor);
-        let w_next = next.map_or(w_now, |(_, factor, _)| self.needle_weight(factor));
-        let needle = if w_next != w_now {
-            for (w, &m) in self.needle_mix[..n].iter_mut().zip(&self.switch_mix[..n]) {
-                *w = w_now + m * (w_next - w_now);
+        // The needle stage is off at 1x and on at 2x and above, and stays on for the whole of
+        // a switch between the two (see `NeedleUse`).
+        let runs = self.needle_runs(self.factor);
+        let runs = next.map_or(runs, |(_, factor, _)| runs || self.needle_runs(factor));
+        let needle = if runs { NeedleUse::On } else { NeedleUse::Off };
+        // The trim reads sample peaks after the memoryless 1x clip, which makes it an exact
+        // no-op there (true peak is the limiter's), and true peaks at 2x and above.
+        let tp_now = trim_tp_weight(self.factor);
+        let tp_next = next.map_or(tp_now, |(_, factor, _)| trim_tp_weight(factor));
+        let reading = if tp_next != tp_now {
+            for (w, &m) in self.trim_mix[..n].iter_mut().zip(&self.switch_mix[..n]) {
+                *w = tp_now + m * (tp_next - tp_now);
             }
-            NeedleUse::Ramp(&self.needle_mix[..n])
-        } else if w_now == 1.0 {
-            NeedleUse::On
+            Reading::Mix(&self.trim_mix[..n])
+        } else if tp_now == 1.0 {
+            Reading::TruePeak
         } else {
-            NeedleUse::Off
+            Reading::SamplePeak
         };
         let target = self.derived.trim_target;
         let half = 0.5 * self.derived.t as f32;
@@ -1552,7 +1584,7 @@ impl DetailClipper {
                 ch.idle(x, &self.derived, needle);
             }
             let trim_on = on && self.trim_on;
-            trim.process_block(x, target, weights, trim_on);
+            trim.process_block_reading(x, target, weights, trim_on, reading);
             // Gain reduction where the input is loud enough for it to mean something.
             let in_peak = aligned[..n].iter().fold(0.0f32, |m, a| m.max(a.abs()));
             if in_peak > half {

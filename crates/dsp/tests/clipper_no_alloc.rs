@@ -50,8 +50,9 @@ fn clipper_does_not_allocate() {
     drop(old);
 }
 
-/// The needle stage (#57) in its active path, at every factor and through a reset: impulses
-/// every 300 samples far over the threshold, in silence.
+/// The needle stage (#57) in its active path, at every factor, through a reset and through
+/// switches between 1x and higher factors: impulses every 300 samples far over the threshold,
+/// in silence.
 #[test]
 fn needles_do_not_allocate() {
     let mut c = DetailClipper::new(48_000.0, 256);
@@ -84,6 +85,16 @@ fn needles_do_not_allocate() {
                 }
             }
             c.reset();
+        }
+        // Switches between 1x and higher factors with needles in warm-up and crossfade,
+        // where the needle stage runs for the whole switch and the trim blends its readings.
+        for factor in [1, 2, 1, 8, 4, 1] {
+            c.set_oversampling(factor);
+            for _ in 0..2 {
+                left.copy_from_slice(&impulses);
+                right.copy_from_slice(&impulses);
+                c.process(&mut left, &mut right);
+            }
         }
     });
     assert_eq!(violation_count(), 0, "allocation with needles");

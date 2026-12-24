@@ -12,7 +12,8 @@
 //! The stage runs at 2x and above only. At 1x the clip is memoryless (no ADAA, nothing to
 //! anti-alias): it maps a needle to a scaled impulse by itself, and the stage would only
 //! turn it down further (−0.7 dB at SHAPE 75%). Along an oversampling switch between 1x and
-//! a higher factor its gain is faded in or out with the crossfade.
+//! a higher factor it runs for the whole switch (a gain ramp along the crossfade lagged the
+//! crossfade by the clipper's delay and let the oversampled path spread needles).
 //!
 //! ```text
 //! p[n]   = max(x/c₊, −x/c₋, 0)                          level re the threshold

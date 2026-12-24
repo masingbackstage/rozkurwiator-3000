@@ -346,7 +346,7 @@ const HINTS = {
   truePeak:'Detects inter-sample peaks, so the output stays under the ceiling after MP3/AAC encoding.',
   hardLimit:'Always on: whatever is off and however hard PUSH goes, the output stays under the CEILING. Lit while it holds the level down.',
   power:'Switches the module on (lit) or off. HARD LIMIT still holds the ceiling.',
-  os:'Oversampling for saturation and clipper. 1x: plain clipper, no anti-aliasing. Higher means less aliasing and more CPU; latency stays the same.',
+  os:'Oversampling. 1x: plain clipper, no anti-aliasing (saturation keeps its ADAA). Factors count from 48 kHz: 2x at 88.2/96k, 2x and 4x at 176.4/192k also run as 1x. Higher: less aliasing, more CPU, same latency.',
   offline16:'Uses 16x oversampling when the host renders offline.',
   dither:'Dither for the final export. Shaped moves the noise to less audible frequencies.',
   delta:'Plays only the difference between input and output.',
