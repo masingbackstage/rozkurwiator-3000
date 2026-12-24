@@ -78,15 +78,18 @@ fn needles_do_not_allocate() {
                     c.process(&mut left, &mut right);
                     c.process(&mut left[..7], &mut right[..7]);
                 }
-                let at = 17 + c.latency_samples();
-                first.get_or_insert([left[at - 1], left[at], left[at + 1]]);
+                if factor == 2 {
+                    let at = 17 + c.latency_samples();
+                    first.get_or_insert([left[at - 1], left[at], left[at + 1]]);
+                }
             }
             c.reset();
         }
     });
     assert_eq!(violation_count(), 0, "allocation with needles");
-    // The needle left as a scaled impulse at the threshold: the stage really ran (without it,
-    // the 1x clip error spreads to the neighbours).
+    // At 2x the needle left as a scaled impulse at the threshold: the stage really ran
+    // (without it, the decimation filter spreads the clip error to the neighbours; at 1x the
+    // stage is off and the memoryless clip does the same by itself).
     let [before, at, after] = first.unwrap();
     assert!((at - 1.0).abs() < 0.01, "{at}");
     assert!(

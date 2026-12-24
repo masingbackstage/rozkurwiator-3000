@@ -5,13 +5,14 @@
 //! Per channel, with `T` the ceiling:
 //!
 //! ```text
-//! g = needle gain (isolated needles only, else 1)                           (base rate)
+//! g = needle gain (isolated needles only, else 1; 2x and above)            (base rate)
 //! L = LP(g·x, 1.2 kHz, linear phase), xd = delay(g·x), H = xd − L
 //! ride = r·tanh(H / r),  r = ρ·T,  ρ = 0.30·DETAIL                         ┐
 //! b    = xd − ride                                                          │ oversampled
 //! env± = hold + box lookahead envelope of ±ride (1 ms)                      │
 //! c±   = clamp(min(T − 1.06·env±, c±_sym), T/4, T)                          │
 //! e    = c·g(b / c)     (g = f − identity: the clip's residual, ADAA1)      ┘
+//!        (at 1x ride and e sample by sample, without ADAA: a memoryless clipper)
 //! y1   = x_aligned + ↓e − DC(↓e)  ─►  trim  ─►  out
 //! ```
 //!
@@ -20,17 +21,30 @@
 //! the body is not clipped the output is exactly the delayed input. DETAIL 0% (`r = 0`) is an
 //! ordinary clipper.
 //!
+//! - At 1x (the effective factor: OS 1x in real time, or 2x at 88.2/96 kHz) nothing is
+//!   anti-aliased (#57): the ride is `r·tanh(H/r)` and the clip error `c·g(b/c)` of the same
+//!   sample, so DETAIL 0% is exactly a plain memoryless clipper (`y = c·f(x/c)`, to `f32`
+//!   rounding) and a one-sample impulse leaves as one sample. With DETAIL the ride still
+//!   lowers the threshold around the impulse's low band; a soft SHAPE bends a little there
+//!   too, so SHAPE 0% at DETAIL 100% reads −3.4 to +0.2 dB for an impulse 24 dB over the
+//!   threshold (the hard clip and SHAPE 75% stay flat). Latency, alignment (both evaluate at
+//!   the sample the averaged ADAA1 is centred on) and the oversampling switch are the same
+//!   as at the other factors. Until alpha.4, 1x ran the averaged ADAA1 below, which turned a
+//!   needle of 4.07 into −0.58 / 2.91 / −0.58; the trim then spread a correction over 49
+//!   samples and DETAIL's averaged ride deepened it near 1.2 kHz (the tester's setting:
+//!   −1.9 dB lows, −16 to −20 dB at 1.2 kHz, +2.8 dB at 20 kHz).
 //! - The needle stage ([`needle`], #57) turns a sample that stands alone far over the
 //!   threshold (a linear analyser's impulse) down to the threshold with a 0.1 ms gain ride,
 //!   so it leaves as a scaled impulse: the anti-aliased clip below cannot take the top off a
 //!   needle one sample wide, and used to tilt the impulse response (−3 dB lows, +2 dB at
 //!   20 kHz at +12 dB). Only a sample 8 dB above everything within ±1 ms counts, so tones,
 //!   sweeps, noise and drums never reach it (`g = 1` exactly), only clicks do. It looks
-//!   ahead inside the split's delay.
+//!   ahead inside the split's delay. It runs at 2x and above; at 1x the memoryless clip
+//!   does not need it, and its gain fades in or out along a switch to or from 1x.
 //! - The split ([`split`]) runs at base rate. `xd` and `H` are upsampled by two
 //!   [`Oversampler`]s; the ride, envelope and clip run at the oversampled rate, and only the
 //!   clip's error `e` is decimated (residual form), so clean audio is only delayed.
-//! - The ride's nonlinearity runs as `q(h) = h − r·tanh(h/r)` with ADAA1
+//! - At 2x and above, the ride's nonlinearity runs as `q(h) = h − r·tanh(h/r)` with ADAA1
 //!   (`Q(h) = h²/2 − r²·ln cosh(h/r)`, from a lookup table: [`ride`]), and the clip residual
 //!   with ADAA1 on its antiderivative ([`shape`]). Plain ADAA1 delays its output by half a
 //!   sample, which in residual form leaves `½·Δx` of the signal unclipped (+1.5 dB peaks on
@@ -853,7 +867,8 @@ impl Channel {
     /// `b` is delayed by `env_os − 2`, and the clip's averaged ADAA1 one more sample, so the
     /// error lines up with the input delayed by exactly `env_os` (`ENV_MS` at base rate).
     /// The envelope (hold `env_os + 1`, box `env_os − 1`) then covers the ride at the three
-    /// body samples each error sample uses.
+    /// body samples each error sample uses. At `factor` 1 ride and clip are evaluated at the
+    /// sample the averages are centred on, so the delays stay the same.
     fn configure(&mut self, slot: usize, env_os: usize, factor: u32) {
         self.wet[slot].os.configure(env_os, factor == 1);
         self.wet[slot].reset();
@@ -1157,7 +1172,11 @@ impl DetailClipper {
     /// Weight of the needle stage at `factor`: 0 at 1x, where the clip is memoryless and
     /// takes a needle down to the threshold by itself, else 1.
     fn needle_weight(&self, factor: u32) -> f32 {
-        if self.needle_on && factor > 1 { 1.0 } else { 0.0 }
+        if self.needle_on && factor > 1 {
+            1.0
+        } else {
+            0.0
+        }
     }
 
     /// Applies the requested factor at once (while nothing is heard of the oversampled path).

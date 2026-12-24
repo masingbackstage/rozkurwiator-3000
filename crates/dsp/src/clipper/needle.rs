@@ -1,13 +1,18 @@
 //! Needle stage (#57): a very short gain ride in front of the clipper's curve that turns an
 //! isolated needle down as a whole.
 //!
-//! The clipper works in residual form with anti-aliasing (ADAA, the decimation filter): it
-//! removes only the part of the clip error that fits below Nyquist. A needle one sample wide
-//! (the impulse of a linear analyser) has a clip error just as thin, so its top cannot be
-//! taken out: at 1x the averaged ADAA1 spreads the error over three samples, at 2x–16x the
-//! decimation filter low-passes it, and the trim then pulls the leftover overshoot down with
-//! the rest. A clipped impulse read −3 dB in the lows and +2 dB at 20 kHz (+12 dB over the
-//! threshold), worse further up. A gain scales the needle as a whole: a scaled impulse.
+//! With oversampling the clipper works in residual form with anti-aliasing (ADAA, the
+//! decimation filter): it removes only the part of the clip error that fits below Nyquist. A
+//! needle one sample wide (the impulse of a linear analyser) has a clip error just as thin,
+//! so an anti-aliased clipper cannot take its top off, by design: the decimation filter
+//! low-passes the error, and the trim then pulls the leftover overshoot down with the rest. A
+//! clipped impulse read −3 dB in the lows and +2 dB at 20 kHz (+12 dB over the threshold),
+//! worse further up. A gain scales the needle as a whole: a scaled impulse.
+//!
+//! The stage runs at 2x and above only. At 1x the clip is memoryless (no ADAA, nothing to
+//! anti-alias): it maps a needle to a scaled impulse by itself, and the stage would only
+//! turn it down further (−0.7 dB at SHAPE 75%). Along an oversampling switch between 1x and
+//! a higher factor its gain is faded in or out with the crossfade.
 //!
 //! ```text
 //! p[n]   = max(x/c₊, −x/c₋, 0)                          level re the threshold
