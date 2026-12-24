@@ -15,6 +15,7 @@
   --sat:#ffb02e; --clip:#ff5a3c; --lim:#4cc3ff; --loud:#7ee07e; --delta:#ffe14d; --neutral:#d6d6d6;
 }
 *{box-sizing:border-box;border-radius:0}
+[hidden]{display:none!important}
 .plugin{position:relative;background:var(--bg);color:var(--text);border:2px solid var(--edge);
   font-family:var(--px);font-size:8px;line-height:8px;user-select:none;-webkit-user-select:none;
   -webkit-font-smoothing:none;font-smooth:never;max-width:1100px;margin:0 auto}
@@ -29,10 +30,17 @@ canvas{image-rendering:pixelated;image-rendering:crisp-edges}
 .seg{display:inline-flex}
 .seg button{margin-left:-2px}
 .seg button:first-child{margin-left:0}
-.seg button.on{--c:var(--neutral)}
+.seg button.on{background:var(--c,var(--neutral))}
 select{appearance:none;-webkit-appearance:none;background:#1f1f1f url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='6' shape-rendering='crispEdges'%3E%3Cpath d='M0 0h10v2H0zM2 2h6v2H2zM4 4h2v2H4z' fill='%23aaa'/%3E%3C/svg%3E") no-repeat right 4px center;
-  padding-right:18px;text-transform:none}
+  padding-right:18px}
 .lbl{color:var(--dim);white-space:nowrap}
+/* pixel icons, drawn in the text colour */
+.ico{display:inline-block;width:12px;height:12px;background:currentColor;
+  -webkit-mask:var(--m) no-repeat center/contain;mask:var(--m) no-repeat center/contain}
+.ico.disk{--m:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' shape-rendering='crispEdges'%3E%3Cpath d='M0 0h10l2 2v10H0zM2 2v3h7V2zM2 7v3h8V7z' fill-rule='evenodd'/%3E%3C/svg%3E")}
+.ico.pow{--m:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' shape-rendering='crispEdges'%3E%3Cpath d='M5 0h2v6H5zM2 2h2v2H2zM8 2h2v2H8zM0 4h2v5H0zM10 4h2v5h-2zM2 9h2v2H2zM8 9h2v2H8zM4 10h4v2H4z'/%3E%3C/svg%3E")}
+.ico.delta{--m:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' shape-rendering='crispEdges'%3E%3Cpath d='M5 0h2v2h1v2h1v2h1v2h1v2h1v2H0v-2h1V8h1V6h1V4h1V2h1zM5 4v2H4v2H3v2h6V8H8V6H7V4z' fill-rule='evenodd'/%3E%3C/svg%3E")}
+.icon-btn{padding:2px 3px;line-height:0}
 
 /* title bar */
 header{display:flex;align-items:center;gap:8px;flex-wrap:wrap;background:var(--strip);border-bottom:2px solid var(--edge);padding:6px 8px}
@@ -40,54 +48,65 @@ header{display:flex;align-items:center;gap:8px;flex-wrap:wrap;background:var(--s
 .logo b{color:var(--clip);font-weight:400}
 .spacer{flex:1}
 .group{display:flex;align-items:center;gap:4px}
+#preset{min-width:120px}
 
 .body{padding:8px}
-/* main row */
-.main{display:grid;grid-template-columns:120px minmax(0,1fr) 152px;gap:8px}
+/* main row: PUSH, display, loudness */
+.main{display:grid;grid-template-columns:150px minmax(0,1fr) 190px;gap:8px;height:392px}
 .panel{background:var(--panel);border:2px solid var(--edge)}
 .pad{padding:8px}
-.left{display:flex;flex-direction:column;align-items:center;gap:8px}
-.left .row{display:flex;gap:8px;justify-content:center}
+.left{display:flex;flex-direction:column;align-items:center;justify-content:center;gap:14px}
 .left .btn{width:100%}
 
 .disp{display:flex;flex-direction:column;overflow:hidden}
-.tabs{display:flex;background:var(--strip);border-bottom:2px solid var(--edge)}
-.tabs button{flex:1;font-family:var(--px);font-size:8px;line-height:8px;background:none;border:0;border-right:2px solid var(--edge);
-  color:var(--dim);padding:6px 0;cursor:pointer}
-.tabs button:last-child{border-right:0}
-.tabs button.on{background:#4a4a4a;color:#fff}
-.disp canvas{display:block;width:100%;flex:1;min-height:224px;background:var(--well)}
+.strip{display:flex;align-items:center;gap:6px;background:var(--strip);border-bottom:2px solid var(--edge);padding:3px 4px;min-height:24px}
+.strip select{padding:2px 18px 2px 6px}
+.disp canvas{display:block;width:100%;flex:1;min-height:180px;background:var(--well)}
 
 .meters{display:flex;flex-direction:column;gap:8px}
-.lufs-big{font-size:32px;line-height:32px;color:var(--loud);white-space:nowrap}
-.lufs-big.over{color:var(--clip)}
+.meters > select{width:100%}
+.lufs-big{font-size:32px;line-height:32px;color:var(--loud);white-space:nowrap;margin-top:4px}
+.lufs-big.red{color:var(--clip)}
 .lufs-big small{font-size:8px;line-height:8px;color:var(--dim);margin-left:4px}
 .kv{display:flex;justify-content:space-between;align-items:center;min-height:14px}
 .kv span:first-child{color:var(--dim)}
 .kv select{padding:1px 16px 1px 4px;border-width:1px}
-.bars{display:flex;gap:6px;flex:1;min-height:96px}
-.bar{flex:1;display:flex;flex-direction:column;align-items:center;gap:4px}
-.bar .track{position:relative;flex:1;width:12px;background:var(--well);border:2px solid var(--edge);overflow:hidden}
+.bars{display:flex;gap:6px;flex:1;min-height:96px;justify-content:space-around}
+.bar{display:flex;flex-direction:column;align-items:center;gap:4px;width:20px}
+.bar .track{position:relative;flex:1;width:16px;background:var(--well);border:2px solid var(--edge);overflow:hidden}
 .bar .fill{position:absolute;left:0;right:0;bottom:0;
   background:linear-gradient(to top,#4fbf4f 0 70%,#e6d84a 70% 88%,#ff5a3c 88%);background-size:100% var(--h,100px);background-position:bottom}
 .bar .fill.gr{top:0;bottom:auto}
 .bar .track::after{content:'';position:absolute;inset:0;background:repeating-linear-gradient(to top,transparent 0 4px,var(--well) 4px 6px)}
 .bar .hold{position:absolute;left:0;right:0;height:2px;background:#fff;z-index:1}
+.scale{display:flex;flex-direction:column;justify-content:space-between;color:var(--faint);text-align:center;padding:2px 0 14px}
 
-/* devices */
-.modules{display:grid;grid-template-columns:3fr 3fr 2fr;gap:8px;margin-top:8px}
-.mod{display:flex;flex-direction:column}
-.mod.off .knobs{opacity:.4}
-.mod-h{display:flex;align-items:center;gap:6px;background:var(--strip);border-bottom:2px solid var(--edge);padding:4px 6px}
+/* modules: SATURATION > CLIPPER > CLIP/LIM BALANCE > LIMITER */
+.modules{display:grid;grid-template-columns:330fr 330fr 120fr 276fr;gap:8px;margin-top:8px;min-height:206px}
+.mod{display:flex;flex-direction:column;min-width:0}
+.mod-h{display:flex;align-items:center;gap:6px;background:var(--strip);border-bottom:2px solid var(--edge);padding:3px 6px;min-height:22px}
 .mod-h .name{color:#e0e0e0}
-.pw{width:12px;height:12px;border:2px solid var(--edge);background:var(--c);cursor:pointer;padding:0}
-.mod.off .pw{background:#3a3a3a}
-.knobs{display:grid;gap:8px 4px;padding:8px}
-.k2{grid-template-columns:repeat(2,1fr)}
+.mod-h .seg button{padding:2px 6px}
+.pw{background:none;border:0;padding:0;cursor:pointer;color:var(--c);line-height:0}
+.mod.off .pw{color:var(--faint)}
+.mod.off .body2,.mod.off .seg,.mod.locked .body2{opacity:.4}
+.body2{flex:1;display:flex;flex-direction:column;gap:6px;padding:6px 8px;min-height:0}
+.row{display:flex;gap:6px;min-height:0}
+.curve{display:block;width:100%;height:80px;background:var(--well);border:2px solid var(--edge)}
+.knobs{display:grid;gap:4px;flex:1;align-items:center}
+.k4{grid-template-columns:repeat(4,1fr)}
 .k3{grid-template-columns:repeat(3,1fr)}
-.mod.center .knobs{flex:1;align-content:center}
-.tgl-cell{display:flex;flex-direction:column;justify-content:center;gap:4px;padding:0 2px}
+.k2{grid-template-columns:repeat(2,1fr)}
+.grbar{display:flex;flex-direction:column;align-items:center;gap:4px}
+.grbar .track{position:relative;flex:1;width:12px;background:var(--well);border:2px solid var(--edge);overflow:hidden}
+.grbar .fill{position:absolute;left:0;right:0;top:0;background:var(--c)}
+.grbar .track::after{content:'';position:absolute;inset:0;background:repeating-linear-gradient(to bottom,transparent 0 4px,var(--well) 4px 6px)}
+.tgl-cell{display:flex;flex-direction:column;justify-content:center;gap:4px}
 .tgl-cell .btn{padding:4px 2px;white-space:nowrap}
+.tag{border:2px solid var(--edge);background:#3a3a3a;color:var(--lim);text-align:center;padding:4px 2px}
+.tag.on{background:var(--lim);color:#111}
+.bal{flex:1;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:6px}
+.bal .side{display:flex;align-items:center;gap:4px}
 .dim{opacity:.4}
 
 .knob{display:flex;flex-direction:column;align-items:center;gap:4px;cursor:ns-resize;touch-action:none}
@@ -95,7 +114,12 @@ header{display:flex;align-items:center;gap:8px;flex-wrap:wrap;background:var(--s
 .knob .kl{color:var(--dim);white-space:nowrap}
 .knob .kv2{color:var(--text);white-space:nowrap}
 .knob:hover .kl{color:#fff}
-.knob.lg .kl{font-size:16px;line-height:16px;color:#e6e6e6}
+.knob.lg .kl{font-size:16px;line-height:16px;color:#e6e6e6;position:relative;z-index:2;padding:3px 6px;border:1px solid transparent}
+.knob.lg.burning .kl{background:var(--well);border-color:var(--edge)}
+.knob .kc{position:relative}
+.knob .kc canvas.knobc{position:relative;z-index:1}
+.knob .kc canvas.fire{position:absolute;left:-14px;top:-88px;width:128px;height:168px;pointer-events:none}
+.knob.red .kv2{color:var(--clip)}
 
 /* footer */
 footer{display:flex;align-items:center;gap:8px;margin-top:8px;flex-wrap:wrap}
@@ -104,11 +128,9 @@ footer{display:flex;align-items:center;gap:8px;margin-top:8px;flex-wrap:wrap}
 .grip{position:absolute;right:2px;bottom:2px;width:12px;height:12px;cursor:nwse-resize;touch-action:none;
   background:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' shape-rendering='crispEdges'%3E%3Cpath d='M10 2h2v2h-2zM6 6h2v2H6zM10 6h2v2h-2zM2 10h2v2H2zM6 10h2v2H6zM10 10h2v2h-2z' fill='%23777'/%3E%3C/svg%3E")}
 
-@media (max-width:660px){
-  .main{grid-template-columns:1fr}
-  .left{flex-direction:row;justify-content:space-around;flex-wrap:wrap}
-  .left .btn{width:auto}
-  .modules{grid-template-columns:1fr}
+@media (max-width:760px){
+  .main,.modules{grid-template-columns:1fr;height:auto}
+  .disp canvas{min-height:224px}
 }
 </style>
 </head>
@@ -123,10 +145,11 @@ footer{display:flex;align-items:center;gap:8px;margin-top:8px;flex-wrap:wrap}
       <button class="btn" id="redo" data-hint="redo">REDO</button>
     </div>
     <div class="group">
+      <span class="lbl">PRESETS</span>
       <button class="btn" id="prevPreset" data-hint="preset" aria-label="Previous preset">&lt;</button>
       <select id="preset" data-hint="preset" aria-label="Preset"></select>
       <button class="btn" id="nextPreset" data-hint="preset" aria-label="Next preset">&gt;</button>
-      <button class="btn" id="savePreset" data-hint="save">SAVE</button>
+      <button class="btn icon-btn" id="savePreset" data-hint="save" aria-label="Save"><span class="ico disk"></span></button>
     </div>
     <div class="group">
       <div class="seg" id="ab" data-hint="ab"><button class="on" data-v="A">A</button><button data-v="B">B</button></div>
@@ -137,28 +160,28 @@ footer{display:flex;align-items:center;gap:8px;margin-top:8px;flex-wrap:wrap}
   <div class="body">
   <div class="main">
     <div class="panel pad left">
-      <div class="knob lg" data-p="push"></div>
+      <div class="knob lg" data-p="push" id="k-push"></div>
       <button class="btn" id="learn" data-hint="learn" style="--c:var(--loud)">LEARN</button>
-      <div class="row">
-        <div class="knob" data-p="ceiling"></div>
-        <div class="knob" data-p="outTrim"></div>
-      </div>
     </div>
 
     <div class="panel disp">
-      <div class="tabs" id="tabs">
-        <button class="on" data-v="hist" data-hint="tabHist">HISTORY</button>
-        <button data-v="scope" data-hint="tabScope">SCOPE</button>
-        <button data-v="curve" data-hint="tabCurve">CURVE</button>
+      <div class="strip">
+        <select id="dispMode" data-hint="dispMode" aria-label="Display">
+          <option value="wave">WAVEFORM</option><option value="scope">SCOPE</option>
+        </select>
       </div>
       <canvas id="cv"></canvas>
     </div>
 
     <div class="panel pad meters">
-      <span class="lbl">SHORT-TERM</span>
-      <div class="lufs-big"><span id="lS">-</span><small>LUFS</small></div>
+      <select id="readout" data-hint="readout" aria-label="Loudness readout">
+        <option value="S">SHORT-TERM</option><option value="I">INTEGRATED</option>
+        <option value="M">MOMENTARY</option><option value="T">TARGET</option>
+      </select>
+      <div class="lufs-big" id="big"><span id="bigV">-</span><small id="bigU">LUFS</small></div>
       <div>
         <div class="kv"><span>TARGET</span><select id="target" data-hint="target" aria-label="Target loudness"></select></div>
+        <div class="kv"><span>SHORT-TERM</span><span id="lS">-</span></div>
         <div class="kv"><span>MOMENTARY</span><span id="lM">-</span></div>
         <div class="kv"><span>INTEGRATED</span><span id="lI">-</span></div>
         <div class="kv"><span>TRUE PEAK</span><span id="lTP">-</span></div>
@@ -166,9 +189,8 @@ footer{display:flex;align-items:center;gap:8px;margin-top:8px;flex-wrap:wrap}
       </div>
       <div class="bars">
         <div class="bar" data-hint="mIn"><div class="track"><div class="fill" id="bIn"></div><div class="hold" id="hIn"></div></div><span class="lbl">IN</span></div>
+        <div class="scale"><span>0</span><span>-6</span><span>-12</span><span>-18</span><span>-24</span><span>-30</span></div>
         <div class="bar" data-hint="mOut"><div class="track"><div class="fill" id="bOut"></div><div class="hold" id="hOut"></div></div><span class="lbl">OUT</span></div>
-        <div class="bar" data-hint="mClip"><div class="track"><div class="fill gr" id="bClip" style="background:var(--clip)"></div></div><span class="lbl" style="color:var(--clip)">CLP</span></div>
-        <div class="bar" data-hint="mLim"><div class="track"><div class="fill gr" id="bLim" style="background:var(--lim)"></div></div><span class="lbl" style="color:var(--lim)">LIM</span></div>
       </div>
       <button class="btn" id="resetI" data-hint="resetI">RESET</button>
     </div>
@@ -176,32 +198,64 @@ footer{display:flex;align-items:center;gap:8px;margin-top:8px;flex-wrap:wrap}
 
   <div class="modules">
     <section class="panel mod" id="m-sat" style="--c:var(--sat)">
-      <div class="mod-h"><button class="pw" data-t="satOn" data-hint="satOn" aria-label="Saturation on/off"></button><span class="name">SATURATION</span></div>
-      <div class="knobs k3">
-        <div class="knob" data-p="satAmt"></div><div class="knob" data-p="satTilt"></div><div class="knob" data-p="satChar"></div>
-        <div class="knob" data-p="satMix"></div><div class="knob" data-p="satSide" id="k-side"></div>
-        <div class="tgl-cell"><button class="btn" data-t="ms" data-hint="ms" style="--c:var(--sat)">M/S</button></div>
+      <div class="mod-h"><span class="name">SATURATION</span><span class="spacer"></span>
+        <button class="pw" data-t="satOn" data-hint="power" aria-label="Saturation on/off"><span class="ico pow"></span></button></div>
+      <div class="body2">
+        <canvas class="curve" id="c-sat" data-hint="satCurve"></canvas>
+        <div class="knobs k4">
+          <div class="knob" data-p="satAmt"></div><div class="knob" data-p="satChar"></div>
+          <div class="knob" data-p="satFreq"></div><div class="knob" data-p="satMix"></div>
+        </div>
       </div>
     </section>
 
-    <section class="panel mod center" id="m-clip" style="--c:var(--clip)">
-      <div class="mod-h"><button class="pw" data-t="clipOn" data-hint="clipOn" aria-label="Clipper on/off"></button><span class="name">DETAIL CLIPPER</span></div>
-      <div class="knobs k3">
-        <div class="knob md" data-p="clipShape"></div>
-        <div class="knob md" data-p="clipDetail"></div>
-        <div class="knob md" data-p="clipSym"></div>
+    <section class="panel mod" id="m-clip" style="--c:var(--clip)">
+      <div class="mod-h"><span class="name">CLIPPER</span><span class="spacer"></span>
+        <div class="seg" id="clipMode" data-hint="clipMode" style="--c:var(--clip)"><button data-v="0" class="on">CLIP</button><button data-v="1">TRANSPARENT</button></div>
+        <button class="pw" data-t="clipOn" data-hint="power" aria-label="Clipper on/off"><span class="ico pow"></span></button></div>
+      <div class="body2">
+        <div class="row" style="flex:1">
+          <div style="flex:1;display:flex;flex-direction:column;gap:6px;min-width:0">
+            <canvas class="curve" id="c-clip" data-hint="clipCurve"></canvas>
+            <div class="knobs k4" id="clipKnobs">
+              <div class="knob" data-p="clipShape"></div><div class="knob" data-p="clipSym"></div>
+              <div class="knob" data-p="clipDetail"></div><div class="knob" data-p="clipAttack"></div>
+            </div>
+            <div class="knobs k2" id="tcKnobs" hidden>
+              <div class="knob" data-p="clipSpeed"></div><div class="knob" data-p="clipAttack2"></div>
+            </div>
+          </div>
+          <div class="grbar" data-hint="mClip"><div class="track"><div class="fill" id="grClip"></div></div><span class="lbl" style="color:var(--clip)">GR</span></div>
+        </div>
+      </div>
+    </section>
+
+    <section class="panel mod" id="m-bal" style="--c:var(--clip)">
+      <div class="mod-h"><span class="name">CLIP/LIM</span></div>
+      <div class="bal body2">
+        <div class="side"><span style="color:var(--lim)">LIM</span><div class="knob" data-p="balance"></div><span style="color:var(--clip)">CLIP</span></div>
+        <span class="lbl" id="clipAt1">CLIP AT</span><span id="clipAt2">+0.0 dB</span>
       </div>
     </section>
 
     <section class="panel mod" id="m-lim" style="--c:var(--lim)">
-      <div class="mod-h"><button class="pw" data-t="limOn" data-hint="limOn" aria-label="Limiter on/off"></button><span class="name">LIMITER</span></div>
-      <div class="knobs k2">
-        <div class="knob" data-p="limLook"></div><div class="knob" data-p="limRel"></div>
-        <div class="knob" data-p="limLink"></div>
-        <div class="tgl-cell">
-          <button class="btn" data-t="autoRel" data-hint="autoRel" style="--c:var(--lim)">AUTO REL</button>
-          <button class="btn" data-t="truePeak" data-hint="truePeak" style="--c:var(--lim)">TRUE PEAK</button>
+      <div class="mod-h"><span class="name">LIMITER</span><span class="spacer"></span>
+        <button class="pw" data-t="limOn" data-hint="power" aria-label="Limiter on/off"><span class="ico pow"></span></button></div>
+      <div class="row" style="flex:1;padding:6px 8px">
+        <div style="flex:1;display:flex;flex-direction:column;gap:6px">
+          <div class="knobs k3 body2" style="padding:0">
+            <div class="knob" data-p="limLook"></div><div class="knob" data-p="limRel" id="k-rel"></div><div class="knob" data-p="limLink"></div>
+          </div>
+          <div class="knobs k3">
+            <div class="knob" data-p="ceiling"></div><div class="knob" data-p="outTrim"></div>
+            <div class="tgl-cell">
+              <button class="btn" data-t="autoRel" data-hint="autoRel" style="--c:var(--lim)">AUTO REL</button>
+              <button class="btn" data-t="truePeak" data-hint="truePeak" style="--c:var(--lim)">TRUE PEAK</button>
+              <div class="tag" id="hardLimit" data-hint="hardLimit">HARD LIMIT</div>
+            </div>
+          </div>
         </div>
+        <div class="grbar" data-hint="mLim"><div class="track"><div class="fill" id="grLim"></div></div><span class="lbl" style="color:var(--lim)">GR</span></div>
       </div>
     </section>
   </div>
@@ -221,8 +275,10 @@ footer{display:flex;align-items:center;gap:8px;margin-top:8px;flex-wrap:wrap}
     </div>
     <div class="spacer"></div>
     <span class="lbl" id="lat" data-hint="latency">LAT -</span>
-    <button class="btn" data-t="delta" data-hint="delta" style="--c:var(--delta)">DELTA</button>
-    <button class="btn" data-t="bypass" data-hint="bypass">MATCHED BYPASS</button>
+    <button class="btn icon-btn" data-t="delta" data-hint="delta" style="--c:var(--delta)" aria-label="Delta"><span class="ico delta"></span></button>
+    <div class="seg" id="solo" data-hint="solo"><button data-v="all" class="on">ALL</button><button data-v="sat">SAT</button><button data-v="clip">CLIP</button><button data-v="lim">LIM</button></div>
+    <span class="lbl">COMPARE</span>
+    <div class="seg" id="compare" data-hint="compare"><button data-v="off" class="on">OFF</button><button data-v="wet">WET</button><button data-v="dry">DRY</button></div>
   </footer>
   </div>
   <div class="hint" id="hint"></div>
@@ -241,50 +297,56 @@ const css = n => getComputedStyle(document.documentElement).getPropertyValue(n).
 
 /* ---------- parameters ---------- */
 const P = {
-  push:       {min:0,max:24,def:14,unit:'dB',label:'PUSH',dec:1,color:'--clip'},
+  push:       {min:0,max:24,def:0,unit:'dB',label:'PUSH',dec:1,color:'--clip',red:18},
   ceiling:    {min:-3,max:0,def:-0.1,unit:'dB',label:'CEILING',dec:1,color:'--lim'},
-  outTrim:    {min:-12,max:0,def:0,unit:'dB',label:'TRIM',dec:1,color:'--neutral'},
-  satAmt:     {min:0,max:100,def:30,unit:'%',label:'DRIVE',color:'--sat'},
-  satTilt:    {min:0,max:6,def:2,unit:'dB',label:'TILT',dec:1,color:'--sat'},
-  satChar:    {min:0,max:100,def:20,unit:'%',label:'EVEN/ODD',color:'--sat'},
+  outTrim:    {min:-12,max:0,def:0,unit:'dB',label:'OUTPUT TRIM',dec:1,color:'--neutral'},
+  balance:    {min:0,max:100,def:84,unit:'%',label:'BALANCE',color:'--clip'},
+  satAmt:     {min:0,max:100,def:30,unit:'%',label:'DRIVE',color:'--sat',red:60},
+  satChar:    {min:0,max:100,def:97,unit:'%',label:'ODD/EVEN',color:'--sat'},
+  satFreq:    {min:0,max:100,def:0,unit:'',label:'X-OVER',color:'--sat',fmt:v=>v<0.5?'OFF':Math.round(20*Math.pow(100,v/100))+' Hz'},
   satMix:     {min:0,max:100,def:100,unit:'%',label:'MIX',color:'--sat'},
-  satSide:    {min:-12,max:12,def:0,unit:'dB',label:'SIDE DRIVE',dec:1,color:'--sat',bip:true},
   clipShape:  {min:0,max:100,def:75,unit:'%',label:'SHAPE',color:'--clip'},
-  clipDetail: {min:0,max:100,def:100,unit:'%',label:'DETAIL',color:'--clip'},
   clipSym:    {min:-100,max:100,def:0,unit:'%',label:'SYMMETRY',color:'--clip',bip:true},
+  clipDetail: {min:0,max:100,def:50,unit:'%',label:'DETAIL',color:'--clip'},
+  clipAttack: {min:0,max:100,def:0,unit:'%',label:'ATTACK',color:'--clip',fmt:v=>v<0.5?'OFF':Math.round(v)+' %'},
+  clipSpeed:  {min:0,max:100,def:50,unit:'%',label:'SPEED',color:'--clip'},
   limLook:    {min:0.5,max:5,def:1.5,unit:'ms',label:'LOOKAHEAD',dec:1,color:'--lim'},
   limRel:     {min:10,max:500,def:80,unit:'ms',label:'RELEASE',log:true,color:'--lim'},
   limLink:    {min:0,max:100,def:100,unit:'%',label:'LINK',color:'--lim'},
 };
-const TOGGLES = {satOn:true, clipOn:true, limOn:true, ms:false, autoRel:true, truePeak:true, offline16:true, delta:false, bypass:false};
+P.clipAttack2 = P.clipAttack; // the same parameter, shown in the transparent clip's row
+const TOGGLES = {satOn:true, clipOn:true, limOn:true, autoRel:true, truePeak:true, offline16:true, delta:false};
 
 const HINTS = {
-  push:'Input gain into the whole chain. Saturation, clipper and limiter share the work.',
+  push:'Input gain into the whole chain. Saturation, clipper and limiter share the work. From +18 dB it burns.',
   learn:'Listens for a few seconds and sets Push to reach the target loudness.',
-  ceiling:'Maximum output level in dBTP. Also the clipper threshold. The limiter catches what Detail lets through.',
+  ceiling:'Maximum output level in dBTP. The clipper threshold sits up to 6 dB above it (BALANCE); the limiter brings the rest down.',
   outTrim:'Output level after the limiter.',
-  satAmt:'Saturation amount. Rounds off the first 1-2 dB of peaks before the clipper.',
-  satTilt:'Highs saturate less by this amount.',
-  satChar:'Balance of even (warmer) and odd (harder) harmonics.',
+  balance:'How gain reduction is shared: the clipper takes more towards CLIP, the limiter towards LIM. Works only while the clipper and the limiter are both on.',
+  satAmt:'Tape saturation amount. Below the redline it warms; in the red it strongly colours the sound.',
+  satChar:'ODD: odd harmonics only, EVEN: even only.',
+  satFreq:'Saturates only what lies above this frequency, so kick and bass stay clean. OFF saturates the whole band.',
   satMix:'Dry/wet mix of the saturation.',
-  satSide:'Extra drive for the side channel. Active in M/S mode.',
-  ms:'Saturates mid and side separately.',
-  satOn:'Turns saturation on or off.',
-  clipOn:'Turns the clipper on or off.',
-  limOn:'Turns the limiter on or off. The ceiling still holds.',
+  clipMode:'CLIP cuts the peaks. TRANSPARENT CLIP turns them down very fast instead and keeps the shape of the wave.',
   clipShape:'Clipper curve, from the smoothest curve (0%) to a hard clip (100%).',
-  clipDetail:'How much quiet detail passes through clipped peaks. 0% is a standard clipper.',
   clipSym:'Asymmetric clipping adds even harmonics. 0% is symmetric.',
+  clipDetail:'How much quiet detail passes through clipped peaks. 0% is a standard clipper.',
+  clipAttack:'More = hits keep more punch in loud masters.',
+  clipAttack2:'More = hits keep more punch in loud masters.',
+  clipSpeed:'How fast the transparent clip\'s gain follows the wave.',
   limLook:'Longer is smoother. Shorter keeps more transient attack.',
-  limRel:'Limiter release time.',
-  autoRel:'Release adapts to the material. Fast after transients, slow during sustained reduction.',
+  limRel:'Limiter release time. Works with AUTO REL off.',
+  autoRel:'Sets the release by itself. Locks RELEASE.',
   limLink:'Stereo link. 100% keeps the stereo image stable.',
   truePeak:'Detects inter-sample peaks, so the output stays under the ceiling after MP3/AAC encoding.',
+  hardLimit:'Always on: whatever is off and however hard PUSH goes, the output stays under the CEILING. Lit while it holds the level down.',
+  power:'Switches the module on (lit) or off. HARD LIMIT still holds the ceiling.',
   os:'Oversampling for saturation and clipper. Higher means less aliasing, more CPU and more latency.',
   offline16:'Uses 16x oversampling when the host renders offline.',
   dither:'Dither for the final export. Shaped moves the noise to less audible frequencies.',
-  bypass:'Bypass at matched loudness, for a fair comparison.',
   delta:'Plays only the difference between input and output.',
+  solo:'Which module DELTA plays: ALL, or only what saturation, the clipper or the limiter adds.',
+  compare:'Loudness-fair A/B. WET plays the processed signal at the dry loudness, DRY the input, OFF the full processed signal.',
   ab:'Two settings slots for comparison.',
   copyAB:'Copies the current slot to the other one.',
   preset:'Factory and user presets.',
@@ -292,26 +354,27 @@ const HINTS = {
   undo:'Undo the last change.', redo:'Redo the last undone change.',
   resize:'Drag to resize the window. Double-click resets to 100%.',
   target:'Target loudness for the meters and Learn.',
+  readout:'What the big readout shows: SHORT-TERM, INTEGRATED, MOMENTARY or the TARGET. It flashes red when the loudness reaches the target.',
   resetI:'Resets integrated loudness and true peak.',
   latency:'Latency reported to the host. The host compensates for it.',
-  tabHist:'Peak history. Red is what the clipper removed. The top lanes show clipper and limiter gain reduction.',
-  tabScope:'Waveform around a kick hit. Gray is the input after Push, white is the output.',
-  tabCurve:'Transfer curve of saturation and clipper. Blue lines mark the ceiling.',
+  dispMode:'WAVEFORM: peak history, red is what the clipper removed. SCOPE: the wave around a kick hit, gray in, white out. The blue line is the ceiling.',
+  satCurve:'Left: the curve, input to output. Right: a sine 6 dB over the ceiling before (gray) and after.',
+  clipCurve:'Left: the curve, input to output. Right: a sine 6 dB over the threshold before (gray) and after. Red is the threshold BALANCE puts above the ceiling.',
   mIn:'Input peak level.', mOut:'Output peak level.',
   mClip:'Clipper gain reduction.', mLim:'Limiter gain reduction.',
 };
 
 const S = {};
-function defaults(){ for (const k in P) S[k] = P[k].def; Object.assign(S, TOGGLES); S.os = 8; S.target = -4; S.dither = 'off'; }
+function defaults(){ for (const k in P) S[k] = P[k].def; Object.assign(S, TOGGLES); S.os = 8; S.target = -4; S.dither = 'off'; S.clipMode = 0; S.solo = 'all'; S.compare = 'off'; }
 defaults();
 
 const PRESETS = {
-  'Default -4 LUFS': {},
+  'Default': {},
+  'Loud -4 LUFS': {push:14},
   'Club smash -3': {push:17,satAmt:45,clipShape:90,clipDetail:85,limRel:60,target:-3},
-  'Transparent -6': {push:10,satAmt:15,satTilt:3,clipShape:55,clipDetail:100,limRel:120,target:-6},
-  'Wide sides -5': {push:12,ms:true,satSide:4,satAmt:35,clipDetail:100,target:-5},
-  'Warm tape -5': {push:12,satAmt:40,satChar:50,clipShape:50,clipSym:30,clipDetail:90,target:-5},
-  'Streaming -9': {push:6,satAmt:10,clipShape:40,clipDetail:100,limRel:150,ceiling:-1,target:-9},
+  'Transparent -6': {push:10,satAmt:15,clipShape:55,clipMode:1,limRel:120,target:-6},
+  'Warm tape -5': {push:12,satAmt:40,satChar:50,clipShape:50,clipSym:30,target:-5},
+  'Streaming -9': {push:6,satAmt:10,clipShape:40,limRel:150,ceiling:-1,target:-9},
   'Init': {push:0,satAmt:0,clipShape:100,clipDetail:0},
 };
 let userCount = 0;
@@ -326,9 +389,11 @@ document.getElementById('undo').onclick=()=>{ if(!undoStack.length)return; redoS
 document.getElementById('redo').onclick=()=>{ if(!redoStack.length)return; undoStack.push(snap()); Object.assign(S, JSON.parse(redoStack.pop())); refreshAll(); syncUndo(); };
 
 /* ---------- formatting ---------- */
+const pkey = id => id==='clipAttack2' ? 'clipAttack' : id;
 function fmt(id, v){
   const p = P[id];
-  return ((id==='push' || p.bip) && v > 0.05 ? '+' : '') + v.toFixed(p.dec ?? 0);
+  if (p.fmt) return p.fmt(v);
+  return ((id==='push' || p.bip) && v > 0.05 ? '+' : '') + v.toFixed(p.dec ?? 0) + ' ' + p.unit;
 }
 const norm = (id,v)=>{const p=P[id];return p.log?Math.log(v/p.min)/Math.log(p.max/p.min):(v-p.min)/(p.max-p.min)};
 const denorm=(id,n)=>{const p=P[id];n=clamp(n,0,1);return p.log?p.min*Math.pow(p.max/p.min,n):p.min+n*(p.max-p.min)};
@@ -338,31 +403,33 @@ function hexRgb(h){ h=h.replace('#',''); if(h.length===3)h=h.split('').map(c=>c+
 const knobEls = {};
 function buildKnob(el){
   const id = el.dataset.p, p = P[id], lg = el.classList.contains('lg'), md = el.classList.contains('md');
-  const N = lg ? 38 : md ? 26 : 20;          // art pixels
+  const N = lg ? 50 : md ? 26 : 20;          // art pixels
   el.dataset.hint = id;
   el.setAttribute('role','slider'); el.setAttribute('aria-label', p.label);
-  el.innerHTML = `<div class="kl">${p.label}</div><canvas width="${N}" height="${N}" style="width:${N*U}px;height:${N*U}px"></canvas><div class="kv2"></div>`;
+  el.innerHTML = `<div class="kl">${p.label}</div><div class="kc"><canvas class="knobc" width="${N}" height="${N}" style="width:${N*U}px;height:${N*U}px"></canvas></div><div class="kv2"></div>`;
   const cvs = el.querySelector('canvas');
-  knobEls[id] = {el, N, ctx: cvs.getContext('2d'), th: lg ? 3 : 2};
+  knobEls[id] = {el, N, ctx: cvs.getContext('2d'), th: lg ? 4 : 2};
+  const key = pkey(id);
   let startY=0, startN=0, lastWheel=0;
-  el.addEventListener('pointerdown', e=>{el.setPointerCapture(e.pointerId);startY=e.clientY;startN=norm(id,S[id]);pushUndo();e.preventDefault();});
+  el.addEventListener('pointerdown', e=>{ if(el.classList.contains('locked'))return; el.setPointerCapture(e.pointerId);startY=e.clientY;startN=norm(id,S[key]);pushUndo();e.preventDefault();});
   el.addEventListener('pointermove', e=>{
     if(!el.hasPointerCapture(e.pointerId)) return;
     const sens = e.shiftKey ? 1000 : (lg?260:180);
-    setParam(id, denorm(id, startN + (startY - e.clientY)/sens));
+    setParam(key, denorm(id, startN + (startY - e.clientY)/sens));
   });
-  el.addEventListener('dblclick', ()=>{pushUndo();setParam(id, p.def);});
-  el.addEventListener('wheel', e=>{e.preventDefault(); const t=performance.now(); if(t-lastWheel>600)pushUndo(); lastWheel=t;
-    setParam(id, denorm(id, norm(id,S[id]) - Math.sign(e.deltaY)*0.02));},{passive:false});
+  el.addEventListener('dblclick', ()=>{ if(el.classList.contains('locked'))return; pushUndo();setParam(key, p.def);});
+  el.addEventListener('wheel', e=>{e.preventDefault(); if(el.classList.contains('locked'))return; const t=performance.now(); if(t-lastWheel>600)pushUndo(); lastWheel=t;
+    setParam(key, denorm(id, norm(id,S[key]) - Math.sign(e.deltaY)*0.02));},{passive:false});
   drawKnob(id);
 }
 function drawKnob(id){
   const k = knobEls[id]; if(!k) return;
-  const {N, ctx, th} = k, p = P[id];
-  const a = -135 + 270*norm(id,S[id]);
+  const {N, ctx, th} = k, p = P[id], v = S[pkey(id)];
+  const a = -135 + 270*norm(id,v);
   const a0 = p.bip ? Math.min(0,a) : -135, a1 = p.bip ? Math.max(0,a) : a;
+  const ar = p.red !== undefined ? -135 + 270*norm(id,p.red) : 999; // redline
   const img = ctx.createImageData(N,N), d = img.data;
-  const col = hexRgb(css(p.color)), trk = [72,72,72], ptr = [235,235,235];
+  const col = hexRgb(css(p.color)), trk = [72,72,72], redTrk = [122,32,24], ptr = [235,235,235];
   const c = (N-1)/2, R = N/2 - 0.5, r = R - th;
   const put = (x,y,rgb)=>{ if(x<0||y<0||x>=N||y>=N)return; const i=(y*N+x)*4; d[i]=rgb[0];d[i+1]=rgb[1];d[i+2]=rgb[2];d[i+3]=255; };
   for (let y=0;y<N;y++) for (let x=0;x<N;x++){
@@ -370,7 +437,7 @@ function drawKnob(id){
     if (dist>R || dist<=r) continue;
     const ang = Math.atan2(dx,-dy)*180/Math.PI;
     if (ang < -135 || ang > 135) continue;
-    put(x,y, (ang>=a0-1 && ang<=a1+1 && a1-a0>0.5) ? col : trk);
+    put(x,y, (ang>=a0-1 && ang<=a1+1 && a1-a0>0.5) ? col : (ang>=ar ? redTrk : trk));
   }
   // pointer (Bresenham), from center to the inner edge of the ring
   const t = a*Math.PI/180;
@@ -379,10 +446,60 @@ function drawKnob(id){
   const dx=Math.abs(x1-x0), sx=x0<x1?1:-1, dy=-Math.abs(y1-y0), sy=y0<y1?1:-1; let err=dx+dy;
   for(;;){ put(x0,y0,ptr); if(N>30) put(x0+1,y0,ptr); if(x0===x1&&y0===y1)break; const e2=2*err; if(e2>=dy){err+=dy;x0+=sx;} if(e2<=dx){err+=dx;y0+=sy;} }
   ctx.putImageData(img,0,0);
-  k.el.querySelector('.kv2').textContent = fmt(id,S[id]) + ' ' + p.unit;
-  k.el.setAttribute('aria-valuetext', fmt(id,S[id]) + ' ' + p.unit);
+  k.el.querySelector('.kv2').textContent = fmt(id,v);
+  k.el.classList.toggle('red', p.red !== undefined && v >= p.red);
+  k.el.setAttribute('aria-valuetext', fmt(id,v));
 }
-function setParam(id, v){ S[id]=v; drawKnob(id); onChange(); }
+function setParam(id, v){ S[id]=v; drawKnob(id); if(id==='clipAttack') drawKnob('clipAttack2'); onChange(); }
+
+/* ---------- the burning PUSH knob (from +18 dB) ---------- */
+// A heat field in art pixels around the knob's disc: each step every cell takes the heat of a
+// cell below it (drifting a column) minus random cooling. Steps 20 times a second, only
+// while something burns.
+const FIRE = {W:64, H:84, cx:31.5, cy:68.5, r:25, heat:new Float32Array(64*84), embers:[], alive:false, steps:0, ctx:null};
+const FIRE_PAL = ['#4a0e0a','#7a2018','#b82c1c','#ff5a3c','#ff822e','#ffb02e','#ffe14d','#fff4c0'].map(hexRgb);
+const fireIntensity = push => push < 18 ? 0 : 0.1 + 0.9*clamp((push-18)/6, 0, 1);
+function fireStep(k){
+  const {W,H,cx,cy,r,heat} = FIRE, reach = 5 + 23*k, cool = 36/reach;
+  let alive = false;
+  for (let y=0;y<H;y++) for (let x=0;x<W;x++){
+    const src = k>0 && Math.hypot(x-cx,y-cy) <= r;
+    let v;
+    if (src) v = 36*(0.72+0.28*k) - Math.random()*6;
+    else if (y+1<H){ const sx = clamp(x + ((Math.random()*3)|0) - 1, 0, W-1); v = Math.max(0, heat[(y+1)*W+sx] - Math.random()*2*cool); }
+    else v = 0;
+    heat[y*W+x] = v;
+    if (v>1 && !(Math.hypot(x-cx,y-cy) <= r)) alive = true;
+  }
+  if (k>0.35 && FIRE.embers.length<14 && Math.random() < (k-0.35)*0.9){
+    const a=(Math.random()-0.5)*2.2;
+    FIRE.embers.push({x:cx+Math.sin(a)*r, y:cy-Math.cos(a)*r-reach*0.6, vx:(Math.random()-0.5)*0.8, life:8+((Math.random()*10)|0)});
+  }
+  for (const e of FIRE.embers){ e.x+=e.vx; e.y-=1; e.life--; }
+  FIRE.embers = FIRE.embers.filter(e=>e.life>0 && e.y>=0);
+  FIRE.alive = alive || FIRE.embers.length>0;
+}
+function fireDraw(){
+  const {W,H,cx,cy,r,heat,ctx} = FIRE, img = ctx.createImageData(W,H), d = img.data;
+  const put=(x,y,c)=>{ if(x<0||y<0||x>=W||y>=H)return; const i=(y*W+x)*4; d[i]=c[0];d[i+1]=c[1];d[i+2]=c[2];d[i+3]=255; };
+  for (let y=0;y<H;y++) for (let x=0;x<W;x++){
+    if (Math.hypot(x-cx,y-cy) <= r) continue;
+    const t = heat[y*W+x]/36; if (t<0.12) continue;
+    put(x,y,FIRE_PAL[Math.min(7, ((t-0.12)/0.88*8)|0)]);
+  }
+  for (const e of FIRE.embers) put(Math.round(e.x),Math.round(e.y),hexRgb(e.life>6?'#ffe14d':'#ffb02e'));
+  ctx.putImageData(img,0,0);
+}
+function fireTick(now){
+  const k = fireIntensity(S.push), target = Math.floor(now/50);
+  if (k<=0 && !FIRE.alive){ FIRE.steps = target; return; }
+  let todo = Math.min(4, target - FIRE.steps);
+  if (!FIRE.alive && k>0) todo = Math.max(todo, 24);
+  FIRE.steps = target;
+  for (let i=0;i<todo;i++) fireStep(k);
+  if (todo>0) fireDraw();
+  knobEls.push.el.classList.toggle('burning', FIRE.alive);
+}
 
 /* ---------- toggles & controls ---------- */
 function syncToggles(){
@@ -391,17 +508,27 @@ function syncToggles(){
     if (b.classList.contains('pw')) b.closest('.mod').classList.toggle('off', !on);
     else b.classList.toggle('on', on);
   });
-  document.getElementById('k-side').classList.toggle('dim', !S.ms);
-  document.querySelectorAll('#os button').forEach(b=>b.classList.toggle('on', +b.dataset.v===S.os));
+  const both = S.clipOn && S.limOn;
+  document.getElementById('m-bal').classList.toggle('locked', !both);
+  knobEls.balance.el.classList.toggle('locked', !both);
+  knobEls.limRel.el.classList.toggle('locked', S.autoRel);
+  document.getElementById('k-rel').classList.toggle('dim', S.autoRel);
+  knobEls.limRel.el.querySelector('.kv2').textContent = S.autoRel ? 'AUTO' : fmt('limRel', S.limRel);
+  document.getElementById('clipKnobs').hidden = !!S.clipMode;
+  document.getElementById('tcKnobs').hidden = !S.clipMode;
+  for (const [sel,key,num] of [['#os','os',true],['#clipMode','clipMode',true],['#solo','solo',false],['#compare','compare',false]])
+    document.querySelectorAll(sel+' button').forEach(b=>b.classList.toggle('on', (num?+b.dataset.v:b.dataset.v)===S[key]));
+  document.getElementById('solo').style.setProperty('--c', S.delta ? 'var(--delta)' : 'var(--neutral)');
   document.querySelectorAll('#ab button').forEach(b=>b.classList.toggle('on', b.dataset.v===curAB));
   document.getElementById('target').value = S.target;
   document.getElementById('dither').value = S.dither;
 }
 document.querySelectorAll('[data-t]').forEach(b=>b.addEventListener('click',()=>{
-  const t=b.dataset.t; if(t!=='delta'&&t!=='bypass') pushUndo();
+  const t=b.dataset.t; if(t!=='delta') pushUndo();
   S[t]=!S[t]; syncToggles(); onChange();
 }));
-document.querySelectorAll('#os button').forEach(b=>b.addEventListener('click',()=>{pushUndo();S.os=+b.dataset.v;syncToggles();onChange();}));
+for (const [sel,key,num,undo] of [['#os','os',true,true],['#clipMode','clipMode',true,true],['#solo','solo',false,false],['#compare','compare',false,false]])
+  document.querySelectorAll(sel+' button').forEach(b=>b.addEventListener('click',()=>{ if(undo)pushUndo(); S[key]=num?+b.dataset.v:b.dataset.v; syncToggles(); onChange(); }));
 document.querySelectorAll('#ab button').forEach(b=>b.addEventListener('click',()=>{
   if (b.dataset.v===curAB) return;
   ABslots[curAB] = snap(); curAB = b.dataset.v;
@@ -414,6 +541,9 @@ dithSel.addEventListener('change',()=>{pushUndo();S.dither=dithSel.value;});
 const tgtSel = document.getElementById('target');
 for (const t of [-3,-4,-5,-6,-7,-8,-9,-11,-14]) tgtSel.add(new Option(`${t}`, t));
 tgtSel.addEventListener('change',()=>{S.target=+tgtSel.value;});
+let readout = 'S';
+const readSel = document.getElementById('readout');
+readSel.addEventListener('change',()=>{readout=readSel.value;});
 
 const preSel = document.getElementById('preset');
 function rebuildPresets(sel){
@@ -438,23 +568,22 @@ document.getElementById('savePreset').onclick=()=>{
   PRESETS[name] = Object.assign(JSON.parse(snap()), {__user:true});
   rebuildPresets(name);
 };
-document.getElementById('resetI').onclick=()=>{mBlocks.length=0;tpMax=-99;};
+document.getElementById('resetI').onclick=()=>{mBlocks.length=0;tpMax=-99;alarm.since=null;};
 
 let learning = 0, learnT = 0;
 const learnBtn = document.getElementById('learn');
 learnBtn.onclick=()=>{ if(!learning) pushUndo(); learning = learning ? 0 : 1; learnT=0; learnBtn.classList.toggle('on', !!learning); };
 
-let tab='hist';
-document.querySelectorAll('#tabs button').forEach(b=>b.addEventListener('click',()=>{
-  tab=b.dataset.v; document.querySelectorAll('#tabs button').forEach(x=>x.classList.toggle('on',x===b)); draw();
-}));
+let tab='wave';
+const dispSel = document.getElementById('dispMode');
+dispSel.addEventListener('change',()=>{ tab=dispSel.value; draw(); });
 
 /* hint line */
 const plugin = document.getElementById('plugin'), hintEl = document.getElementById('hint');
 plugin.addEventListener('pointerover', e=>{
   const h = e.target.closest('[data-hint]'); if(!h) return;
   const k = h.dataset.hint; if (!HINTS[k]) return;
-  const name = P[k]?.label || h.getAttribute('aria-label') || h.textContent.trim();
+  const name = P[k]?.label || h.getAttribute('aria-label') || h.textContent.trim() || k;
   hintEl.innerHTML = `<b>${name.toUpperCase()}</b>${HINTS[k]}`;
 });
 plugin.addEventListener('pointerleave', ()=>{ hintEl.innerHTML=''; });
@@ -464,36 +593,39 @@ let zoom = 1;
 const grip = document.getElementById('grip');
 grip.addEventListener('pointerdown', e=>{grip.setPointerCapture(e.pointerId);grip._x=e.clientX;grip._z=zoom;e.preventDefault();});
 grip.addEventListener('pointermove', e=>{ if(!grip.hasPointerCapture(e.pointerId))return;
-  zoom = clamp(grip._z + (e.clientX-grip._x)/700, 0.75, 2); plugin.style.zoom = zoom; fit(); });
+  zoom = clamp(grip._z + (e.clientX-grip._x)/700, 0.5, 2); plugin.style.zoom = zoom; fit(); });
 grip.addEventListener('dblclick', ()=>{zoom=1;plugin.style.zoom=1;fit();});
 
 /* ---------- DSP simulation (mono, simplified) ---------- */
 let C = {};
+// The clipper threshold above the ceiling, dB: BALANCE moves it up to 6 dB when both run.
+const clipOffsetDb = () => (S.clipOn && S.limOn) ? 6*clamp((84-S.balance)/84, 0, 1) : 0;
 function onChange(){
-  const ceil = dbToLin(S.ceiling), T = ceil;
-  const tg = dbToLin(-S.satTilt);
-  const aT = 1-Math.exp(-2*Math.PI*3000/FS);
-  // pre-emphasis H1 = tg + (1-tg)*LP as a first-order IIR, exact inverse for de-emphasis
-  const b0 = tg + aT*(1-tg), b1 = -tg*(1-aT), a1 = -(1-aT);
+  const ceil = dbToLin(S.ceiling);
   C = {
-    push: dbToLin(S.push), ceil, T,
-    pre:{b0,b1,a1}, de:{b0:1/b0, b1:a1/b0, a1:b1/b0},
-    g: S.satAmt/100*1.2, b: S.satChar/100*0.35, mix: S.satMix/100,
+    push: dbToLin(S.push), ceil, T: ceil*dbToLin(clipOffsetDb()),
+    g: S.satAmt/100*1.2, b: (1-S.satChar/100)*0.35, mix: S.satMix/100,
+    aX: S.satFreq<0.5 ? 0 : 1-Math.exp(-2*Math.PI*20*Math.pow(100,S.satFreq/100)/FS),
     k: Math.min(S.clipShape/100, 0.999), detail: S.clipDetail/100,
     cb: S.clipSym/100*0.35,
     aDet: 1-Math.exp(-2*Math.PI*1500/FS),
+    aTc: 1-Math.exp(-1/((0.02 - 0.018*S.clipSpeed/100)*FS)),
     aRel: 1-Math.exp(-1/(S.limRel/1000*FS)),
     trim: dbToLin(S.outTrim),
   };
   const osLat = {1:0,2:0.35,4:0.7,8:1.4}[S.os];
-  document.getElementById('lat').textContent = `LAT ${(osLat + (S.limOn?S.limLook:0)).toFixed(1)} ms`;
-  if (tab==='curve') draw();
+  document.getElementById('lat').textContent = `LAT ${(osLat + S.limLook).toFixed(1)} ms`;
+  const off = clipOffsetDb();
+  document.getElementById('clipAt1').textContent = S.clipOn ? 'CLIP AT' : 'CLIPPER OFF';
+  document.getElementById('clipAt2').textContent = S.clipOn ? `+${off.toFixed(1)} dB` : '';
+  drawCurves();
 }
 function satCore(u){
   if (C.g < 1e-4) return u;
   const tb = Math.tanh(C.g*C.b), n = 1/(1-tb*tb);
   return (Math.tanh(C.g*(u+C.b)) - tb)/C.g*n;
 }
+const satStage = x => x*(1-C.mix) + C.ceil*satCore(x/C.ceil)*C.mix;
 function clipBase(u){ // shape: k is where the knee starts; k->1 hard clip, k=0 smoothest curve
   const a = Math.abs(u), k = C.k;
   if (a <= k) return u;
@@ -506,8 +638,8 @@ function clipf(u){ // symmetry: bias the operating point for even harmonics (DC 
 
 const BEAT = 22500, INSCALE = 0.62;
 const SAWF = [220, 277.18, 329.63];
-const st = {n:0,kph:0,hatLp:0,saw:[0,0.3,0.6],synLp:0,pre_x:0,pre_y:0,dc_x:0,dc_y:0,de_x:0,de_y:0,
-  cdc_x:0,cdc_y:0,det:0,g:1,gAvg:1,inMs:1e-6,outMs:1e-6};
+const st = {n:0,kph:0,hatLp:0,saw:[0,0.3,0.6],synLp:0,xLp:0,dc_x:0,dc_y:0,
+  cdc_x:0,cdc_y:0,det:0,tc:1,g:1,gAvg:1,inMs:1e-6,outMs:1e-6};
 const KW1={b0:1.53512485958697,b1:-2.69169618940638,b2:1.19839281085285,a1:-1.69065929318241,a2:0.73248077421585};
 const KW2={b0:1,b1:-2,b2:1,a1:-1.99004745483398,a2:0.99007225036621};
 const kz=[[0,0],[0,0]];
@@ -518,10 +650,10 @@ const scIn=new Float32Array(SC_N), scOut=new Float32Array(SC_N), capIn=new Float
 let capIdx=SC_N;
 const HN = 1600; const hist = {inP:new Float32Array(HN), outP:new Float32Array(HN), clip:new Float32Array(HN), lim:new Float32Array(HN), w:0};
 let blkSum=0, blkCnt=0; const b100=[]; const mBlocks=[]; let tpMax=-99;
-const meter = {inPk:-99,outPk:-99,inHold:-99,outHold:-99,clip:0,lim:0,M:-99,S:-99,I:-99};
+const meter = {inPk:-99,outPk:-99,inHold:-99,outHold:-99,clip:0,lim:0,hard:0,M:-99,S:-99,I:-99};
 
 function processChunk(N){
-  let inPk=0,outPk=0,prePk=0,postPk=0,minG=1,pushPk=0;
+  let inPk=0,outPk=0,prePk=0,postPk=0,minG=1,pushPk=0,hard=0;
   for (let i=0;i<N;i++){
     const n = st.n++, pos = n % BEAT, tk = pos/FS;
     if (pos===0){ st.kph=0; capIdx=0; }
@@ -537,21 +669,25 @@ function processChunk(N){
     const s = (kick+bass+hat+synth)*INSCALE;
 
     let x = s*C.push; const pushed = x;
-    if (S.satOn && C.g>1e-4){ // pre-emphasis, shaper, DC block, de-emphasis
-      const e = C.pre.b0*x + C.pre.b1*st.pre_x - C.pre.a1*st.pre_y; st.pre_x=x; st.pre_y=e;
-      const y = C.T*satCore(e/C.T);
+    if (S.satOn && C.g>1e-4){ // X-OVER split, shaper, DC block
+      st.xLp += C.aX*(x-st.xLp);
+      const lo = C.aX ? st.xLp : 0, hi = x-lo;
+      const y = satStage(hi);
       const yd = y - st.dc_x + 0.9987*st.dc_y; st.dc_x=y; st.dc_y=yd;
-      const d = C.de.b0*yd + C.de.b1*st.de_x - C.de.a1*st.de_y; st.de_x=yd; st.de_y=d;
-      x = x*(1-C.mix) + d*C.mix;
+      x = lo + yd;
     }
-    const pre = Math.abs(x);
-    if (S.clipOn){ // quiet highs ride over the clipped body
+    const afterSat = x, pre = Math.abs(x);
+    if (S.clipOn && !S.clipMode){ // quiet highs ride over the clipped body
       st.det += C.aDet*(x-st.det);
       const L = st.det, H = x-L;
       x = C.T*clipf((L+(1-C.detail)*H)/C.T) + C.detail*H;
       if (C.cb){ const yd = x - st.cdc_x + 0.9987*st.cdc_y; st.cdc_x=x; st.cdc_y=yd; x=yd; }
+    } else if (S.clipOn){ // transparent: a very fast gain rider
+      const a = Math.abs(x), req = a > C.T ? C.T/a : 1;
+      st.tc = req < st.tc ? req : st.tc + (1-st.tc)*C.aTc;
+      x *= st.tc;
     }
-    const post = Math.abs(x);
+    const afterClip = x, post = Math.abs(x);
     if (S.limOn){ // simplified: instant attack stands in for lookahead
       const a = Math.abs(x), req = a > C.ceil ? C.ceil/a : 1;
       if (req < st.g) st.g = req;
@@ -559,11 +695,17 @@ function processChunk(N){
       st.gAvg += 0.0004*(st.g-st.gAvg);
       x *= st.g; if (st.g<minG) minG=st.g;
     }
+    const afterLim = x;
+    if (Math.abs(x) > C.ceil) hard = Math.max(hard, linToDb(Math.abs(x)/C.ceil)); // HARD LIMIT
     x = clamp(x, -C.ceil, C.ceil) * C.trim;
     st.inMs += 0.00005*(s*s-st.inMs); st.outMs += 0.00005*(x*x-st.outMs);
     let out = x;
-    if (S.bypass) out = s*Math.sqrt(st.outMs/st.inMs);
-    else if (S.delta) out = pushed - x/C.trim;
+    if (S.delta){
+      out = {all:pushed-afterLim, sat:pushed-afterSat, clip:afterSat-afterClip, lim:afterClip-afterLim}[S.solo];
+      if (S.compare==='wet') out *= Math.sqrt(st.inMs/st.outMs);
+    }
+    if (S.compare==='dry') out = s;
+    else if (S.compare==='wet' && !S.delta) out = x*Math.sqrt(st.inMs/st.outMs);
     if (capIdx < SC_N){ capIn[capIdx]=pushed; capOut[capIdx]=out; if(++capIdx===SC_N){scIn.set(capIn);scOut.set(capOut);} }
     const as=Math.abs(s), ao=Math.abs(out);
     if(as>inPk)inPk=as; if(ao>outPk)outPk=ao; if(pre>prePk)prePk=pre; if(post>postPk)postPk=post;
@@ -578,6 +720,7 @@ function processChunk(N){
   meter.inPk=linToDb(inPk); meter.outPk=linToDb(outPk);
   meter.inHold=Math.max(meter.inPk, meter.inHold-0.25); meter.outHold=Math.max(meter.outPk, meter.outHold-0.25);
   meter.clip = Math.max(hist.clip[h], meter.clip*0.9); meter.lim = Math.max(hist.lim[h], meter.lim*0.9);
+  meter.hard = Math.max(hard, meter.hard*0.8);
   tpMax = Math.max(tpMax, meter.outPk);
 }
 const lufs = ms => -0.691 + 10*Math.log10(Math.max(2*ms,1e-12)); // identical L and R
@@ -600,17 +743,19 @@ function newBlock(){
 }
 
 /* ---------- pixel display ---------- */
-// The canvas has one backing pixel per art pixel (U CSS px) and is upscaled with nearest-neighbour.
-const cv = document.getElementById('cv'), ctx = cv.getContext('2d');
-let W = 1, H = 1;
+// The canvases have one backing pixel per art pixel (U CSS px) and are upscaled with nearest-neighbour.
+const cv = document.getElementById('cv'), ctx0 = cv.getContext('2d');
+let ctx = ctx0, W = 1, H = 1;
 function fit(){
   W = Math.max(1, Math.floor(cv.clientWidth/U)); H = Math.max(1, Math.floor(cv.clientHeight/U));
   cv.width = W; cv.height = H; draw();
+  for (const c of document.querySelectorAll('canvas.curve')){ c.width = Math.max(1, Math.floor(c.clientWidth/U)); c.height = Math.max(1, Math.floor(c.clientHeight/U)); }
+  drawCurves();
 }
 new ResizeObserver(fit).observe(cv);
 
 const rect = (x,y,w,h,c)=>{ ctx.fillStyle=c; ctx.fillRect(Math.round(x),Math.round(y),Math.round(w),Math.round(h)); };
-function hdash(y,c,on=2,off=2){ y=Math.round(y); ctx.fillStyle=c; for(let x=0;x<W;x+=on+off) ctx.fillRect(x,y,on,1); }
+function hdash(y,c,on=2,off=2,x0=0,x1=W){ y=Math.round(y); ctx.fillStyle=c; for(let x=x0;x<x1;x+=on+off) ctx.fillRect(x,y,Math.min(on,x1-x),1); }
 // pixel text: 5x5 glyphs drawn as art pixels, so it matches the pixel grid exactly
 const GL = {
   '0':'01110100011000110001011100','1':'00100011000010000100011100','2':'11110000010111010000111110','3':'11110000010011000001111100',
@@ -634,7 +779,7 @@ function ptext(str,x,y,c,bg){
 }
 const twidth = s => String(s).length*6-1;
 
-function drawHist(){
+function drawWave(){
   const top=18, lo=-30, hi=12, h=H-top-1;
   const y = db => Math.round(top + (1-(clamp(db,lo,hi)-lo)/(hi-lo))*h);
   const AG = 2, cols = Math.min(W, Math.floor(hist.w/AG));
@@ -654,10 +799,11 @@ function drawHist(){
     hdash(y(db),'rgba(0,0,0,.45)',1,1); ptext(l,2,y(db)-6,'#9a9a9a','#161616');
   }
   hdash(y(S.ceiling),blue,3,2);
+  ptext('CEIL',W-twidth('CEIL')-2,y(S.ceiling)-7,blue,'#161616');
   ptext('CLIP',W-twidth('CLIP')-2,2,'#9a9a9a','#161616');
   ptext('LIM',W-twidth('LIM')-2,10,'#9a9a9a','#161616');
 }
-function columnSpan(arr, x, mapY, color){
+function columnSpan(arr, x, mapY){
   const a=Math.floor(x/W*SC_N), b=Math.max(a+1,Math.floor((x+1)/W*SC_N));
   let mn=Infinity,mx=-Infinity; for(let i=a;i<b&&i<SC_N;i++){const v=mapY(arr[i]); if(v<mn)mn=v; if(v>mx)mx=v;}
   return [Math.round(mn),Math.round(mx)];
@@ -676,42 +822,71 @@ function drawScope(){
   }
   ptext('25 MS',W-twidth('25 MS')-2,H-7,'#9a9a9a','#161616');
 }
-function drawCurve(){
-  const xm=3, ym=1.5, cx=Math.floor(W/2), cy=Math.floor(H/2);
-  const X=v=>cx+v/xm*(W/2-4), Y=v=>cy-v/ym*(H/2-4), Xinv=px=>(px-cx)/(W/2-4)*xm;
-  for(let v=-xm;v<=xm;v+=0.5){ const x=Math.round(X(v)); for(let yy=0;yy<H;yy+=2) rect(x,yy,1,1,'#262626'); }
-  for(let v=-1.5;v<=1.5;v+=0.5) hdash(Y(v),'#262626',1,1);
-  rect(0,cy,W,1,'#3a3a3a'); rect(cx,0,1,H,'#3a3a3a');
-  // identity
-  for(let x=0;x<W;x+=2){ const yv=Math.round(Y(Xinv(x))); if(yv>=0&&yv<H) rect(x,yv,1,1,'#444'); }
-  const sat=x=>S.satOn?x*(1-C.mix)+C.T*satCore(x/C.T)*C.mix:x;
-  const clp=x=>S.clipOn?C.T*clipf(x/C.T):x;
-  const plot=(f,color)=>{ let prev=null;
-    for(let x=0;x<W;x++){ const v=Math.round(Y(f(Xinv(x)*C.ceil)/C.ceil)); let a=v,b=v; if(prev!==null){a=Math.min(v,prev+ (prev<v?1:0)); b=Math.max(v,prev-(prev>v?1:0));}
-      a=clamp(a,-1,H); b=clamp(b,-1,H); if(b>=0&&a<H) rect(x,a,1,b-a+1,color); prev=v; } };
-  plot(sat,css('--sat'));
-  plot(x=>clp(sat(x)),css('--clip'));
-  hdash(Y(1),css('--lim'),3,2); hdash(Y(-1),css('--lim'),3,2);
-  ptext('CEILING',2,Math.round(Y(1))-7,css('--lim'),'#161616');
-  ptext('CLIPPER',W-twidth('CLIPPER')-2,Math.round(Y(clp(sat(xm*C.ceil))/C.ceil))+3,css('--clip'),'#161616');
-  let xs=xm; for(let i=0;i<=200;i++){const xi=i/200*xm; if(sat(xi*C.ceil)/C.ceil>=1.35){xs=xi;break;}}
-  ptext('SAT',Math.min(W-20,Math.round(X(xs))+4),Math.round(Y(Math.min(1.35,sat(xs*C.ceil)/C.ceil)))+1,css('--sat'),'#161616');
-}
 function draw(){
   if (W<2) return;
+  ctx = ctx0;
   rect(0,0,W,H,'#161616');
-  if(tab==='hist')drawHist(); else if(tab==='scope')drawScope(); else drawCurve();
+  if(tab==='wave') drawWave(); else drawScope();
 }
-function drawMeters(){
+
+/* module curve windows: the transfer curve (left) and a sine through it (right) */
+function drawCurve(canvas, stage){
+  ctx = canvas.getContext('2d'); W = canvas.width; H = canvas.height;
+  if (W < 2*H || H < 12) return;
+  rect(0,0,W,H,'#161616');
+  const on = stage==='sat' ? S.satOn : S.clipOn;
+  const color = css(stage==='sat' ? '--sat' : '--clip'), blue = css('--lim');
+  const thr = stage==='sat' ? C.ceil : C.T;
+  const f = stage==='sat'
+    ? (x => on ? satStage(x) : x)
+    : (x => !on ? x : S.clipMode ? x*Math.min(1, C.T/(Math.abs(x)*1.0||1)) : C.T*clipf(x/C.T));
+  const range = 2.22*thr, s = H-2;
+  // transfer square
+  const X = v => 1 + (v/range*0.5+0.5)*(s-1), Y = v => 1 + (0.5 - v/range*0.5)*(s-1);
+  rect(1+s/2|0,1,1,s,'#2a2a2a'); rect(1,1+s/2|0,s,1,'#2a2a2a');
+  for (let i=0;i<s;i+=2) rect(1+i,Math.round(Y((i/(s-1)-0.5)*2*range)),1,1,'#444');
+  hdash(Y(C.ceil),blue,2,2,1,s+1); hdash(Y(-C.ceil),blue,2,2,1,s+1);
+  if (stage==='clip' && Math.abs(C.T-C.ceil)>1e-4){ hdash(Y(C.T),color,1,2,1,s+1); hdash(Y(-C.T),color,1,2,1,s+1); }
+  let prev=null;
+  for (let i=0;i<s;i++){ const v=Math.round(Y(f((i/(s-1)-0.5)*2*range))); const a=prev===null?v:Math.min(v,prev), b=prev===null?v:Math.max(v,prev); rect(1+i,a,1,b-a+1,color); prev=v; }
+  // sine 6 dB over the threshold
+  const x0 = s+4, w = W-x0-1, amp = thr*dbToLin(6);
+  hdash(Y(C.ceil),blue,3,2,x0,W-1); hdash(Y(-C.ceil),blue,3,2,x0,W-1);
+  for (const [fn,c] of [[x=>x,'#5a5f66'],[f,color]]){
+    let p=null;
+    for (let i=0;i<w;i++){ const v=Math.round(Y(fn(amp*Math.sin(i/w*4*Math.PI)))); const a=p===null?v:Math.min(v,p), b=p===null?v:Math.max(v,p); rect(x0+i,a,1,b-a+1,c); p=v; }
+  }
+  rect(s+2,1,1,H-2,'#2a2a2a');
+}
+function drawCurves(){
+  if (!C.ceil) return;
+  const [w,h] = [W,H];
+  drawCurve(document.getElementById('c-sat'),'sat');
+  drawCurve(document.getElementById('c-clip'),'clip');
+  ctx = ctx0; W = w; H = h;
+}
+
+/* loudness readout: flashes red when it reaches the target, then stays red */
+const alarm = {since:null};
+function drawMeters(now){
   const pct=(db,lo)=>clamp((db-lo)/(0-lo),0,1)*100;
   const q = v => Math.round(v/3)*3; // move in whole segments
   for (const [id,v] of [['bIn',meter.inPk],['bOut',meter.outPk]]){ const el=document.getElementById(id); el.style.height=q(pct(v,-36))+'%'; el.style.setProperty('--h', el.parentElement.clientHeight+'px'); }
   document.getElementById('hIn').style.bottom=q(pct(meter.inHold,-36))+'%';
   document.getElementById('hOut').style.bottom=q(pct(meter.outHold,-36))+'%';
-  document.getElementById('bClip').style.height=q(clamp(meter.clip/12,0,1)*100)+'%';
-  document.getElementById('bLim').style.height=q(clamp(meter.lim/12,0,1)*100)+'%';
+  document.getElementById('grClip').style.height=q(clamp(meter.clip/12,0,1)*100)+'%';
+  document.getElementById('grLim').style.height=q(clamp(meter.lim/12,0,1)*100)+'%';
+  document.getElementById('hardLimit').classList.toggle('on', meter.hard > 0.01);
   const f=v=>v<-60?'-':v.toFixed(1);
-  const lS=document.getElementById('lS'); lS.textContent=f(meter.S); lS.parentElement.classList.toggle('over', meter.S>S.target+0.5);
+  const measured = {S:meter.S, I:meter.I, M:meter.M, T:meter.S}[readout];
+  if (alarm.since===null && measured>=S.target) alarm.since = now;
+  else if (alarm.since!==null && !(measured>=S.target-0.5)) alarm.since = null;
+  const age = alarm.since===null ? -1 : (now-alarm.since)/1000;
+  const red = age>=0 && (age>=1.5 || (age*4)%1 < 0.5);
+  document.getElementById('bigV').textContent = readout==='T' ? S.target.toFixed(1) : f(measured);
+  document.getElementById('bigU').textContent = readout==='T' ? 'LUFS TARGET' : 'LUFS';
+  document.getElementById('big').classList.toggle('red', red);
+  document.getElementById('lS').textContent=f(meter.S);
   document.getElementById('lM').textContent=f(meter.M);
   document.getElementById('lI').textContent=f(meter.I);
   document.getElementById('lTP').textContent=f(tpMax)+' dB';
@@ -722,17 +897,26 @@ function refreshAll(){ for(const id in knobEls) drawKnob(id); syncToggles(); onC
 
 /* ---------- init ---------- */
 document.querySelectorAll('.knob').forEach(buildKnob);
+{ // the flames sit behind the PUSH knob
+  const fc = document.createElement('canvas'); fc.className='fire'; fc.width=FIRE.W; fc.height=FIRE.H;
+  knobEls.push.el.querySelector('.kc').prepend(fc); FIRE.ctx = fc.getContext('2d');
+}
+// ?push=24 opens the mockup burning, ?readout=T on the target
+const qs = new URLSearchParams(location.search);
+if (qs.has('push')) S.push = clamp(+qs.get('push'),0,24);
+if (qs.has('readout')) readSel.value = readout = qs.get('readout');
+if (qs.has('display')) dispSel.value = tab = qs.get('display');
 rebuildPresets(Object.keys(PRESETS)[0]);
 refreshAll(); syncUndo();
 for (let i=0;i<800;i++) processChunk(800); // warm-up, about 13 s
-drawMeters(); draw();
-console.log('sim LUFS S', meter.S.toFixed(2), 'I', meter.I.toFixed(2), 'TP', tpMax.toFixed(2));
+drawMeters(performance.now()); draw();
 let acc=0, last=performance.now();
 function loop(now){
   acc += Math.min(0.1,(now-last)/1000)*FS; last=now;
   while(acc>=800){processChunk(800);acc-=800;}
-  draw(); drawMeters(); requestAnimationFrame(loop);
+  draw(); drawMeters(now); fireTick(now); requestAnimationFrame(loop);
 }
+fireTick(performance.now());
 requestAnimationFrame(loop);
 </script>
 </body>

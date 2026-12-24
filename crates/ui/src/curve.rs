@@ -1,9 +1,9 @@
-//! Static transfer curve for the CURVE display, computed in the GUI from parameters with the
-//! same `dsp` functions the audio thread's stages are built on
+//! Static transfer curves for the modules' curve windows (#60), computed in the GUI from
+//! parameters with the same `dsp` functions the audio thread's stages are built on
 //! ([`rozkurwiator_dsp::saturation::transfer`], [`rozkurwiator_dsp::clipper::transfer`]):
 //! the steady-state, low-frequency curve of each stage (no emphasis, memory or DETAIL ride).
-//! The display draws the stages as separate steps (saturation, then the clipper fed by the
-//! saturation) and the ceiling, which the limiter holds, as the blue lines.
+//! Each window draws its own stage alone, and the ceiling, which the limiter holds, as the
+//! blue lines.
 
 use rozkurwiator_dsp::clipper::{self, ClipperParams};
 use rozkurwiator_dsp::saturation::{self, SaturationParams};
@@ -70,7 +70,7 @@ impl CurveParams {
 /// A static nonlinearity: input sample (linear) to output sample.
 pub type TransferFn = fn(f32, &CurveParams) -> f32;
 
-/// The two curves the CURVE display draws.
+/// The two curves the curve windows draw.
 #[derive(Debug, Clone, Copy)]
 pub struct Transfer {
     /// Saturation alone.

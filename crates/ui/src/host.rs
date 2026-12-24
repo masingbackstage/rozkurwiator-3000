@@ -135,7 +135,7 @@ pub enum LearnStatus {
     Failed(&'static str),
 }
 
-/// One column of the HISTORY display, produced by the audio thread about every 256 samples.
+/// One column of the WAVEFORM display, produced by the audio thread about every 256 samples.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct HistoryFrame {
     /// Number of samples this frame covers.

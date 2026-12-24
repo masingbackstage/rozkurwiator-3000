@@ -22,10 +22,13 @@ pub const BURN_FULL_DB: f32 = 24.0;
 /// How hot the knob burns at `push_db`: 0 below [`BURN_FROM_DB`], 1 at [`BURN_FULL_DB`]. A
 /// small flame already shows right at the burn point.
 pub fn intensity(push_db: f32) -> f32 {
+    /// Intensity at the burn point.
+    const SPARK: f32 = 0.1;
     if !push_db.is_finite() || push_db < BURN_FROM_DB {
         return 0.0;
     }
-    ((push_db - BURN_FROM_DB) / (BURN_FULL_DB - BURN_FROM_DB)).clamp(0.0, 1.0)
+    let t = ((push_db - BURN_FROM_DB) / (BURN_FULL_DB - BURN_FROM_DB)).clamp(0.0, 1.0);
+    SPARK + (1.0 - SPARK) * t
 }
 
 /// Heat of a source cell and the top of the palette.
@@ -225,8 +228,8 @@ mod tests {
     fn intensity_starts_at_the_burn_point() {
         assert_eq!(intensity(0.0), 0.0);
         assert_eq!(intensity(17.9), 0.0);
-        assert_eq!(intensity(18.0), 0.0);
-        assert!(intensity(18.5) > 0.0);
+        assert!(intensity(18.0) > 0.0);
+        assert!(intensity(18.5) > intensity(18.0));
         assert_eq!(intensity(24.0), 1.0);
         assert_eq!(intensity(f32::NAN), 0.0);
     }
