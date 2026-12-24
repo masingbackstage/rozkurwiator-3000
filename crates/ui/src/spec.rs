@@ -248,7 +248,7 @@ static SPECS: [ParamSpec; PARAM_COUNT] = [
         kind: float(0.0, 100.0, "%", 0, false, false),
         default: rozkurwiator_dsp::params::DEFAULT_CLIP_SPEED,
         color: theme::CLIP,
-        hint: "How fast the transparent clip lets go. 0% keeps a bass note a clean wave, 100% is dense and close to a clipper, but with rounded tops.",
+        hint: "How fast the transparent clip's gain follows the wave. 0% keeps bass cleanest but lets the mix move a little with each hit; 100% moves it least but distorts bass most, close to a clipper with rounded tops.",
     },
     ParamSpec {
         key: "attack",

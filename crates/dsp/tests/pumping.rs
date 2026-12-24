@@ -8,9 +8,10 @@
 //! modulation, RMS of `env / mean − 1` from 2 to 30 Hz, is the pumping a listener hears as level
 //! jumping between hits.
 //!
-//! Measured at Push +6 / +9 dB, SPEED 50%: 6.8% / 11.5% with the release within the window,
-//! 13.2% / 20.8% with the old 5.5 ms one-pole release. CLIP mode at +6 dB: 16.2%, most of it
-//! intermodulation, not gain movement.
+//! Measured at Push +6 / +9 dB with the gain recovering within its window: SPEED 0% (4.5 ms)
+//! 13.2% / 21.3%, 50% 10.7% / 17.7%, 100% (0.65 ms) 6.8% / 11.5%. With the old one-pole
+//! release: SPEED 0% 19.6% / 27.9%, 50% (5.5 ms) 13.2% / 20.8%, 100% 12.6% / 20.1%. CLIP mode
+//! at +6 dB: 16.2%, most of it intermodulation, not gain movement.
 
 use std::f64::consts::TAU;
 
@@ -86,20 +87,27 @@ fn pad_modulation(p: &EngineParams) -> f64 {
     (e / (N as f64 * N as f64)).sqrt()
 }
 
-/// At the default SPEED the pad moves about half as much as with the old release.
+/// At the default SPEED the pad moves less than with the old 5.5 ms release (13.2% / 20.8%),
+/// and at SPEED 100% about half as much.
 #[test]
 fn transparent_clip_does_not_pump() {
-    for (push_db, limit) in [(6.0, 0.10), (9.0, 0.16)] {
+    for (push_db, clip_speed, limit) in [(6.0, 50.0, 0.115), (9.0, 50.0, 0.19), (6.0, 100.0, 0.08)]
+    {
         let p = EngineParams {
             push_db,
             clip_mode: ClipMode::Transparent,
+            clip_speed,
             ..EngineParams::default()
         };
         let m = pad_modulation(&p);
         println!(
-            "Push +{push_db} dB, SPEED 50%: pad modulation 2-30 Hz {:.1}%",
+            "Push +{push_db} dB, SPEED {clip_speed}%: pad modulation 2-30 Hz {:.1}%",
             100.0 * m
         );
-        assert!(m < limit, "Push +{push_db}: {:.1}%", 100.0 * m);
+        assert!(
+            m < limit,
+            "Push +{push_db}, SPEED {clip_speed}: {:.1}%",
+            100.0 * m
+        );
     }
 }

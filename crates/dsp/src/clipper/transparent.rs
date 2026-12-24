@@ -8,7 +8,7 @@
 //! ```text
 //! p[n] = max(|L|, |R|, T) / T                      (stereo linked, 1 below the threshold)
 //! e_W[n] = box(slidingmax(p, W), W)                (lookahead window W, lined up with x)
-//! e = e_Wk + f·(e_Wk+1 − e_Wk)                     (SPEED picks two neighbouring windows)
+//! e = (1 − s)·e_4.5ms + s·e_0.65ms                 (s = SPEED)
 //! y[n] = x[n − L] / e[n]
 //! ```
 //!
@@ -18,16 +18,19 @@
 //! bit-exact, and an impulse leaves as a scaled impulse (a flat line in a linear analyser).
 //!
 //! There is no separate release (#58): the gain comes back within the window, `W` down into a
-//! peak and `W` back up after it. A one-pole release of 2–30 ms (5.5 ms at the old SPEED 50) pulled the
-//! whole mix down at every kick and let it back up a few milliseconds later, which is heard as
-//! level jumping between hits, a limiter with a fast release. A gain that recovers within the
-//! window acts on the wave itself instead, as Flatline's CLIP+ does (2.9 ms at its Speed 0,
-//! 0.65 ms at 50). Holding the gain for a bass period and releasing slowly (10–25 ms, then
-//! 50–150 ms) pumped more and cost 0.7–3 LU.
+//! peak and `W` back up after it. A one-pole release (5.5 ms at the old SPEED 50, 120 ms at 0)
+//! pulled the whole mix down at every kick and let it back up a few milliseconds later, which
+//! is heard as level jumping between hits, a limiter with a fast release. A gain that recovers
+//! within the window acts on the wave itself instead, as Flatline's CLIP+ does (2.9 ms at its
+//! Speed 0, 0.65 ms at 50). Holding the gain for a bass period and releasing slowly (10–40 ms,
+//! then 50–300 ms) pumped more and cost 0.7–3 LU.
 //!
-//! SPEED sets the window ([`window_ms`]): 3 ms at 0%, the cleanest, where the gain spans whole
-//! peaks of a bass note; 0.65 ms at 50%, where a kick + bass + pad mix moves least; 0.14 ms at
-//! 100%, closest to a clipper, denser and louder.
+//! SPEED mixes the two windows: 0% is the cleanest bass (THD of a 50 Hz sine at Push +6 dB
+//! −27.7 dB) and moves a pad in a kick + bass mix the most (13.2%, `tests/pumping.rs`); 100%
+//! moves it least (6.8%) and distorts the bass most (−14.5 dB, about a clipper's −14.4, with
+//! rounded tops instead of flat ones). 50% is in between (−19.7 dB, 10.7%), as clean
+//! as the old SPEED 50 (−20.0 dB) with less movement (13.2% before). Shorter windows than
+//! 0.65 ms only add distortion and pump more again.
 //!
 //! The stage works at the base rate and
 //! fits inside the detail clipper's latency `L`, which does not change. While it runs alone,
@@ -41,26 +44,17 @@ use super::FADE_MS;
 use super::envelope::HoldBox;
 use crate::util::DelayLine;
 
-/// Lookahead window at SPEED 0%, ms: down into a peak and back up in 3 ms each.
-pub const WINDOW_SLOW_MS: f64 = 3.0;
+/// Lookahead window at SPEED 0%, ms: down into a peak and back up in 4.5 ms each. At high
+/// rates the clipper's latency is shorter (4.0 ms at 96 kHz) and limits it.
+pub const WINDOW_SLOW_MS: f64 = 4.5;
 /// Lookahead window at SPEED 100%, ms.
-pub const WINDOW_FAST_MS: f64 = 0.14;
-
-/// Windows run side by side, at SPEED 0, 25, 50, 75 and 100%; SPEED in between mixes the two
-/// nearest.
-const WINDOWS: usize = 5;
+pub const WINDOW_FAST_MS: f64 = 0.65;
 
 /// Time constant of the window mix when SPEED moves, ms.
 const SMOOTH_MS: f64 = 20.0;
 
 /// Frames handled at a time.
 const PIECE: usize = 64;
-
-/// Lookahead window for a SPEED in percent (`0..=100`), ms: logarithmic between
-/// [`WINDOW_SLOW_MS`] and [`WINDOW_FAST_MS`].
-pub fn window_ms(speed: f32) -> f64 {
-    WINDOW_SLOW_MS * (WINDOW_FAST_MS / WINDOW_SLOW_MS).powf(speed_share(speed))
-}
 
 /// SPEED as `0..=1`.
 fn speed_share(speed: f32) -> f64 {
@@ -75,11 +69,11 @@ fn speed_share(speed: f32) -> f64 {
 /// turns down the same block of the delayed input and mixes it with the detail clipper's output.
 #[derive(Debug, Clone)]
 pub struct TransparentClip {
-    /// Envelopes with the windows of SPEED 0, 25, 50, 75 and 100%, and the delays that line
-    /// them up with the signal behind the clipper's latency.
-    env: [HoldBox; WINDOWS],
-    align: [DelayLine; WINDOWS],
-    /// SPEED as `0..=1` (smoothed) and its target.
+    /// Envelopes with the slow and the fast window, and the delays that line them up with the
+    /// signal behind the clipper's latency.
+    env: [HoldBox; 2],
+    align: [DelayLine; 2],
+    /// Share of the fast window, SPEED as `0..=1` (smoothed), and its target.
     mix: f64,
     mix_target: f64,
     mix_coef: f64,
@@ -100,8 +94,7 @@ impl TransparentClip {
         let fs = f64::from(sample_rate);
         // An envelope lags its input by `window − 1`; that has to fit the latency.
         let window = |ms: f64| ((ms * 1e-3 * fs).round() as usize).clamp(1, latency + 1);
-        let windows: [usize; WINDOWS] =
-            std::array::from_fn(|k| window(window_ms((100 * k / (WINDOWS - 1)) as f32)));
+        let windows = [window(WINDOW_SLOW_MS), window(WINDOW_FAST_MS)];
         let env = windows.map(|w| {
             let mut env = HoldBox::new(w);
             env.set_lengths(w, w);
@@ -178,7 +171,7 @@ impl TransparentClip {
         while start < n {
             let len = PIECE.min(n - start);
             let mut level = [0.0f64; PIECE];
-            let mut env = [[0.0f64; PIECE]; WINDOWS];
+            let mut env = [[0.0f64; PIECE]; 2];
             let x = left[start..].iter().zip(&right[start..]);
             for (p, (&l, &r)) in level[..len].iter_mut().zip(x) {
                 *p = (f64::from(l.abs().max(r.abs())) * inv).max(1.0);
@@ -190,18 +183,15 @@ impl TransparentClip {
                 .iter_mut()
                 .zip(&mut self.weights[start..start + len]);
             for (i, (g, w)) in out.enumerate() {
-                let e: [f64; WINDOWS] =
-                    std::array::from_fn(|k| f64::from(self.align[k].process(env[k][i] as f32)));
+                let slow = f64::from(self.align[0].process(env[0][i] as f32));
+                let fast = f64::from(self.align[1].process(env[1][i] as f32));
                 let d = self.mix_target - self.mix;
                 self.mix = if d.abs() < 1e-6 {
                     self.mix_target
                 } else {
                     self.mix + self.mix_coef * d
                 };
-                let pos = self.mix * (WINDOWS - 1) as f64;
-                let k = (pos as usize).min(WINDOWS - 2);
-                let f = pos - k as f64;
-                *g = (1.0 / (e[k] + f * (e[k + 1] - e[k]))) as f32;
+                *g = (1.0 / (slow + self.mix * (fast - slow))) as f32;
                 self.weight = if self.weight < target {
                     (self.weight + self.weight_step).min(target)
                 } else {
@@ -302,7 +292,8 @@ mod tests {
     }
 
     /// SPEED 0% leaves a loud bass sine close to a sine (crest 3.01 dB), 100% makes it denser
-    /// without the flat top of a clipper. Measured: 2.88, 1.79 and 0.65 dB at 0, 50 and 100%.
+    /// without the flat top of a clipper (CLIP: 0.15 dB). Measured: 3.00, 2.55 and 1.79 dB at 0,
+    /// 50 and 100%.
     #[test]
     fn speed_goes_from_sine_to_dense() {
         let x = sine(99.6, 10f64.powf(24.0 / 20.0), 96_000);
@@ -311,7 +302,7 @@ mod tests {
         eprintln!("crest at SPEED 0/50/100: {slow:.2} {mid:.2} {fast:.2} dB");
         assert!(slow > 2.7, "{slow}");
         assert!(slow > mid && mid > fast, "{slow} {mid} {fast}");
-        assert!(fast < 1.5, "{fast}");
+        assert!(fast < 2.0, "{fast}");
     }
 
     /// No release (#58): a click far over the threshold leaves as a scaled click, and the
@@ -320,7 +311,7 @@ mod tests {
     #[test]
     fn the_gain_comes_back_within_the_window() {
         for speed in [0.0, 50.0, 100.0] {
-            let w = (window_ms(speed) * 1e-3 * f64::from(FS)).round() as usize;
+            let w = (WINDOW_SLOW_MS * 1e-3 * f64::from(FS)).round() as usize;
             let mut x = sine(997.0, 0.5, 9_600);
             let at = 4_800;
             x[at] = 8.0;
@@ -356,14 +347,5 @@ mod tests {
             }
         }
         assert_eq!(last, 1.0);
-    }
-
-    #[test]
-    fn speed_is_logarithmic() {
-        assert!((window_ms(0.0) - WINDOW_SLOW_MS).abs() < 1e-9);
-        assert!((window_ms(100.0) - WINDOW_FAST_MS).abs() < 1e-9);
-        let mid = (WINDOW_SLOW_MS * WINDOW_FAST_MS).sqrt();
-        assert!((window_ms(50.0) - mid).abs() < 1e-9);
-        assert!((mid - 0.65).abs() < 0.01, "{mid}");
     }
 }

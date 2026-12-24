@@ -143,14 +143,23 @@ Measured (`crates/dsp/tests/clipper.rs`; the full matrices and the sweep run wit
 
 `clip_mode` switches the CLIPPER section between CLIP (§3) and TRANSPARENT CLIP. Code: `crates/dsp/src/clipper/transparent.rs`. It is a very fast gain stage instead of a waveshaper: it turns the wave down instead of cutting it, so a sine stays close to a sine and few harmonics appear. No filter shapes the tone.
 
-- `gain = 1 / max(1, peak(|L|, |R|) / T)`, linked, then hold+box lookahead envelopes (window W: down into a peak in W, back up in W), aligned to the clipper's latency. There is no separate release (#58): the gain recovers within the window, as Flatline's CLIP+ does. Five windows run side by side (SPEED 0, 25, 50, 75, 100%); SPEED in between mixes the two nearest. The total latency is the same in both modes; switching runs both stages side by side until the incoming one is ready and then mixes their outputs over 10 ms, so the limiter never sees an unclipped gap.
-- SPEED is the only control: window 3 ms at 0%, 0.14 ms at 100% (logarithmic, 0.65 ms at the default 50%). DETAIL, SHAPE and SYMMETRY belong to CLIP and are hidden.
+- `gain = 1 / max(1, peak(|L|, |R|) / T)`, linked, then hold+box lookahead envelopes (window W: down into a peak in W, back up in W) with 4.5 ms and 0.65 ms windows, mixed linearly by SPEED and aligned to the clipper's latency (at 96k the latency limits the long window to 4.0 ms). There is no separate release (#58): the gain recovers within the window, as Flatline's CLIP+ does. The total latency is the same in both modes; switching runs both stages side by side until the incoming one is ready and then mixes their outputs over 10 ms, so the limiter never sees an unclipped gap.
+- SPEED is the only control: 0% is the 4.5 ms window, 100% the 0.65 ms one. Default 50%. DETAIL, SHAPE and SYMMETRY belong to CLIP and are hidden.
 - The threshold is the same as for CLIP (BALANCE applies). The trim belongs to CLIP and is off; the limiter and TP safety follow as usual, so the ceiling guarantee does not change.
-- Pumping (#58, `crates/dsp/tests/pumping.rs`): a 1 kHz pad 30 dB under a kick + 55 Hz bass, modulation of the pad's level from 2 to 30 Hz at Push +6 / +9 dB. SPEED 50: 6.8% / 11.5% (with the old 5.5 ms release 13.2% / 20.8%); SPEED 0: 11.9% / 19.4% (old 120 ms release 19.6% / 27.9%); CLIP 16.2% / 24.4%. Holding the gain for a bass period and releasing slowly pumped more (17–21% at +6) and cost 0.7–3 LU.
-- The price is distortion of the bass: THD of a 50 Hz sine at Push +6, SPEED 50: −14.5 dB (old −20.0, CLIP −14.4), SPEED 0: −21.5 dB (old −38.4); SMPTE IMD at SPEED 50 −12.6 dB (old −19.8, CLIP −10.3). Loudness at the same ceiling went up: +0.3 to +1.4 LU on the test corpus at Push +12.
-- Before #58 (release 120 → 0.25 ms, windows 1 and 0.25 ms): 99.6 Hz sine at Push +24 dB, crest factor (a sine has 3.01 dB, a square 0): CLIP 0.16 dB; TRANSPARENT 2.95 dB at SPEED 0, 1.00 dB at SPEED 100 (now 2.88 / 1.79 / 0.65 dB at SPEED 0 / 50 / 100, ride alone).
-- Spectrum change against a limiter-only chain at a −4 LUFS target, 2–6 / 6–12 / 12–20 kHz, dB: drum & bass loop CLIP +3.5 / +3.1 / +2.8, SPEED 50 +0.4 / +0.1 / −0.3, SPEED 100 +1.6 / +1.2 / +0.7; kick + bass CLIP +3.8 / +3.9 / +3.9, SPEED 50 +0.2 / −0.3 / −0.7, SPEED 100 +1.4 / +1.2 / +0.6.
-- The price is loudness. Reached at the −4 LUFS target: drum & bass loop CLIP −4.09, SPEED 100 −4.56, SPEED 50 −5.25, SPEED 0 −7.2 LUFS; kick + bass −4.03, −4.26 and −6.6 LUFS at SPEED 100, 50 and 0. A slow gain also pumps. Low mids on kick + bass still rise at SPEED 100 (+11.4 dB, CLIP +11.8, SPEED 50 +5.2): that is distortion of the bass by a gain faster than its period.
+- The trade-off is pumping against bass distortion. Pumping (`crates/dsp/tests/pumping.rs`): a 1 kHz pad 30 dB under a kick + 55 Hz bass, modulation of the pad's level from 2 to 30 Hz. Distortion: THD of a 50 Hz sine, its harmonics above 1 kHz, SMPTE IMD (60 Hz + 7 kHz, 4:1). All at Push +6 dB, default chain:
+
+  | | Pump 2–30 Hz | THD 50 Hz | above 1 kHz | IMD | LUFS |
+  |---|---|---|---|---|---|
+  | SPEED 0% | 13.2% | −27.7 dB | −77.6 dB | −30.4 dB | −6.67 |
+  | SPEED 50% | 10.7% | −19.7 | −67.6 | −18.7 | −6.51 |
+  | SPEED 100% | 6.8% | −14.5 | −56.6 | −12.6 | −6.29 |
+  | Before #58, SPEED 0 / 50 / 100% (release 120 / 5.5 / 0.25 ms) | 19.6 / 13.2 / 12.6% | −38.4 / −20.0 / −14.0 | −80.5 / −58.3 / −50.6 | −34.2 / −19.8 / −12.8 | −7.95 / −6.58 / −6.19 |
+  | CLIP | 16.2% | −14.4 | −84.7 | −10.3 | −6.20 |
+
+  At Push +9 the default moves the pad 17.7% (before 20.8%). Holding the gain for a bass period and releasing slowly (option 2 of #58) pumped more (17–21% at +6) and cost 0.7–3 LU. Windows shorter than 0.65 ms only add distortion and pump more again (0.14 ms: 15.9%).
+- 99.6 Hz sine at Push +24 dB, crest factor (a sine has 3.01 dB, a square 0), ride alone: TRANSPARENT 3.00 / 2.55 / 1.79 dB at SPEED 0 / 50 / 100; CLIP 0.15 dB.
+- Loudness at the same ceiling, test corpus at Push +12, SPEED 50 against the old release: −0.03 to +0.39 LU (pink noise +0.29, vocal +0.39, drum loop +0.13).
+- Before #58 (measured with the one-pole release; not repeated): spectrum change against a limiter-only chain at a −4 LUFS target, 2–6 / 6–12 / 12–20 kHz, dB: drum & bass loop CLIP +3.5 / +3.1 / +2.8, SPEED 50 +0.4 / +0.1 / −0.3, SPEED 100 +1.6 / +1.2 / +0.7; kick + bass CLIP +3.8 / +3.9 / +3.9, SPEED 50 +0.2 / −0.3 / −0.7, SPEED 100 +1.4 / +1.2 / +0.6. Loudness reached at the −4 LUFS target: drum & bass loop CLIP −4.09, SPEED 100 −4.56, SPEED 50 −5.25, SPEED 0 −7.2 LUFS; kick + bass −4.03, −4.26 and −6.6 LUFS at SPEED 100, 50 and 0.
 
 ## 3b. ATTACK (#45, #46)
 
