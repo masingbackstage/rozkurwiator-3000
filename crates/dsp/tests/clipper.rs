@@ -192,6 +192,10 @@ fn bass_and_tone(fs: f64, len: usize, tone: bool) -> Vec<f32> {
     to_f32(&x)
 }
 
+/// DETAIL 0% against an independent clipper: at 2x and above the anti-aliased residual-form
+/// reference above (-129 to -133 dB), at 1x a plain memoryless `clamp` of the delayed input,
+/// which the clipper matches to within one rounding of the residual (`d + (clip(d) − d)` in
+/// `f32`, measured 6e-8).
 #[test]
 fn detail_zero_matches_reference_hard_clipper() {
     let fs = 48_000.0;
@@ -201,7 +205,17 @@ fn detail_zero_matches_reference_hard_clipper() {
     let trim_lat = c.latency_samples() - (96 + 48 + latency_samples(RateFamily::Hz48k));
     for factor in [1, 2, 4, 8, 16] {
         let y = run(&x, fs, factor, &params(100.0, 0.0, 0.0), false);
-        let r = reference_hard_clip(&x, fs, factor, t);
+        let r = if factor == 1 {
+            let lat = latency_samples(RateFamily::Hz48k);
+            (0..x.len())
+                .map(|n| {
+                    let d = if n >= lat { x[n - lat] } else { 0.0 };
+                    d.clamp(-t as f32, t as f32)
+                })
+                .collect()
+        } else {
+            reference_hard_clip(&x, fs, factor, t)
+        };
         let shift = 96 + 48 + trim_lat;
         let err = y[shift..]
             .iter()
@@ -217,7 +231,165 @@ fn detail_zero_matches_reference_hard_clipper() {
             lin_to_db(clip)
         );
         assert!(clip > 0.5, "reference did not clip");
-        assert!(lin_to_db(err) < -100.0, "{factor}x: {} dB", lin_to_db(err));
+        if factor == 1 {
+            assert!(err <= f32::EPSILON, "1x: {err:e}");
+        } else {
+            assert!(lin_to_db(err) < -100.0, "{factor}x: {} dB", lin_to_db(err));
+        }
+    }
+}
+
+/// Program-like material for the 1x tests: kicks on a bass, a pad, hats, noise and isolated
+/// one-sample clicks, peaking about 12 dB over the threshold.
+fn loud_program(fs: f64, len: usize) -> Vec<f32> {
+    let mut state: u64 = 0x2545_f491_4f6c_dd1d;
+    let mut noise = move || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        (state >> 11) as f64 / (1u64 << 53) as f64 * 2.0 - 1.0
+    };
+    (0..len)
+        .map(|n| {
+            let t = n as f64 / fs;
+            let beat = (t * 2.0).fract();
+            let kick =
+                (-beat * 25.0).exp() * (TAU * (50.0 + 80.0 * (-beat * 40.0).exp()) * t).sin();
+            let bass = 0.5 * (TAU * 55.0 * t).sin();
+            let pad = 0.3 * (TAU * 440.0 * t).sin() + 0.15 * (TAU * 3150.0 * t).sin();
+            let hat = if (t * 8.0).fract() < 0.03 {
+                0.6 * noise()
+            } else {
+                0.0
+            };
+            let click = if n % 7919 == 3000 { 2.5 } else { 0.0 };
+            (1.6 * (kick + bass + pad + hat + 0.1 * noise()) + click) as f32
+        })
+        .collect()
+}
+
+/// At 1x with DETAIL 0% the clipper is a memoryless clipper (#57): its output is the static
+/// curve ([`transfer`]) of the delayed input, sample by sample, for every SHAPE and polarity,
+/// including one-sample clicks. The only difference is the `f32` rounding of the residual and
+/// the tables' interpolation (below 1e-9): at most 1.2e-7 here. As shipped, with the trim on:
+/// after a memoryless clip the trim reads sample peaks only, which never exceed its target, so
+/// it passes the signal unchanged. Trim on or off and needle stage on or off (it does not run
+/// at 1x) give the same output, bit for bit. SYMMETRY 0% (with SYMMETRY the clip error's DC
+/// is removed, which moves the output off the curve by up to that DC).
+#[test]
+fn one_x_detail_zero_is_memoryless() {
+    for fs in [44_100.0f32, 48_000.0] {
+        let x = loud_program(f64::from(fs), 30_000);
+        for shape in [100.0, 97.0, 75.0, 30.0, 0.0] {
+            let p = params(shape, 0.0, 0.0);
+            let mut outs = Vec::new();
+            for (trim, needle) in [(true, true), (true, false), (false, true)] {
+                let mut c = DetailClipper::new(fs, 512);
+                c.set_params(&p);
+                c.set_oversampling(1);
+                c.set_trim_enabled(trim);
+                c.set_needle_enabled(needle);
+                let (mut l, mut r) = (x.clone(), x.iter().map(|v| -v).collect::<Vec<_>>());
+                for (lc, rc) in l.chunks_mut(300).zip(r.chunks_mut(300)) {
+                    c.process(lc, rc);
+                }
+                let lat = c.latency_samples();
+                let mut err = 0.0f32;
+                for n in lat..x.len() {
+                    let d = x[n - lat];
+                    err = err.max((l[n] - transfer(d, &p)).abs());
+                    err = err.max((r[n] - transfer(-d, &p)).abs());
+                }
+                println!(
+                    "1x memoryless, {fs} Hz, SHAPE {shape}%, trim {trim}, needle {needle}: max error {err:e}"
+                );
+                assert!(err <= 2.0 * f32::EPSILON, "{fs} Hz SHAPE {shape}%: {err:e}");
+                outs.push((l, r));
+            }
+            assert!(
+                outs[0] == outs[1],
+                "{fs} Hz SHAPE {shape}%: the needle stage changed the 1x output"
+            );
+            assert!(
+                outs[0] == outs[2],
+                "{fs} Hz SHAPE {shape}%: the trim changed the 1x output"
+            );
+        }
+    }
+}
+
+/// Needles inside an oversampling switch between 1x and a higher factor (#57): the needle
+/// stage runs for the whole switch and the new path's crossfade waits until every needle it
+/// did not ride has left the clipper, so a needle stays a needle. Isolated ±4 and ±6 every
+/// 97 samples (more than ±1 ms apart), the switch at 0.25 s, needles all through warm-up and
+/// crossfade. Every needle's neighbours stay within 1e-3 of the larger of the two steady
+/// renders, the needle keeps its sign and its size stays within 0.1·T below and 0.01·T above
+/// them, and no sample passes the
+/// trim's target. The needle stage's level at 1x shows during the switch only (SHAPE 0%
+/// DETAIL 100%: 0.89 against 0.98 steady). A gain ramp along the crossfade (the first
+/// version) lagged the crossfade by the dry delay and left neighbours up to 0.65·T.
+#[test]
+fn needles_survive_a_1x_switch() {
+    let fs = 48_000.0;
+    let len = 24_000;
+    // The switch, at a block boundary.
+    let at = 188 * 64;
+    let x: Vec<f32> = (0..len)
+        .map(|i| match (i % 97 == 5, (i / 97) % 2) {
+            (false, _) => 0.0,
+            (true, 0) => 4.0,
+            (true, _) => -6.0,
+        })
+        .collect();
+    let render = |p: &ClipperParams, from: u32, to: u32| {
+        let mut c = DetailClipper::new(fs, 256);
+        c.set_params(p);
+        c.set_oversampling(from);
+        let (mut l, mut r) = (x.clone(), x.clone());
+        for (i, (a, b)) in l.chunks_mut(64).zip(r.chunks_mut(64)).enumerate() {
+            if i * 64 == at {
+                c.set_oversampling(to);
+            }
+            c.process(a, b);
+        }
+        (l, c.latency_samples())
+    };
+    let target = db_to_lin(TRIM_HEADROOM_DB);
+    for (shape, detail) in [(100.0, 0.0), (75.0, 50.0), (0.0, 100.0)] {
+        let p = ClipperParams {
+            on: true,
+            ceiling_db: 0.0,
+            shape,
+            detail,
+            symmetry: 0.0,
+        };
+        for (from, to) in [(1, 2), (2, 1), (1, 8), (8, 1)] {
+            let (sw, lat) = render(&p, from, to);
+            let (s1, _) = render(&p, from, from);
+            let (s2, _) = render(&p, to, to);
+            let case = format!("SHAPE {shape} DETAIL {detail} {from}x -> {to}x");
+            let (mut main, mut near) = (0.0f32, 0.0f32);
+            for i in (at - 1_000..at + 2_000).filter(|i| i % 97 == 5) {
+                let o = i + lat;
+                let (a1, a2) = (s1[o].abs(), s2[o].abs());
+                let v = sw[o].abs();
+                assert!(sw[o] * x[i] > 0.0, "{case}: polarity at {i}");
+                main = main
+                    .max((v - a1.max(a2)) / 0.01)
+                    .max((a1.min(a2) - v) / 0.1);
+                for j in [o - 3, o - 2, o - 1, o + 1, o + 2, o + 3] {
+                    near = near.max(sw[j].abs() - s1[j].abs().max(s2[j].abs()));
+                }
+            }
+            let sp = sw.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+            println!("{case}: needle {main:.3} of its bound, neighbours +{near:.1e}, SP {sp:.4}");
+            assert!(main <= 1.0, "{case}: needle off the steady renders");
+            assert!(
+                near <= 1e-3,
+                "{case}: neighbours {near:e} over the steady renders"
+            );
+            assert!(sp <= target, "{case}: sample peak {sp}");
+        }
     }
 }
 
@@ -473,6 +645,10 @@ fn ceiling_case(fs: f32, factor: u32, p: &ClipperParams, drives: &[f32], secs: f
 /// move between samples, so the detector reads slightly more than it predicted; the error
 /// grows with the size of the correction. The limiter after the trim (M4) owns the final
 /// true-peak ceiling.
+///
+/// At 1x the clip is memoryless and the trim reads sample peaks only (#57): a plain clip
+/// reads up to +6 dB over T between samples, and that true peak is the limiter's and HARD
+/// LIMIT's. There only the sample peak is asserted.
 const TP_TOLERANCE_DB: f32 = 0.05;
 
 #[test]
@@ -488,7 +664,9 @@ fn ceiling_holds() {
             let p = params(shape, detail, symmetry);
             let (sp, tp) = ceiling_case(48_000.0, factor, &p, &[0.0, 12.0], 0.3);
             println!("ceiling {factor}x {shape}/{detail}/{symmetry}: SP {sp:+.4} TP {tp:+.4} dB");
-            worst = worst.max(tp - TRIM_HEADROOM_DB - TP_TOLERANCE_DB);
+            if factor > 1 {
+                worst = worst.max(tp - TRIM_HEADROOM_DB - TP_TOLERANCE_DB);
+            }
         }
     }
     assert!(worst <= 0.0, "true peak {worst:+.4} dB over the tolerance");
@@ -512,7 +690,9 @@ fn ceiling_holds_full_matrix() {
                 }
             }
             println!("ceiling {fs} Hz {factor}x: worst SP {wsp:+.4} dB, TP {wtp:+.4} dB re T");
-            worst = worst.max(wtp - TRIM_HEADROOM_DB - TP_TOLERANCE_DB);
+            if factor > 1 {
+                worst = worst.max(wtp - TRIM_HEADROOM_DB - TP_TOLERANCE_DB);
+            }
         }
     }
     assert!(worst <= 0.0, "true peak {worst:+.4} dB over the tolerance");

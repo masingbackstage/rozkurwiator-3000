@@ -601,6 +601,13 @@ impl Engine {
         self.clipper.set_trim_enabled(enabled);
     }
 
+    /// Diagnostic: switches the clipper's needle stage (#57; it only ever runs at 2x and
+    /// above). For measurements of what the clipper itself does to an impulse; `prepare` turns
+    /// it back on.
+    pub fn set_clipper_needle_enabled(&mut self, enabled: bool) {
+        self.clipper.set_needle_enabled(enabled);
+    }
+
     /// Latency in samples that the host must compensate for.
     ///
     /// Constant for a given sample rate: it does not depend on oversampling, lookahead,

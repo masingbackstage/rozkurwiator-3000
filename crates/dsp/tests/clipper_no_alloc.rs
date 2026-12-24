@@ -50,8 +50,9 @@ fn clipper_does_not_allocate() {
     drop(old);
 }
 
-/// The needle stage (#57) in its active path, at every factor and through a reset: impulses
-/// every 300 samples far over the threshold, in silence.
+/// The needle stage (#57) in its active path, at every factor, through a reset and through
+/// switches between 1x and higher factors: impulses every 300 samples far over the threshold,
+/// in silence.
 #[test]
 fn needles_do_not_allocate() {
     let mut c = DetailClipper::new(48_000.0, 256);
@@ -78,15 +79,28 @@ fn needles_do_not_allocate() {
                     c.process(&mut left, &mut right);
                     c.process(&mut left[..7], &mut right[..7]);
                 }
-                let at = 17 + c.latency_samples();
-                first.get_or_insert([left[at - 1], left[at], left[at + 1]]);
+                if factor == 2 {
+                    let at = 17 + c.latency_samples();
+                    first.get_or_insert([left[at - 1], left[at], left[at + 1]]);
+                }
             }
             c.reset();
         }
+        // Switches between 1x and higher factors with needles in warm-up and crossfade,
+        // where the needle stage runs for the whole switch and the trim blends its readings.
+        for factor in [1, 2, 1, 8, 4, 1] {
+            c.set_oversampling(factor);
+            for _ in 0..2 {
+                left.copy_from_slice(&impulses);
+                right.copy_from_slice(&impulses);
+                c.process(&mut left, &mut right);
+            }
+        }
     });
     assert_eq!(violation_count(), 0, "allocation with needles");
-    // The needle left as a scaled impulse at the threshold: the stage really ran (without it,
-    // the 1x clip error spreads to the neighbours).
+    // At 2x the needle left as a scaled impulse at the threshold: the stage really ran
+    // (without it, the decimation filter spreads the clip error to the neighbours; at 1x the
+    // stage is off and the memoryless clip does the same by itself).
     let [before, at, after] = first.unwrap();
     assert!((at - 1.0).abs() < 0.01, "{at}");
     assert!(

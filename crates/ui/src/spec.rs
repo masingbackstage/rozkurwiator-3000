@@ -313,7 +313,7 @@ static SPECS: [ParamSpec; PARAM_COUNT] = [
         kind: Kind::Choice(OVERSAMPLING_CHOICES),
         default: 3.0,
         color: theme::NEUTRAL,
-        hint: "Oversampling for saturation and clipper. Higher means less aliasing, more CPU and more latency.",
+        hint: "1x: plain clipper, no anti-aliasing (also 2x at 88.2/96k, 4x at 176.4/192k, 8x at 352.8/384k). Above +18 dB PUSH use 2x or more. Higher: less aliasing, more CPU, same latency.",
     },
     ParamSpec {
         key: "offline16",

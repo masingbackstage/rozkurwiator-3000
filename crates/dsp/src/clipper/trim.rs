@@ -37,6 +37,15 @@
 //! from cycle to cycle (a hard clip's corner rings through the decimation filter a little
 //! differently every time) any correction would follow that jitter and add inharmonic lines.
 //!
+//! After a memoryless clip (effective 1x, #57) the clipper asks for [`Reading::SamplePeak`]:
+//! the detector's interpolated values are ignored and only the samples count. A memoryless
+//! clip never puts a sample above the threshold, so the trim is then an exact no-op (`s = 0`,
+//! `g = 1`, the output is the delayed input bit for bit) and true peak is left to the limiter
+//! and HARD LIMIT. A plain clip reads +1 to +6 dB over the threshold between samples, and a
+//! true-peak trim would correct most of a hot program's high band by up to −10 dB, which
+//! would make 1x anything but a plain clipper. Along a switch between 1x and a higher factor
+//! [`Reading::Mix`] blends the two readings with the switch's crossfade.
+//!
 //! On steady high tones the gain follows the detector's reading, which beats slowly against
 //! the sample grid, so it adds small sidebands (-38 dB re the tone on a clipped 12 kHz sine,
 //! -50 to -56 dB at 5–7 kHz). That is a property of any sample-grid true-peak control; the
@@ -54,6 +63,18 @@ const TRIM_CHUNK: usize = 64;
 /// Lookahead of the trim in samples at `sample_rate`.
 pub fn trim_lookahead(sample_rate: f32) -> usize {
     ((TRIM_MS * 1e-3 * f64::from(sample_rate)).round() as usize).max(1)
+}
+
+/// What the trim treats as the signal's peak.
+#[derive(Debug, Clone, Copy)]
+pub enum Reading<'a> {
+    /// The 4x BS.1770 reading: samples and the reconstruction between them.
+    TruePeak,
+    /// The samples only.
+    SamplePeak,
+    /// Per sample, `w` of the true-peak reading and `1 − w` of the sample reading (each
+    /// side's peak is blended before the excess is taken).
+    Mix(&'a [f32]),
 }
 
 /// One channel of the trim stage.
@@ -139,21 +160,49 @@ impl Trim {
     /// [`Trim::process_sample_weighted`] over a block in place, with `weights[i]` for
     /// `x[i]`, or weight 0 everywhere when `active` is false.
     pub fn process_block(&mut self, x: &mut [f32], target: f32, weights: &[f32], active: bool) {
-        let n = x.len().min(weights.len());
+        self.process_block_reading(x, target, weights, active, Reading::TruePeak);
+    }
+
+    /// [`Trim::process_block`] with the peak read as `reading` (for [`Reading::Mix`], one
+    /// weight per sample of `x`).
+    pub fn process_block_reading(
+        &mut self,
+        x: &mut [f32],
+        target: f32,
+        weights: &[f32],
+        active: bool,
+        reading: Reading,
+    ) {
+        let mut n = x.len().min(weights.len());
+        if let Reading::Mix(w) = reading {
+            n = n.min(w.len());
+        }
         let mut start = 0;
         while start < n {
             let m = TRIM_CHUNK.min(n - start);
+            let reading = match reading {
+                Reading::Mix(w) => Reading::Mix(&w[start..start + m]),
+                r => r,
+            };
             self.process_chunk(
                 &mut x[start..start + m],
                 target,
                 &weights[start..start + m],
                 active,
+                reading,
             );
             start += m;
         }
     }
 
-    fn process_chunk(&mut self, x: &mut [f32], target: f32, weights: &[f32], active: bool) {
+    fn process_chunk(
+        &mut self,
+        x: &mut [f32],
+        target: f32,
+        weights: &[f32],
+        active: bool,
+        reading: Reading,
+    ) {
         let m = x.len();
         let t = f64::from(target);
         let len = self.ring.len();
@@ -179,16 +228,28 @@ impl Trim {
             // do not make the interval one-signed: between them the reconstruction can cross
             // zero, and once the shift lifts the other side that crossing becomes the peak.
             let a = tp_s[k];
-            let b = past(&self.ring, self.pos, self.det_latency + 1);
-            let (mut pp, mut pn) = (tp_hi[k].max(a), tp_lo[k].max(-a));
-            // Across a sign change the peak counts for both sides. That is not needed for the
-            // bound, but the gain it brings covers the shift's variation under the
-            // interpolator's side lobes (without it, 48 kHz 8x/16x read 0.036 dB instead of
-            // 0.017 dB over T on the full matrix in `tests/clipper.rs`).
-            if a * b < 0.0 {
-                pp = pp.max(pn);
-                pn = pp;
-            }
+            let true_peak = || {
+                let b = past(&self.ring, self.pos, self.det_latency + 1);
+                let (mut pp, mut pn) = (tp_hi[k].max(a), tp_lo[k].max(-a));
+                // Across a sign change the peak counts for both sides. That is not needed for
+                // the bound, but the gain it brings covers the shift's variation under the
+                // interpolator's side lobes (without it, 48 kHz 8x/16x read 0.036 dB instead
+                // of 0.017 dB over T on the full matrix in `tests/clipper.rs`).
+                if a * b < 0.0 {
+                    pp = pp.max(pn);
+                    pn = pp;
+                }
+                (pp, pn)
+            };
+            let (pp, pn) = match reading {
+                Reading::TruePeak => true_peak(),
+                Reading::SamplePeak => (a, -a),
+                Reading::Mix(w) => {
+                    let (pp, pn) = true_peak();
+                    let w = w[k];
+                    (a + w * (pp - a), -a + w * (pn + a))
+                }
+            };
             let (pp, pn) = (f64::from(pp), f64::from(pn));
             // A shift `s` moves a detector phase by `G·s`, with `G` its DC gain (0.973 to 1.002
             // for the BS.1770 filter). Excess is scaled by `1/G_min` so every phase comes down

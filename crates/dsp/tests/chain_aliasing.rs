@@ -205,6 +205,13 @@ fn tone_lines(p: &EngineParams) -> [f64; 3] {
 /// jitter into lines up to -79 dB at 8x (SHAPE 97%: -100, -104, -118 dB). Without the limiter
 /// the trim leaves 0.2 dB alone (#61): with 0.1 dB, the overshoot at Push +24 (0.107 dB at 8x)
 /// made lines at -82 dB, and with HARD LIMIT riding it at the ceiling, -78 dB.
+///
+/// At 2x and above. At 1x the clip is memoryless (#57): a hard clip's harmonics above Nyquist
+/// fold back unfiltered, and some land between the tone's harmonics, while SHAPE 97% has far
+/// weaker high harmonics. That is aliasing, not the trim's jitter this test is about, so 1x
+/// only has to stay below -80 dB (measured SHAPE 100% -96.2 / -96.2 / -95.1 dB at Push +12,
+/// -84.4 / -83.2 / -83.2 at +24, -86.7 / -85.3 / -85.2 at +24 with saturation; SHAPE 97%
+/// -97 to -117 dB). With the averaged ADAA1 of alpha.4, 1x read like 2x.
 #[test]
 fn shape_100_is_as_clean_as_shape_97() {
     for (push_db, sat_on) in [(12.0, false), (24.0, false), (24.0, true)] {
@@ -230,6 +237,14 @@ fn shape_100_is_as_clean_as_shape_97() {
                 "Push +{push_db} SAT {sat_on} {os:?}: SHAPE 97% {soft:.1?} dB, SHAPE 100% {hard:.1?} dB"
             );
             for band in 0..3 {
+                if os == Oversampling::X1 {
+                    assert!(
+                        hard[band] < -80.0,
+                        "Push +{push_db} SAT {sat_on} 1x band {band}: SHAPE 100% {:.1} dB",
+                        hard[band]
+                    );
+                    continue;
+                }
                 assert!(
                     hard[band] <= soft[band] + 3.0 && hard[band] < -95.0,
                     "Push +{push_db} SAT {sat_on} {os:?} band {band}: SHAPE 100% {:.1} dB vs 97% {:.1} dB",
