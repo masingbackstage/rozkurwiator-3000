@@ -3277,17 +3277,17 @@ mod tests {
                 output.textures_delta.clear();
             };
             let press = |y: f32, pressed| Event::PointerButton {
-                pos: pos2(489.0, y),
+                pos: pos2(394.0, y),
                 button: egui::PointerButton::Primary,
                 pressed,
                 modifiers: Modifiers::NONE,
             };
-            let at = |y: f32| Event::PointerMoved(pos2(489.0, y));
-            run(&mut editor, &mut host, vec![at(570.0)]);
-            run(&mut editor, &mut host, vec![at(570.0)]);
-            run(&mut editor, &mut host, vec![press(570.0, true)]);
-            run(&mut editor, &mut host, vec![at(560.0)]);
-            run(&mut editor, &mut host, vec![at(550.0)]);
+            let at = |y: f32| Event::PointerMoved(pos2(394.0, y));
+            run(&mut editor, &mut host, vec![at(598.0)]);
+            run(&mut editor, &mut host, vec![at(598.0)]);
+            run(&mut editor, &mut host, vec![press(598.0, true)]);
+            run(&mut editor, &mut host, vec![at(588.0)]);
+            run(&mut editor, &mut host, vec![at(578.0)]);
             run(&mut editor, &mut host, vec![]);
             let shape = ParamId::ClipShape;
             assert_eq!(host.log, [("begin", shape)]);
@@ -3297,7 +3297,7 @@ mod tests {
             } else {
                 host.values[ParamId::ClipMode.index()] = 1.0;
                 run(&mut editor, &mut host, vec![]);
-                run(&mut editor, &mut host, vec![press(550.0, false)]);
+                run(&mut editor, &mut host, vec![press(578.0, false)]);
             }
             assert_eq!(host.log, [("begin", shape), ("end", shape)]);
             assert!(!editor.undo.is_open(shape));
@@ -3350,7 +3350,7 @@ mod tests {
         for id in ParamId::MODULE_BYPASSES {
             let p = center(id.key());
             // In the title strip, right of the middle of the module.
-            assert!((474.0..494.0).contains(&p.y), "{id:?} at {p:?}");
+            assert!((446.0..466.0).contains(&p.y), "{id:?} at {p:?}");
             for want in [1.0, 0.0] {
                 run(&mut editor, &mut host, vec![Event::PointerMoved(p)]);
                 run(&mut editor, &mut host, vec![left(p, true)]);
@@ -3698,5 +3698,115 @@ mod tests {
         );
         // Release is skewed: the knob centre shows the geometric mean.
         assert_eq!(ParamId::LimRel.format(0.5), "71 ms");
+    }
+
+    /// The big readout flashes when it reaches the target, then stays red, and re-arms only
+    /// once the loudness has dropped clearly below the target (#60).
+    #[test]
+    fn target_alarm_flashes_then_holds_then_rearms() {
+        let mut alarm = TargetAlarm::default();
+        alarm.update(-9.0, -6.0, 0.0);
+        assert!(!alarm.red(0.0));
+        alarm.update(f32::NEG_INFINITY, -6.0, 0.5);
+        assert!(!alarm.red(0.5));
+        alarm.update(-5.9, -6.0, 1.0);
+        // Flashing: on, off, on at 4 Hz.
+        assert!(alarm.red(1.0));
+        assert!(!alarm.red(1.2));
+        assert!(alarm.red(1.3));
+        // Then steady.
+        for t in [2.5, 2.6, 2.7, 3.0] {
+            assert!(alarm.red(t), "{t}");
+        }
+        // Hovering just under the target keeps it, without a new flash.
+        alarm.update(-6.3, -6.0, 3.0);
+        assert!(alarm.red(3.0));
+        // Clearly below: off, and the next time it flashes again.
+        alarm.update(-6.6, -6.0, 4.0);
+        assert!(!alarm.red(4.0));
+        alarm.update(-6.0, -6.0, 5.0);
+        assert!(alarm.red(5.0));
+        assert!(!alarm.red(5.2));
+        // NaN never fires it.
+        let mut quiet = TargetAlarm::default();
+        quiet.update(f32::NAN, -6.0, 0.0);
+        assert!(!quiet.red(0.0));
+    }
+
+    /// The display's dropdown switches WAVEFORM and SCOPE; the readout's switches what the big
+    /// number shows (#60).
+    #[test]
+    fn display_and_readout_dropdowns() {
+        let ctx = Context::default();
+        let mut editor = EditorUi::new(None);
+        editor.setup(&ctx);
+        let mut host = LogHost {
+            values: ParamId::ALL.map(ParamId::default_normalized).to_vec(),
+            log: Vec::new(),
+            preset: String::new(),
+            menus: Vec::new(),
+        };
+        let mut frame = 0;
+        let mut run = |editor: &mut EditorUi, host: &mut LogHost, events: Vec<Event>| {
+            frame += 1;
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(
+                    pos2(0.0, 0.0),
+                    vec2(EditorUi::BASE_SIZE.0, EditorUi::BASE_SIZE.1),
+                )),
+                time: Some(f64::from(frame) / 60.0),
+                events,
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| editor.ui(ui, host, &mut NoTelemetry));
+            output.textures_delta.clear();
+        };
+        let click = |p: Pos2| {
+            vec![
+                Event::PointerMoved(p),
+                Event::PointerButton {
+                    pos: p,
+                    button: PointerButton::Primary,
+                    pressed: true,
+                    modifiers: Modifiers::NONE,
+                },
+                Event::PointerButton {
+                    pos: p,
+                    button: PointerButton::Primary,
+                    pressed: false,
+                    modifiers: Modifiers::NONE,
+                },
+            ]
+        };
+        let center = |key: &str| {
+            ctx.read_response(Id::unique(("rk", key)))
+                .unwrap()
+                .rect
+                .center()
+        };
+        let item = |i: usize| {
+            ctx.read_response(Id::unique(("rk-menu-item", i)))
+                .unwrap()
+                .rect
+                .center()
+        };
+        run(&mut editor, &mut host, vec![]);
+        run(&mut editor, &mut host, vec![]);
+        assert_eq!(editor.tab, Tab::Waveform);
+        assert_eq!(editor.readout, Readout::ShortTerm);
+        run(&mut editor, &mut host, click(center("display-mode")));
+        run(&mut editor, &mut host, vec![]);
+        assert_eq!(editor.menu, Some(Menu::Display));
+        run(&mut editor, &mut host, click(item(1)));
+        run(&mut editor, &mut host, vec![]);
+        assert_eq!(editor.tab, Tab::Scope);
+        assert_eq!(editor.menu, None);
+        run(&mut editor, &mut host, click(center("readout")));
+        run(&mut editor, &mut host, vec![]);
+        assert_eq!(editor.menu, Some(Menu::Readout));
+        run(&mut editor, &mut host, click(item(1)));
+        run(&mut editor, &mut host, vec![]);
+        assert_eq!(editor.readout, Readout::Integrated);
+        assert!(host.log.is_empty());
     }
 }
