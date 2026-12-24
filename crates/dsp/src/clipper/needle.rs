@@ -21,10 +21,9 @@
 //! it is turned down to `max(K·a, 1)`: to the threshold when it stands alone, so the curve
 //! has nothing left to clip. A periodic wave always has another peak of about the same height
 //! within `R` (every period up to 1 ms), so tones, a clipped bass or a sweep never reach
-//! the stage, and nothing changes for them, bit for bit (`g = 1` exactly). On the test
-//! corpus it acts only on a few peaks of the pink noise and the drum loop: the output
-//! changes by −37 dB or less re the output (pink noise, Push +18 dB, hard clip at 1x), the
-//! loudness by under 0.01 dB.
+//! the stage, and nothing changes for them, bit for bit (`g = 1` exactly). Neither do noise
+//! and noisy drums (white noise, snares, hats, cymbals): no peak of theirs stands `K` out of
+//! its surroundings. What is left is a real click or an analyser's impulse.
 //!
 //! The stage looks `R + W − 1` samples ahead, which fits in the split's delay, so the
 //! clipper's latency does not change. Its gain goes to the delayed input in front of the
@@ -47,8 +46,13 @@ pub const NEEDLE_RING_MS: f64 = 1.0;
 /// Length of the gain's ramp into and out of a needle, ms.
 pub const NEEDLE_RAMP_MS: f64 = 0.1;
 /// A needle has to stand this far above every other sample within the ring, and is turned
-/// down to this multiple of the largest one (or to the threshold, if that is higher): 1 dB.
-pub const NEEDLE_KNEE: f64 = 1.122_018_454_301_963_3;
+/// down to this multiple of the largest one (or to the threshold, if that is higher): 8 dB.
+/// The peaks of noise stand out of their surroundings by less. 1 dB caught them all the time
+/// and replaced part of the anti-aliased clip of noise, snares, hats and cymbals with a
+/// base-rate gain, which filled the notches of a noise power ratio test by up to 3 dB. 6 dB
+/// still rode about two peaks in 10 s of white noise, a decaying snare or a cymbal, 7 dB one
+/// of the snare's and the cymbal's (`noise_and_drums_pass`).
+pub const NEEDLE_KNEE: f64 = 2.511_886_431_509_580_6;
 
 /// Samples handled at a time.
 const PIECE: usize = 64;
@@ -304,6 +308,74 @@ mod tests {
         );
         for (s, x) in signals.iter().enumerate() {
             assert!(gains(x).iter().all(|&g| g == 1.0), "signal {s}");
+        }
+    }
+
+    /// Gaussian noise from a fixed seed (Box–Muller).
+    fn noise(n: usize, seed: u64) -> Vec<f64> {
+        let mut state = seed;
+        let mut uniform = move || {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            ((state >> 11) as f64 + 0.5) / (1u64 << 53) as f64
+        };
+        (0..n)
+            .map(|_| (-2.0 * uniform().ln()).sqrt() * (TAU * uniform()).cos())
+            .collect()
+    }
+
+    /// Noise and noise-like drums far over the threshold never reach the stage either: no
+    /// peak stands 8 dB over everything within the ring. With a 1 dB knee the stage rode
+    /// 17 532 samples of this white noise alone, with a base-rate gain in place of the
+    /// anti-aliased clip, and filled the notches of a noise power ratio test (wideband
+    /// noise, Push +4, 8x: −37.2 → −35.4 dB); with 6 dB still 18 samples of it, and of the
+    /// snare and the cymbal.
+    #[test]
+    fn noise_and_drums_pass() {
+        let n = 10 * 48_000;
+        let fs = f64::from(FS);
+        let white = noise(n, 1);
+        let hiss = noise(n, 2);
+        let period = 12_000;
+        let mut signals: Vec<(&str, Vec<f32>)> = Vec::new();
+        for rms in [0.4, 1.0, 4.0] {
+            signals.push((
+                "white noise",
+                white.iter().map(|v| (rms * v) as f32).collect(),
+            ));
+        }
+        // Hats: differenced noise (a 6 dB/oct tilt up), 40 ms decays.
+        let hats = (0..n)
+            .map(|i| {
+                let t = (i % (period / 2)) as f64 / fs;
+                let d = hiss[i] - if i > 0 { hiss[i - 1] } else { 0.0 };
+                (3.0 * d * (-t / 0.04).exp()) as f32
+            })
+            .collect();
+        signals.push(("hats", hats));
+        // Snare: a 190 Hz body and noise, 120 ms decay, every 250 ms from silence.
+        let snare = (0..n)
+            .map(|i| {
+                let t = (i % period) as f64 / fs;
+                let body = (TAU * 190.0 * t).sin();
+                (6.0 * (body + 1.5 * white[i]) * (-t / 0.12).exp()) as f32
+            })
+            .collect();
+        signals.push(("snare", snare));
+        // Cymbal: noise with a slow 1.5 s decay, crashed every 2 s.
+        let cymbal = (0..n)
+            .map(|i| {
+                let t = (i % 96_000) as f64 / fs;
+                let d = hiss[i] - if i > 0 { 0.5 * hiss[i - 1] } else { 0.0 };
+                (5.0 * d * (-t / 1.5).exp()) as f32
+            })
+            .collect();
+        signals.push(("cymbal", cymbal));
+        for (name, x) in &signals {
+            let g = gains(x);
+            let hit = g.iter().filter(|&&g| g != 1.0).count();
+            assert_eq!(hit, 0, "{name}: {hit} samples ridden");
         }
     }
 }

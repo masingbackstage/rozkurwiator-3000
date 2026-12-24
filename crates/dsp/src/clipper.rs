@@ -24,8 +24,9 @@
 //!   threshold (a linear analyser's impulse) down to the threshold with a 0.1 ms gain ride,
 //!   so it leaves as a scaled impulse: the anti-aliased clip below cannot take the top off a
 //!   needle one sample wide, and used to tilt the impulse response (−3 dB lows, +2 dB at
-//!   20 kHz at +12 dB). Tones, sweeps and music almost never reach it (`g = 1` exactly). It
-//!   looks ahead inside the split's delay.
+//!   20 kHz at +12 dB). Only a sample 8 dB above everything within ±1 ms counts, so tones,
+//!   sweeps, noise and drums never reach it (`g = 1` exactly), only clicks do. It looks
+//!   ahead inside the split's delay.
 //! - The split ([`split`]) runs at base rate. `xd` and `H` are upsampled by two
 //!   [`Oversampler`]s; the ride, envelope and clip run at the oversampled rate, and only the
 //!   clip's error `e` is decimated (residual form), so clean audio is only delayed.

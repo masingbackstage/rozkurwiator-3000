@@ -49,3 +49,48 @@ fn clipper_does_not_allocate() {
     assert_eq!(violation_count(), 0, "allocation on the audio thread");
     drop(old);
 }
+
+/// The needle stage (#57) in its active path, at every factor and through a reset: impulses
+/// every 300 samples far over the threshold, in silence.
+#[test]
+fn needles_do_not_allocate() {
+    let mut c = DetailClipper::new(48_000.0, 256);
+    let impulses: Vec<f32> = (0..2048)
+        .map(|i| if i % 300 == 17 { 4.0 } else { 0.0 })
+        .collect();
+    let (mut left, mut right) = (impulses.clone(), impulses.clone());
+    let mut first = None;
+    reset_violation_count();
+    assert_no_alloc(|| {
+        for factor in [1, 2, 4, 8, 16] {
+            c.set_oversampling(factor);
+            for detail in [0.0, 100.0] {
+                c.set_params(&ClipperParams {
+                    on: true,
+                    ceiling_db: 0.0,
+                    shape: 100.0,
+                    detail,
+                    symmetry: 0.0,
+                });
+                for _ in 0..3 {
+                    left.copy_from_slice(&impulses);
+                    right.copy_from_slice(&impulses);
+                    c.process(&mut left, &mut right);
+                    c.process(&mut left[..7], &mut right[..7]);
+                }
+                let at = 17 + c.latency_samples();
+                first.get_or_insert([left[at - 1], left[at], left[at + 1]]);
+            }
+            c.reset();
+        }
+    });
+    assert_eq!(violation_count(), 0, "allocation with needles");
+    // The needle left as a scaled impulse at the threshold: the stage really ran (without it,
+    // the 1x clip error spreads to the neighbours).
+    let [before, at, after] = first.unwrap();
+    assert!((at - 1.0).abs() < 0.01, "{at}");
+    assert!(
+        before.abs() < 1e-3 && after.abs() < 1e-3,
+        "{before} {after}"
+    );
+}
