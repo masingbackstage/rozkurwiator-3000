@@ -5,7 +5,7 @@
 //! defaults with Push +12 dB −3.0 to +2.1 dB, and −10.8 dB around 1 kHz at 1x.
 
 use rozkurwiator_dsp::clipper::{ClipperParams, DetailClipper};
-use rozkurwiator_dsp::{Engine, EngineParams, Oversampling};
+use rozkurwiator_dsp::{ClipMode, Engine, EngineParams, Oversampling};
 use rustfft::FftPlanner;
 use rustfft::num_complex::Complex;
 
@@ -111,6 +111,13 @@ fn default_chain_reads_flat_at_push_12() {
             EngineParams {
                 clip_shape: 100.0,
                 clip_detail: 100.0,
+                ..base
+            },
+        ),
+        (
+            "TRANSPARENT CLIP",
+            EngineParams {
+                clip_mode: ClipMode::Transparent,
                 ..base
             },
         ),
