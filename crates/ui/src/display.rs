@@ -1,4 +1,5 @@
-//! The HISTORY, SCOPE and CURVE displays, drawn into an art-resolution [`PixelBuf`].
+//! The WAVEFORM and SCOPE displays and the modules' small curve windows (#60), drawn into
+//! art-resolution [`PixelBuf`]s.
 //!
 //! Ported from the mockup's `drawHist`, `drawScope` and `drawCurve`.
 
@@ -9,16 +10,27 @@ use crate::host::{HistoryFrame, SCOPE_PRE_SECONDS, ScopeSnapshot, ScopeTriggerMo
 use crate::pixel::{PixelBuf, text_width};
 use crate::theme;
 
-/// Which display tab is shown.
+/// What the display shows, picked in its mode dropdown (#60).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Tab {
-    /// Scrolling peak and gain-reduction history.
+    /// WAVEFORM: the scrolling peak and gain-reduction history (HISTORY before #60).
     #[default]
-    History,
+    Waveform,
     /// Waveform snapshot around a transient.
     Scope,
-    /// Static transfer curve.
-    Curve,
+}
+
+impl Tab {
+    /// Both modes, in dropdown order.
+    pub const ALL: [Tab; 2] = [Tab::Waveform, Tab::Scope];
+
+    /// Name in the dropdown.
+    pub fn label(self) -> &'static str {
+        match self {
+            Tab::Waveform => "WAVEFORM",
+            Tab::Scope => "SCOPE",
+        }
+    }
 }
 
 /// One column of the history display.
@@ -167,7 +179,16 @@ pub fn draw_history(buf: &mut PixelBuf, history: &History, ceiling_db: f32) {
         buf.hdash(y(db), shade(0.45), 1, 1);
         buf.text(label, 2.0, y(db) - 6.0, theme::CV_LABEL, Some(theme::WELL));
     }
-    buf.hdash(y(ceiling_db), theme::LIM, 3, 2);
+    // The ceiling as a line over the waveform, named at its right end (#60).
+    let ceil_y = y(ceiling_db);
+    buf.hdash(ceil_y, theme::LIM, 3, 2);
+    buf.text(
+        "CEIL",
+        w - text_width("CEIL") - 2.0,
+        ceil_y - 7.0,
+        theme::LIM,
+        Some(theme::WELL),
+    );
     buf.text(
         "CLIP",
         w - text_width("CLIP") - 2.0,
@@ -438,311 +459,141 @@ pub fn draw_scope(buf: &mut PixelBuf, scope: &ScopeSnapshot, view: &ScopeView, m
     }
 }
 
-/// Height of the CURVE display's stage strip above the plots, art pixels.
-const STAGE_STRIP: f32 = 11.0;
-/// Gap between the two plots of the CURVE display, art pixels.
-const CURVE_GUTTER: f32 = 8.0;
-
-/// One plot of the CURVE display: a square plot of sample values (1.0 is 0 dBFS) centred in
-/// its columns. The scale is fixed, so the ceiling and threshold lines move with their knobs.
-struct CurvePanel {
-    /// Left column and width, art pixels.
-    x0: f32,
-    w: f32,
-    /// Top and bottom (exclusive) rows, art pixels.
-    top: f32,
-    bottom: f32,
-    /// Centre, art pixels.
-    cx: f32,
-    cy: f32,
-    /// Art pixels per unit of sample value (the same on both axes).
-    unit: f32,
+/// Which module a curve window belongs to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CurveStage {
+    /// SATURATION: its static curve.
+    Saturation,
+    /// CLIPPER: its static curve at its threshold; for TRANSPARENT CLIP the gain it rides.
+    Clipper,
 }
 
-impl CurvePanel {
-    /// Sample values shown (±), about +6.9 dBFS: the highest clip threshold (CEILING 0 dB and
-    /// the largest BALANCE offset) is at +6 dBFS, and its label needs room above the line.
-    const RANGE: f32 = 2.22;
+/// How far the test wave in a curve window goes over the stage's threshold, dB.
+pub const CURVE_WAVE_OVER_DB: f32 = 6.0;
 
-    fn new(x0: f32, w: f32, top: f32, bottom: f32) -> Self {
-        let h = bottom - top;
-        Self {
-            x0,
-            w,
-            top,
-            bottom,
-            cx: (x0 + w / 2.0).floor(),
-            cy: (top + h / 2.0).floor(),
-            unit: (w.min(h) / 2.0 / Self::RANGE).max(1.0),
+/// Sample values shown (±) in a curve window's transfer plot, about +6.9 dBFS: the highest
+/// clip threshold (CEILING 0 dB and the largest BALANCE offset) is +6 dBFS.
+const CURVE_RANGE: f32 = 2.22;
+
+/// The output of a module for one input sample, as its curve window draws it, and the level of
+/// the test wave. `wave_peak` is the test wave's peak, which TRANSPARENT CLIP's gain follows.
+fn stage_out(stage: CurveStage, p: &CurveParams, t: &Transfer, x: f32, wave_peak: f32) -> f32 {
+    match stage {
+        CurveStage::Saturation => (t.saturation)(x, p),
+        CurveStage::Clipper if p.clip_on && p.clip_transparent => {
+            // No fixed curve: a steady wave this loud is turned down until its peak sits at
+            // the threshold, keeping its shape.
+            let (tp, _) = p.clip_thresholds();
+            x * (tp / wave_peak).min(1.0)
         }
+        CurveStage::Clipper => (t.clipper)(x, p),
     }
+}
 
-    fn x_of(&self, v: f32) -> f32 {
-        self.cx + v * self.unit
+/// Draws a module's curve window (#60): on the left the stage's transfer curve (input sample
+/// to output sample, the dotted diagonal is no change), on the right two cycles of a sine
+/// [`CURVE_WAVE_OVER_DB`] over the stage's threshold before (grey) and after it (in the
+/// module's colour). Blue dashes are the ceiling, red ones the clipper threshold where it
+/// differs. A module that is off draws its curve straight.
+pub fn draw_module_curve(
+    buf: &mut PixelBuf,
+    stage: CurveStage,
+    params: &CurveParams,
+    transfer: &Transfer,
+) {
+    let (w, h) = (buf.width() as f32, buf.height() as f32);
+    buf.clear(theme::WELL);
+    if w < 2.0 * h || h < 12.0 {
+        return;
     }
+    let color = match stage {
+        CurveStage::Saturation => theme::SAT,
+        CurveStage::Clipper => theme::CLIP,
+    };
+    let ceil = params.ceiling();
+    let (tp, tn) = params.clip_thresholds();
+    let show_thr = stage == CurveStage::Clipper && params.clip_on;
+    // The level the stage starts working at: the clipper's threshold, else the ceiling the
+    // saturation is calibrated to.
+    let start = if show_thr { tp.max(tn) } else { ceil };
+    let peak = start * 10f32.powf(CURVE_WAVE_OVER_DB / 20.0);
+    let out = |x: f32| stage_out(stage, params, transfer, x, peak);
 
-    fn y_of(&self, v: f32) -> f32 {
-        self.cy - v * self.unit
+    // Transfer plot: a square on the left, uniform scale.
+    let side = h;
+    let (cx, cy) = ((side / 2.0).floor(), (h / 2.0).floor());
+    let unit = side / 2.0 / CURVE_RANGE;
+    let ys = |v: f32| cy - v * unit;
+    buf.rect(0.0, cy, side, 1.0, theme::CV_AXIS);
+    buf.rect(cx, 0.0, 1.0, h, theme::CV_AXIS);
+    for x in (0..side as i32).step_by(2) {
+        let y = ys((x as f32 - cx) / unit).round();
+        buf.rect(x as f32, y, 1.0, 1.0, theme::CV_IDENTITY);
     }
-
-    fn x_inv(&self, px: f32) -> f32 {
-        (px - self.cx) / self.unit
-    }
-
-    /// Columns of the panel.
-    fn columns(&self) -> std::ops::Range<i32> {
-        self.x0 as i32..(self.x0 + self.w) as i32
-    }
-
-    /// Dashed horizontal line across the panel.
-    fn hdash(&self, buf: &mut PixelBuf, y: f32, color: Color32, on: i32, off: i32) {
+    let hline = |buf: &mut PixelBuf, x0: f32, x1: f32, y: f32, c: Color32, on: i32, off: i32| {
         let y = y.round();
-        for x in self.columns().step_by((on + off) as usize) {
-            let end = (x + on).min(self.columns().end);
-            buf.rect(x as f32, y, (end - x) as f32, 1.0, color);
+        let mut x = x0 as i32;
+        while (x as f32) < x1 {
+            let end = (x + on).min(x1 as i32);
+            buf.rect(x as f32, y, (end - x) as f32, 1.0, c);
+            x += on + off;
         }
+    };
+    if show_thr && ((tp - ceil).abs() > 1e-3 || (tn - ceil).abs() > 1e-3) {
+        hline(buf, 0.0, side, ys(tp), theme::CLIP, 1, 2);
+        hline(buf, 0.0, side, ys(-tn), theme::CLIP, 1, 2);
     }
-
-    /// Dashed vertical line from the horizontal axis to row `y`.
-    fn vdash_from_axis(&self, buf: &mut PixelBuf, x: f32, y: f32, color: Color32) {
-        let (a, b) = (self.cy.min(y).round(), self.cy.max(y).round());
-        for y in (a as i32..=b as i32).step_by(3) {
-            buf.rect(x.round(), y as f32, 1.0, 1.0, color);
+    hline(buf, 0.0, side, ys(ceil), theme::LIM, 3, 2);
+    hline(buf, 0.0, side, ys(-ceil), theme::LIM, 3, 2);
+    let mut prev: Option<f32> = None;
+    for x in 0..side as i32 {
+        let v = ys(out((x as f32 - cx) / unit)).round();
+        let (mut a, mut b) = (v, v);
+        if let Some(p) = prev {
+            a = v.min(p + if p < v { 1.0 } else { 0.0 });
+            b = v.max(p - if p > v { 1.0 } else { 0.0 });
         }
+        let (a, b) = (a.max(0.0), b.min(h - 1.0));
+        if b >= a {
+            buf.rect(x as f32, a, 1.0, b - a + 1.0, color);
+        }
+        prev = Some(v);
     }
+    buf.rect(side, 0.0, 1.0, h, theme::CV_LANE_SEP);
 
-    /// Grid every half of full scale (0 dBFS is every second line), axes and the identity line
-    /// (the mockup's curve background).
-    fn background(&self, buf: &mut PixelBuf) {
-        let rows = self.top..self.bottom;
-        let half = self.unit / 2.0;
-        let (lo, hi) = (self.x0, self.x0 + self.w - 1.0);
-        let steps = (self.w / half).ceil() as i32;
-        for k in -steps..=steps {
-            let x = (self.cx + k as f32 * half).round();
-            if (lo..=hi).contains(&x) {
-                let mut y = self.top;
-                while y < self.bottom {
-                    buf.rect(x, y, 1.0, 1.0, theme::CV_GRID);
-                    y += 2.0;
-                }
-            }
-            let y = self.cy + k as f32 * half;
-            if rows.contains(&y) {
-                self.hdash(buf, y, theme::CV_GRID, 1, 1);
-            }
-        }
-        buf.rect(self.x0, self.cy, self.w, 1.0, theme::CV_AXIS);
-        buf.rect(
-            self.cx,
-            self.top,
-            1.0,
-            self.bottom - self.top,
-            theme::CV_AXIS,
-        );
-        for x in self.columns().step_by(2) {
-            let yv = self.y_of(self.x_inv(x as f32)).round();
-            if rows.contains(&yv) {
-                buf.rect(x as f32, yv, 1.0, 1.0, theme::CV_IDENTITY);
-            }
-        }
+    // Test wave: two cycles, scaled so its peak nearly fills the height.
+    let x0 = side + 1.0;
+    let ww = w - x0;
+    let mid = (h / 2.0).floor();
+    let scale = (h / 2.0 - 2.0) / (peak * 1.08);
+    let yw = |v: f32| (mid - v * scale).round();
+    hline(buf, x0, w, mid, theme::CV_ZERO, 1, 1);
+    if show_thr && ((tp - ceil).abs() > 1e-3 || (tn - ceil).abs() > 1e-3) {
+        hline(buf, x0, w, yw(tp), theme::CLIP, 1, 2);
+        hline(buf, x0, w, yw(-tn), theme::CLIP, 1, 2);
     }
-
-    /// Plots `f` (sample values in and out) as a connected pixel line.
-    fn plot(&self, buf: &mut PixelBuf, f: &dyn Fn(f32) -> f32, color: Color32) {
-        let (top, last) = (self.top, self.bottom - 1.0);
+    hline(buf, x0, w, yw(ceil), theme::LIM, 3, 2);
+    hline(buf, x0, w, yw(-ceil), theme::LIM, 3, 2);
+    let sample = |i: f32| peak * (i / ww * 4.0 * std::f32::consts::PI).sin();
+    for (f, c) in [
+        (&(|v: f32| v) as &dyn Fn(f32) -> f32, theme::CV_SCOPE_IN),
+        (&out as &dyn Fn(f32) -> f32, color),
+    ] {
         let mut prev: Option<f32> = None;
-        for x in self.columns() {
-            let v = self.y_of(f(self.x_inv(x as f32))).round();
+        for i in 0..ww as i32 {
+            let v = yw(f(sample(i as f32)));
             let (mut a, mut b) = (v, v);
             if let Some(p) = prev {
                 a = v.min(p + if p < v { 1.0 } else { 0.0 });
                 b = v.max(p - if p > v { 1.0 } else { 0.0 });
             }
-            if b >= top && a <= last {
-                let (a, b) = (a.max(top), b.min(last));
-                buf.rect(x as f32, a, 1.0, b - a + 1.0, color);
+            let (a, b) = (a.max(0.0), b.min(h - 1.0));
+            if b >= a {
+                buf.rect(x0 + i as f32, a, 1.0, b - a + 1.0, c);
             }
             prev = Some(v);
         }
     }
-}
-
-/// A text of the CURVE display at its top-left art pixel.
-#[derive(Debug, Clone, PartialEq)]
-struct CurveLabel {
-    text: String,
-    x: f32,
-    y: f32,
-    color: Color32,
-}
-
-impl CurveLabel {
-    /// Label of the horizontal line at row `line`, clear of the line itself.
-    fn at_line(text: String, x: f32, line: f32, above: bool, color: Color32) -> Self {
-        let y = line.round() + if above { -7.0 } else { 3.0 };
-        Self { text, x, y, color }
-    }
-
-    fn draw(&self, buf: &mut PixelBuf) {
-        buf.text(&self.text, self.x, self.y, self.color, Some(theme::WELL));
-    }
-}
-
-/// Signed level for a label; rounds first, so there is no `-0.0`.
-fn signed_db(db: f32, plus: bool) -> String {
-    let tenths = (db * 10.0).round() as i32;
-    let sign = match tenths {
-        ..0 => "-",
-        _ if plus => "+",
-        _ => "",
-    };
-    format!("{sign}{}.{} DB", tenths.abs() / 10, tenths.abs() % 10)
-}
-
-/// Where everything in the CURVE display goes.
-struct CurveLayout {
-    sat: CurvePanel,
-    clip: CurvePanel,
-}
-
-impl CurveLayout {
-    fn new(w: f32, h: f32) -> Self {
-        let pw = ((w - CURVE_GUTTER) / 2.0).floor();
-        Self {
-            sat: CurvePanel::new(0.0, pw, STAGE_STRIP, h),
-            clip: CurvePanel::new(w - pw, pw, STAGE_STRIP, h),
-        }
-    }
-
-    /// The stages in signal order, SAT and CLIP centred over their curves.
-    fn stages(&self) -> [CurveLabel; 5] {
-        let right = self.clip.x0 + self.clip.w;
-        let centred = |text: &str, cx: f32| (cx - text_width(text) / 2.0).round();
-        let clip_x = centred("CLIP", self.clip.cx);
-        let out_x = right - 2.0 - text_width("OUT");
-        // LIMIT halfway between CLIP and OUT.
-        let limit_x = centred("LIMIT", (clip_x + text_width("CLIP") + out_x) / 2.0);
-        [
-            ("IN", 2.0, theme::CV_LABEL),
-            ("SAT", centred("SAT", self.sat.cx), theme::SAT),
-            ("CLIP", clip_x, theme::CLIP),
-            ("LIMIT", limit_x, theme::LIM),
-            ("OUT", out_x, theme::CV_LABEL),
-        ]
-        .map(|(text, x, color)| CurveLabel {
-            text: text.to_owned(),
-            x,
-            y: 2.0,
-            color,
-        })
-    }
-
-    /// Values of the lines in the clipper plot, in the two quadrants its curve never enters:
-    /// top left for the positive half, bottom right for the negative one. Of two lines the
-    /// outer one has its label outside and the inner one inside, so they never collide.
-    fn line_labels(&self, params: &CurveParams) -> Vec<CurveLabel> {
-        let panel = &self.clip;
-        let ceil = params.ceiling();
-        let (tp, tn) = params.clip_thresholds();
-        // SYMMETRY can put the positive threshold below the ceiling.
-        let clip_outside = !params.clip_on || tp >= ceil - 1e-6;
-        let x = panel.x0 + 2.0;
-        let mut labels = vec![CurveLabel::at_line(
-            format!("CEILING {}", signed_db(params.ceiling_db, false)),
-            x,
-            panel.y_of(ceil),
-            params.clip_on && !clip_outside,
-            theme::LIM,
-        )];
-        if params.clip_on {
-            // Relative to the ceiling, like the CLIP AT text under BALANCE.
-            let text = |t: f32| format!("CLIP {}", signed_db(20.0 * (t / ceil).log10(), true));
-            let (pos, neg) = (text(tp), text(tn));
-            // The negative threshold only needs its own value when SYMMETRY sets it apart.
-            if neg != pos {
-                let x = panel.x0 + panel.w - 2.0 - text_width(&neg);
-                let above = tn < ceil - 1e-6;
-                let y = panel.y_of(-tn);
-                labels.push(CurveLabel::at_line(neg, x, y, above, theme::CLIP));
-            }
-            let y = panel.y_of(tp);
-            labels.push(CurveLabel::at_line(pos, x, y, clip_outside, theme::CLIP));
-        }
-        labels
-    }
-}
-
-/// Draws the CURVE display: a strip naming the stages in signal order (IN, SAT, CLIP, LIMIT,
-/// OUT) above two plots side by side, the saturation curve alone and the clipper fed by the
-/// saturation output. Both share a fixed scale of sample values, so the ceiling (blue) moves
-/// with CEILING. The clipper plot marks its thresholds in red, on both axes, and shows the
-/// values of the lines. Drive changes only the first plot's curve; SHAPE and SYMMETRY only
-/// the second's. The limiter depends on time and has no curve: it holds the blue line. With
-/// the clipper off the second plot is the input stopped at the ceiling, in blue.
-pub fn draw_curve(buf: &mut PixelBuf, params: &CurveParams, transfer: &Transfer) {
-    let (w, h) = (buf.width() as f32, buf.height() as f32);
-    buf.clear(theme::WELL);
-    if w < 24.0 || h < 24.0 {
-        return;
-    }
-    let layout = CurveLayout::new(w, h);
-    let (sat_panel, clip_panel) = (&layout.sat, &layout.clip);
-    let ceil = params.ceiling();
-
-    for panel in [sat_panel, clip_panel] {
-        panel.background(buf);
-    }
-    // Thresholds of the clipper: where a hard clip would start (input) and stop (output). The
-    // ceiling goes on top and leaves gaps, so both show when they coincide.
-    if params.clip_on {
-        let (tp, tn) = params.clip_thresholds();
-        for t in [tp, -tn] {
-            let y = clip_panel.y_of(t);
-            clip_panel.hdash(buf, y, theme::CLIP, 1, 2);
-            clip_panel.vdash_from_axis(buf, clip_panel.x_of(t), y, theme::CLIP);
-        }
-    }
-    for panel in [sat_panel, clip_panel] {
-        for v in [ceil, -ceil] {
-            panel.hdash(buf, panel.y_of(v), theme::LIM, 3, 2);
-        }
-    }
-    sat_panel.plot(buf, &|x| (transfer.saturation)(x, params), theme::SAT);
-    if params.clip_on {
-        clip_panel.plot(buf, &|x| (transfer.clipper)(x, params), theme::CLIP);
-    } else {
-        // No clipper: what passes stops at the ceiling (the limiter or HARD LIMIT), in blue.
-        clip_panel.plot(buf, &|x| x.clamp(-ceil, ceil), theme::LIM);
-    }
-
-    // Edges of the plots.
-    let below = h - STAGE_STRIP;
-    buf.rect(0.0, STAGE_STRIP - 1.0, w, 1.0, theme::CV_LANE_SEP);
-    for x in [sat_panel.w, clip_panel.x0 - 1.0] {
-        buf.rect(x, STAGE_STRIP, 1.0, below, theme::CV_LANE_SEP);
-    }
-
-    // Stage strip: arrows fill the space between the names.
-    let stages = layout.stages();
-    for pair in stages.windows(2) {
-        let x0 = pair[0].x + text_width(&pair[0].text) + 3.0;
-        let x1 = pair[1].x - 3.0;
-        if x1 - x0 >= 5.0 {
-            buf.rect(x0, 4.0, x1 - x0, 1.0, theme::CV_IDENTITY);
-            for i in 0..3 {
-                let fi = i as f32;
-                let (x, len) = (x1 - 1.0 - fi, 1.0 + 2.0 * fi);
-                buf.rect(x, 4.0 - fi, 1.0, len, theme::CV_LABEL);
-            }
-        }
-    }
-    for label in stages.iter().chain(&layout.line_labels(params)) {
-        label.draw(buf);
-    }
-    // What the fixed scale is relative to; the ceiling is never above this line.
-    let full_scale = sat_panel.y_of(1.0);
-    CurveLabel::at_line("0 DBFS".into(), 2.0, full_scale, true, theme::CV_LABEL).draw(buf);
 }
 
 #[cfg(test)]
@@ -838,21 +689,14 @@ mod tests {
             ..marks
         };
         draw_scope(&mut buf, &ScopeSnapshot::default(), &view, &delta);
-        let params = curve_params(-0.1, 0.0, 0.0);
-        draw_curve(&mut buf, &params, &Transfer::default());
-        draw_curve(
-            &mut buf,
-            &CurveParams {
-                clip_offset_db: 3.0,
-                clip_symmetry: 60.0,
-                ..params
-            },
-            &Transfer::default(),
-        );
+        let params = curve_params(-0.1, 3.0, 60.0);
+        let mut curve = PixelBuf::new(CURVE_SIZE.0, CURVE_SIZE.1);
+        for stage in [CurveStage::Saturation, CurveStage::Clipper] {
+            draw_module_curve(&mut curve, stage, &params, &Transfer::default());
+        }
         // Tiny buffers must not panic either.
         let mut tiny = PixelBuf::new(2, 2);
         draw_history(&mut tiny, &h, 0.0);
-        draw_curve(&mut tiny, &params, &Transfer::default());
         draw_scope(&mut tiny, &scope, &view, &marks);
     }
 
@@ -871,100 +715,85 @@ mod tests {
         }
     }
 
-    /// The canvas the editor draws at every window size.
-    const CURVE_SIZE: (usize, usize) = (394, 197);
+    /// The curve windows' size in the editor.
+    const CURVE_SIZE: (usize, usize) = (147, 40);
 
-    fn curve_layout() -> CurveLayout {
-        CurveLayout::new(CURVE_SIZE.0 as f32, CURVE_SIZE.1 as f32)
+    fn count(buf: &PixelBuf, c: Color32) -> usize {
+        buf.pixels().iter().filter(|&&p| p == c).count()
     }
 
-    /// First row of the clipper plot with `color` just left of the vertical axis.
-    fn line_row(params: &CurveParams, color: Color32) -> i32 {
+    /// Highest row (smallest y) in the wave part with `color`.
+    fn wave_top(buf: &PixelBuf, color: Color32) -> i32 {
+        let side = CURVE_SIZE.1 as i32;
+        (0..CURVE_SIZE.1 as i32)
+            .find(|&y| (side + 1..CURVE_SIZE.0 as i32).any(|x| buf.get(x, y) == Some(color)))
+            .expect("drawn")
+    }
+
+    #[test]
+    fn module_curves_draw_their_stage() {
         let mut buf = PixelBuf::new(CURVE_SIZE.0, CURVE_SIZE.1);
-        draw_curve(&mut buf, params, &Transfer::default());
-        let axis = curve_layout().clip.cx as i32;
-        (STAGE_STRIP as i32..CURVE_SIZE.1 as i32)
-            .find(|&y| (axis - 5..axis).any(|x| buf.get(x, y) == Some(color)))
-            .expect("line drawn")
-    }
+        let tr = Transfer::default();
+        let p = curve_params(-0.1, 0.0, 0.0);
+        draw_module_curve(&mut buf, CurveStage::Saturation, &p, &tr);
+        assert!(count(&buf, theme::SAT) > 60);
+        assert_eq!(count(&buf, theme::CLIP), 0);
+        draw_module_curve(&mut buf, CurveStage::Clipper, &p, &tr);
+        assert!(count(&buf, theme::CLIP) > 60);
+        // The clipped wave stops at the ceiling; the input goes 6 dB over it.
+        let clipped = wave_top(&buf, theme::CLIP);
+        let input = wave_top(&buf, theme::CV_SCOPE_IN);
+        assert!(clipped > input + 5, "{clipped} vs {input}");
 
-    /// #37: turning CEILING moves the blue line, and the red one stays above it by the offset.
-    #[test]
-    fn curve_lines_follow_the_ceiling_and_the_clip_offset() {
-        let panel = curve_layout().clip;
-        let mut last = 0;
-        for ceiling_db in [0.0, -1.0, -2.0, -3.0] {
-            let p = curve_params(ceiling_db, 3.0, 0.0);
-            let (blue, red) = (line_row(&p, theme::LIM), line_row(&p, theme::CLIP));
-            assert!(blue >= last + 3, "{ceiling_db}: {blue} after {last}");
-            last = blue;
-            let v = |db: f32| 10f32.powf(db / 20.0);
-            let expected = (v(ceiling_db + 3.0) - v(ceiling_db)) * panel.unit;
-            assert!(
-                ((blue - red) as f32 - expected).abs() <= 1.0,
-                "{ceiling_db}"
-            );
-        }
-    }
-
-    #[test]
-    fn curve_labels_show_the_values() {
-        let texts = |c, o, s| -> Vec<String> {
-            let labels = curve_layout().line_labels(&curve_params(c, o, s));
-            labels.into_iter().map(|l| l.text).collect()
+        // TRANSPARENT CLIP keeps the wave's shape, turned down to the threshold: its top is
+        // where the hard clip's top is, but it is a sine, so it has fewer pixels on the top row.
+        let transparent = CurveParams {
+            clip_transparent: true,
+            ..p
         };
-        assert_eq!(texts(-1.0, 1.0, 0.0), ["CEILING -1.0 DB", "CLIP +1.0 DB"]);
-        assert_eq!(texts(-0.01, 0.0, 0.0), ["CEILING 0.0 DB", "CLIP +0.0 DB"]);
-        // SYMMETRY lowers one threshold by up to 6 dB: each side shows its own.
-        assert_eq!(
-            texts(-0.1, 1.0, 50.0),
-            ["CEILING -0.1 DB", "CLIP +1.0 DB", "CLIP -2.0 DB"]
+        let mut t = PixelBuf::new(CURVE_SIZE.0, CURVE_SIZE.1);
+        draw_module_curve(&mut t, CurveStage::Clipper, &transparent, &tr);
+        let top = wave_top(&t, theme::CLIP);
+        assert!((top - clipped).abs() <= 1, "{top} vs {clipped}");
+        let row = |b: &PixelBuf, y: i32| {
+            (CURVE_SIZE.1 as i32 + 1..CURVE_SIZE.0 as i32)
+                .filter(|&x| b.get(x, y) == Some(theme::CLIP))
+                .count()
+        };
+        assert!(
+            row(&t, top) * 2 < row(&buf, clipped),
+            "{} {}",
+            row(&t, top),
+            row(&buf, clipped)
         );
+
+        // Off: the curve is straight, the wave passes unchanged (drawn over the input).
+        let off = CurveParams {
+            clip_on: false,
+            ..p
+        };
+        draw_module_curve(&mut buf, CurveStage::Clipper, &off, &tr);
+        assert_eq!(count(&buf, theme::CV_SCOPE_IN), 0);
+
+        // A raised threshold (BALANCE) shows red dashes above the blue ceiling.
+        let raised = curve_params(-0.1, 3.0, 0.0);
+        draw_module_curve(&mut buf, CurveStage::Clipper, &raised, &tr);
+        let side = CURVE_SIZE.1 as i32;
+        let first = |c| {
+            (0..side)
+                .find(|&y| (0..side / 2).any(|x| buf.get(x, y) == Some(c)))
+                .unwrap()
+        };
+        assert!(first(theme::CLIP) < first(theme::LIM));
+
+        // Tiny buffers draw nothing and do not panic.
+        let mut tiny = PixelBuf::new(3, 3);
+        draw_module_curve(&mut tiny, CurveStage::Saturation, &p, &tr);
     }
 
-    /// No text touches another text, a curve or a line, or leaves the canvas.
     #[test]
-    fn curve_labels_never_overlap() {
-        let layout = curve_layout();
-        // Box of a label with its background: left, top, right, bottom (exclusive).
-        let area = |l: &CurveLabel| {
-            let w = text_width(&l.text);
-            (l.x - 1.0, l.y - 1.0, l.x + w + 1.0, l.y + 6.0)
-        };
-        let apart = |a: (f32, f32, f32, f32), b: (f32, f32, f32, f32)| {
-            a.2 <= b.0 || b.2 <= a.0 || a.3 <= b.1 || b.3 <= a.1
-        };
-        for ceiling_db in [0.0, -0.1, -1.0, -3.0] {
-            for offset in [0.0, 0.1, 1.0, 6.0] {
-                for symmetry in [-100.0, -50.0, -5.0, 0.0, 5.0, 17.0, 50.0, 100.0] {
-                    let p = curve_params(ceiling_db, offset, symmetry);
-                    let case = format!("{ceiling_db} {offset} {symmetry}");
-                    let lines = layout.line_labels(&p);
-                    let all: Vec<_> = layout.stages().iter().chain(&lines).map(area).collect();
-                    for (i, a) in all.iter().enumerate() {
-                        assert!(a.0 >= 0.0 && a.1 >= 0.0, "{case}: {a:?}");
-                        assert!(a.2 <= CURVE_SIZE.0 as f32 && a.3 <= CURVE_SIZE.1 as f32);
-                        for b in &all[i + 1..] {
-                            assert!(apart(*a, *b), "{case}: {a:?} {b:?}");
-                        }
-                    }
-                    let panel = &layout.clip;
-                    let (tp, tn) = p.clip_thresholds();
-                    for a in lines.iter().map(area) {
-                        assert!(a.1 >= STAGE_STRIP, "{case}: {a:?} in the strip");
-                        for v in [tp, -tn, p.ceiling(), -p.ceiling(), 0.0] {
-                            let y = panel.y_of(v).round();
-                            assert!(y < a.1 || y >= a.3, "{case}: line {v} through {a:?}");
-                        }
-                        // Beside the axis, on the side the curve does not enter.
-                        if a.3 <= panel.cy {
-                            assert!(a.2 <= panel.cx, "{case}: {a:?}");
-                        } else {
-                            assert!(a.0 > panel.cx, "{case}: {a:?}");
-                        }
-                    }
-                }
-            }
-        }
+    fn tab_labels() {
+        assert_eq!(Tab::default(), Tab::Waveform);
+        assert_eq!(Tab::ALL.map(Tab::label), ["WAVEFORM", "SCOPE"]);
     }
 }

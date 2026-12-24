@@ -1,5 +1,11 @@
 //! The editor: layout, widgets and interaction, reproducing `design/ui-mockup.html`.
 //!
+//! The layout follows the tester's sketch (#60): title bar with presets and A/B; the big PUSH
+//! knob on the left; one display (WAVEFORM or SCOPE) with the loudness readout on its right;
+//! SATURATION, CLIPPER, CLIP/LIM BALANCE and LIMITER below, each module with its power switch
+//! (#61) and the two shaping modules with a small curve window; oversampling, delta and
+//! COMPARE in the bottom bar.
+//!
 //! Coordinates below are mockup CSS pixels at 100% zoom (the mockup's `.plugin` box is
 //! 1100 × 710 with the hint line filled). [`Px`] scales them by the zoom factor and snaps to
 //! whole pixels. Flat parts (panels, buttons, meters, text) are egui rectangles and Silkscreen
@@ -17,7 +23,8 @@ use egui::{
 use rozkurwiator_dsp::params::{MAX_CLIP_OFFSET_DB, applied_clip_offset_db};
 
 use crate::curve::{CurveParams, Transfer};
-use crate::display::{self, History, ScopeMarks, ScopeView, ScopeZoom, Tab};
+use crate::display::{self, CurveStage, History, ScopeMarks, ScopeView, ScopeZoom, Tab};
+use crate::fire::{self, Fire};
 use crate::host::{
     LearnStatus, MeterReadout, ParamHost, ScopeSnapshot, ScopeTriggerMode, TelemetrySource,
 };
@@ -70,13 +77,13 @@ const HINT_LATENCY: Hint = (
     "LATENCY",
     "Latency reported to the host. The host compensates for it.",
 );
-const HINT_TAB_HIST: Hint = (
-    "HISTORY",
-    "Peak history. Red is what the clipper removed. The top lanes show clipper and limiter gain reduction.",
+const HINT_TAB_WAVEFORM: Hint = (
+    "WAVEFORM",
+    "Peak history; pick SCOPE here for a close look. Red is what the clipper removed, the blue line the ceiling. The top lanes show clipper and limiter gain reduction.",
 );
 const HINT_TAB_SCOPE: Hint = (
     "SCOPE",
-    "Waveform around a kick hit or a peak over the ceiling. Gray is the input after Push, white the output.",
+    "Waveform around a kick hit or a peak over the ceiling; pick WAVEFORM here for the history. Gray is the input after Push, white the output.",
 );
 const HINT_SCOPE_CANVAS: Hint = (
     "SCOPE",
@@ -99,13 +106,21 @@ const HINT_AUTO_FREEZE: Hint = (
     "Freezes on the next peak over the ceiling. Stays armed after you unfreeze.",
 );
 const HINT_SCOPE_ZOOM: Hint = ("ZOOM", "Time shown around the trigger.");
-const HINT_TAB_CURVE: Hint = (
-    "CURVE",
-    "Red is the clipper threshold. BALANCE can put it above the blue ceiling: the limiter brings that part down to the ceiling.",
+const HINT_READOUT: Hint = (
+    "LOUDNESS",
+    "What the big readout shows: SHORT-TERM (3 s), INTEGRATED (since RESET), MOMENTARY (400 ms) or the TARGET.",
 );
-const HINT_TAB_CURVE_TRANSPARENT: Hint = (
-    "CURVE",
-    "TRANSPARENT CLIP has no fixed curve: it turns peaks down instead. Red shows only where they are held.",
+const HINT_SAT_CURVE: Hint = (
+    "SATURATION CURVE",
+    "Left: the curve, input to output (dotted: no change). Right: a sine 6 dB over the ceiling before (gray) and after. Blue is the ceiling.",
+);
+const HINT_CLIP_CURVE: Hint = (
+    "CLIPPER CURVE",
+    "Left: the curve, input to output (dotted: no change). Right: a sine 6 dB over the threshold before (gray) and after. Blue is the ceiling, red the threshold BALANCE puts above it.",
+);
+const HINT_CLIP_CURVE_TRANSPARENT: Hint = (
+    "CLIPPER CURVE",
+    "TRANSPARENT CLIP has no fixed curve: it turns peaks down, so the wave keeps its shape. Shown for a sine 6 dB over the threshold.",
 );
 const HINT_M_IN: Hint = ("IN", "Input peak level.");
 const HINT_M_OUT: Hint = ("OUT", "Output peak level.");
@@ -135,6 +150,128 @@ fn clip_offset(host: &dyn ParamHost) -> f32 {
 const POWER_ICON: [&str; 7] = [
     "...#...", ".#.#.#.", "#..#..#", "#.....#", "#.....#", ".#...#.", "..###..",
 ];
+/// A diskette (SAVE), 7 × 7 art pixels.
+const DISK_ICON: [&str; 7] = [
+    "######.", "#.##.##", "#.##..#", "#######", "#.....#", "#.....#", "#######",
+];
+/// A delta (DELTA), 7 × 7 art pixels.
+const DELTA_ICON: [&str; 7] = [
+    "...#...", "...#...", "..#.#..", "..#.#..", ".#...#.", ".#...#.", "#######",
+];
+
+/// Draws a 7 × 7 art-pixel icon with its top-left at (x, y).
+fn draw_icon(draw: &Draw, x: f32, y: f32, icon: &[&str; 7], color: Color32) {
+    for (row, line) in icon.iter().enumerate() {
+        for (col, c) in line.bytes().enumerate() {
+            if c == b'#' {
+                draw.fill(x + col as f32 * U, y + row as f32 * U, U, U, color);
+            }
+        }
+    }
+}
+
+// Layout (#60), mockup pixels at 100% zoom.
+/// Top and height of the main row: PUSH, display, loudness.
+const MAIN_TOP: f32 = 44.0;
+const MAIN_H: f32 = 392.0;
+const LEFT_X: f32 = 10.0;
+const LEFT_W: f32 = 150.0;
+const DISP_X: f32 = 168.0;
+const DISP_W: f32 = 724.0;
+const METER_X: f32 = 900.0;
+const METER_W: f32 = 190.0;
+/// Top and height of the module row.
+const MOD_TOP: f32 = 444.0;
+const MOD_H: f32 = 206.0;
+const SAT_X: f32 = 10.0;
+const SAT_W: f32 = 330.0;
+const CLIP_X: f32 = 348.0;
+const CLIP_W: f32 = 330.0;
+const BAL_X: f32 = 686.0;
+const BAL_W: f32 = 120.0;
+const LIM_X: f32 = 814.0;
+const LIM_W: f32 = 276.0;
+/// Height of a module's curve window.
+const CURVE_H: f32 = 80.0;
+/// Height of a module's gain-reduction bar.
+const GR_BAR_H: f32 = 160.0;
+/// Gap between the PUSH value and LEARN.
+const PUSH_LEARN_GAP: f32 = 14.0;
+/// Extra room above PUSH for its flames: the stack sits this much lower than centred, halved.
+const PUSH_FLAME_ROOM: f32 = 20.0;
+/// The flame field around PUSH, art pixels, and how far it reaches above the knob.
+const FIRE_SIZE: (usize, usize) = (64, 84);
+const FIRE_ABOVE: f32 = 44.0;
+/// The clipper's mode buttons in its title strip.
+const CLIP_MODE_LABELS: [&str; 2] = ["CLIP", "TRANSPARENT"];
+
+/// What the big loudness readout shows (#60).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Readout {
+    /// Short-term loudness (3 s), the default.
+    #[default]
+    ShortTerm,
+    /// Integrated loudness since RESET.
+    Integrated,
+    /// Momentary loudness (400 ms).
+    Momentary,
+    /// The target loudness.
+    Target,
+}
+
+impl Readout {
+    /// All choices, in menu order.
+    pub const ALL: [Readout; 4] = [
+        Readout::ShortTerm,
+        Readout::Integrated,
+        Readout::Momentary,
+        Readout::Target,
+    ];
+
+    /// Name in the selector.
+    pub fn label(self) -> &'static str {
+        match self {
+            Readout::ShortTerm => "SHORT-TERM",
+            Readout::Integrated => "INTEGRATED",
+            Readout::Momentary => "MOMENTARY",
+            Readout::Target => "TARGET",
+        }
+    }
+}
+
+/// The big readout's alarm (#60): it flashes red when the loudness reaches the target, then
+/// stays red while it is there. It re-arms once the loudness has dropped
+/// [`TargetAlarm::REARM_LU`] below the target, so hovering around it does not keep flashing.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+struct TargetAlarm {
+    /// When the target was reached, while it holds.
+    since: Option<f64>,
+}
+
+impl TargetAlarm {
+    /// How long it flashes before it stays red, seconds.
+    const FLASH_SECONDS: f64 = 1.5;
+    /// Flashes per second.
+    const FLASH_HZ: f64 = 4.0;
+    const REARM_LU: f32 = 0.5;
+
+    fn update(&mut self, lufs: f32, target: f32, now: f64) {
+        let at = |level: f32| lufs.is_finite() && lufs >= level;
+        match self.since {
+            None if at(target) => self.since = Some(now),
+            Some(_) if !at(target - Self::REARM_LU) => self.since = None,
+            _ => {}
+        }
+    }
+
+    /// Whether the readout is red now.
+    fn red(&self, now: f64) -> bool {
+        self.since.is_some_and(|t| {
+            let age = (now - t).max(0.0);
+            age >= Self::FLASH_SECONDS || (age * Self::FLASH_HZ).fract() < 0.5
+        })
+    }
+}
 
 /// Mockup-pixel to screen mapping for one frame.
 #[derive(Debug, Clone, Copy)]
@@ -240,10 +377,6 @@ impl Draw<'_> {
     }
 }
 
-/// Distance of the outer edges of the ODD and EVEN labels from the knob's centre, px. They
-/// stay inside the knob's 91.75-px cell and clear of the widest value ("100 %").
-const EVEN_ODD_LABELS: f32 = 44.0;
-
 /// Button look.
 #[derive(Debug, Clone, Copy)]
 struct Look {
@@ -272,6 +405,8 @@ enum Menu {
     Preset,
     Target,
     Dither,
+    Display,
+    Readout,
 }
 
 /// The box SAVE opens: name the preset, then save it or rename the loaded one (#49).
@@ -347,9 +482,35 @@ struct KnobCache {
     drawn: Option<(u32, bool)>,
 }
 
+/// A module's curve window: its picture and the parameters it was drawn with.
+struct CurveWindow {
+    buf: PixelBuf,
+    texture: CachedTexture,
+    drawn: Option<CurveParams>,
+}
+
+impl CurveWindow {
+    fn new(name: &str) -> Self {
+        Self {
+            buf: PixelBuf::new(1, 1),
+            texture: CachedTexture::new(name),
+            drawn: None,
+        }
+    }
+}
+
 /// The whole editor. Create once per plugin instance; it survives closing the window.
 pub struct EditorUi {
     tab: Tab,
+    /// What the big loudness readout shows, and its target alarm.
+    readout: Readout,
+    alarm: TargetAlarm,
+    /// The PUSH flames (#60).
+    fire: Fire,
+    fire_buf: PixelBuf,
+    fire_tex: CachedTexture,
+    /// The SATURATION and CLIPPER curve windows, in [`CurveStage`] order.
+    curves: [CurveWindow; 2],
     hint: Option<(String, String)>,
     undo: UndoHistory,
     presets: PresetStore,
@@ -375,7 +536,7 @@ pub struct EditorUi {
     right_clicked_at: f64,
     /// The dragged knob was drawn and is still held this frame.
     drag_alive: bool,
-    menu_anchors: [Option<Rect>; 3],
+    menu_anchors: [Option<Rect>; 5],
     learn: LearnStatus,
     /// The last Learn result for the hint line, and when it arrived.
     learn_note: Option<(String, f64)>,
@@ -391,8 +552,25 @@ impl EditorUi {
     /// A new editor. `preset_dir` is the user preset folder
     /// (usually [`presets::default_user_dir`](crate::presets::default_user_dir)).
     pub fn new(preset_dir: Option<PathBuf>) -> Self {
+        let canvas = KnobSize::Large.art_pixels() as f32;
+        let (fw, _) = FIRE_SIZE;
         Self {
-            tab: Tab::History,
+            tab: Tab::Waveform,
+            readout: Readout::default(),
+            alarm: TargetAlarm::default(),
+            fire: Fire::new(
+                FIRE_SIZE.0,
+                FIRE_SIZE.1,
+                (fw as f32 - canvas) / 2.0 + (canvas - 1.0) / 2.0,
+                FIRE_ABOVE + (canvas - 1.0) / 2.0,
+                canvas / 2.0,
+            ),
+            fire_buf: PixelBuf::new(1, 1),
+            fire_tex: CachedTexture::new("rk-fire"),
+            curves: [
+                CurveWindow::new("rk-curve-sat"),
+                CurveWindow::new("rk-curve-clip"),
+            ],
             hint: None,
             undo: UndoHistory::new(),
             presets: PresetStore::new(preset_dir),
@@ -414,7 +592,7 @@ impl EditorUi {
             host_menu: None,
             right_clicked_at: f64::NEG_INFINITY,
             drag_alive: false,
-            menu_anchors: [None; 3],
+            menu_anchors: [None; 5],
             learn: LearnStatus::Idle,
             learn_note: None,
             parent_size: None,
@@ -429,14 +607,22 @@ impl EditorUi {
         self.parent_size = size;
     }
 
-    /// Replaces the transfer functions used by the CURVE display.
+    /// Replaces the transfer functions used by the modules' curve windows.
     pub fn set_transfer(&mut self, transfer: Transfer) {
         self.transfer = transfer;
+        for win in &mut self.curves {
+            win.drawn = None;
+        }
     }
 
     /// Shows `tab` in the display.
     pub fn set_tab(&mut self, tab: Tab) {
         self.tab = tab;
+    }
+
+    /// Picks what the big loudness readout shows.
+    pub fn set_readout(&mut self, readout: Readout) {
+        self.readout = readout;
     }
 
     /// Sets the SCOPE tab's freeze, trigger and zoom.
@@ -470,6 +656,10 @@ impl EditorUi {
     /// Releases textures when the window closes.
     pub fn closed(&mut self) {
         self.display_tex.clear();
+        self.fire_tex.clear();
+        for win in &mut self.curves {
+            win.texture.clear();
+        }
         self.knobs.clear();
         self.menu = None;
         self.save_box = None;
@@ -558,7 +748,7 @@ impl EditorUi {
         self.header(ui, &draw, host, now);
         self.left_panel(ui, &draw, host, telemetry, now);
         self.display_panel(ui, &draw, host);
-        self.meter_panel(ui, &draw, host, telemetry);
+        self.meter_panel(ui, &draw, host, telemetry, now);
         self.modules(ui, &draw, host, now);
         self.footer(ui, &draw, host, telemetry, now);
         self.grip(ui, &draw, host);
@@ -665,6 +855,35 @@ impl EditorUi {
     /// Button width for `label` with the standard 6-px side padding.
     fn button_width(draw: &Draw, label: &str) -> f32 {
         draw.text_width(&label.to_uppercase(), 8.0) + 16.0
+    }
+
+    /// A button with a 7 × 7 art-pixel icon instead of a label.
+    fn icon_button(
+        &mut self,
+        ui: &Ui,
+        draw: &Draw,
+        key: &str,
+        (x, y, w, h): (f32, f32, f32, f32),
+        icon: &[&str; 7],
+        look: Look,
+    ) -> Response {
+        let resp = self.button(ui, draw, key, (x, y, w, h), "", look);
+        let color = if !look.enabled {
+            theme::FAINT
+        } else if look.on.is_some() {
+            theme::BTN_ON_TEXT
+        } else {
+            theme::TEXT
+        };
+        let size = 7.0 * U;
+        draw_icon(
+            draw,
+            (x + (w - size) / 2.0).round(),
+            (y + (h - size) / 2.0).round(),
+            icon,
+            color,
+        );
+        resp
     }
 
     /// A `<select>`: dark face, arrow icon at the right.
@@ -1000,7 +1219,8 @@ impl EditorUi {
         let a_w = Self::button_width(draw, "A");
         let b_x = take(b_w, -2.0);
         let a_x = take(a_w, 8.0);
-        let save_w = Self::button_width(draw, "SAVE");
+        // SAVE: a diskette icon next to the preset list (#60).
+        let save_w = h;
         let save_x = take(save_w, 4.0);
         let next_w = Self::button_width(draw, ">");
         let next_x = take(next_w, 4.0);
@@ -1013,7 +1233,9 @@ impl EditorUi {
             + 28.0;
         let sel_x = take(sel_w, 4.0);
         let prev_w = Self::button_width(draw, "<");
-        let prev_x = take(prev_w, 8.0);
+        let prev_x = take(prev_w, 4.0);
+        let presets_w = draw.text_width("PRESETS", 8.0);
+        let presets_x = take(presets_w, 12.0);
         let redo_w = Self::button_width(draw, "REDO");
         let redo_x = take(redo_w, 4.0);
         let undo_w = Self::button_width(draw, "UNDO");
@@ -1049,6 +1271,7 @@ impl EditorUi {
             self.do_redo(host);
         }
 
+        draw.text(presets_x, y + 6.0, "PRESETS", 8.0, theme::DIM);
         let r = self.button(ui, draw, "prev", (prev_x, y, prev_w, h), "<", Look::PLAIN);
         if r.hovered() {
             self.set_hint_pair(HINT_PRESET);
@@ -1075,13 +1298,13 @@ impl EditorUi {
         if r.clicked() {
             self.step_preset(host, 1, now);
         }
-        let r = self.button(
+        let r = self.icon_button(
             ui,
             draw,
             "save",
             (save_x, y, save_w, h),
-            "SAVE",
-            Look::PLAIN,
+            &DISK_ICON,
+            Look::lit(self.save_box.is_some(), theme::NEUTRAL),
         );
         if r.hovered() {
             self.set_hint_pair(HINT_SAVE);
@@ -1132,6 +1355,8 @@ impl EditorUi {
         draw.boxed(x, y, w, h, 2.0, theme::EDGE, theme::PANEL);
     }
 
+    /// The left panel: the big PUSH knob in the middle (#60), burning from
+    /// [`fire::BURN_FROM_DB`], and LEARN under it.
     fn left_panel(
         &mut self,
         ui: &Ui,
@@ -1140,15 +1365,27 @@ impl EditorUi {
         telemetry: &mut dyn TelemetrySource,
         now: f64,
     ) {
-        Self::panel(draw, 10.0, 44.0, 120.0, 420.0);
+        Self::panel(draw, LEFT_X, MAIN_TOP, LEFT_W, MAIN_H);
+        let cx = LEFT_X + LEFT_W / 2.0;
+        // Label, knob and value, then LEARN, centred in the panel.
+        let canvas = KnobSize::Large.art_pixels() as f32 * U;
+        let stack = 16.0 + 4.0 + canvas + 4.0 + 8.0 + PUSH_LEARN_GAP + 20.0;
+        let top = MAIN_TOP + ((MAIN_H - stack) / 2.0).round() + PUSH_FLAME_ROOM / 2.0;
+        self.flames(ui, draw, host, cx, top + 20.0, now);
+        if self.fire.is_alive() {
+            // A name plate keeps the label readable in the flames.
+            let w = (draw.text_width(ParamId::Push.spec().label, 16.0) + 12.0).round();
+            let x = (cx - w / 2.0).round();
+            draw.boxed(x, top - 3.0, w, 22.0, 1.0, theme::EDGE, theme::WELL);
+        }
         self.knob(
             ui,
             draw,
             host,
             ParamId::Push,
             KnobSize::Large,
-            70.0,
-            54.0,
+            cx,
+            top,
             false,
             now,
         );
@@ -1188,11 +1425,12 @@ impl EditorUi {
             LearnStatus::Searching(n) => format!("SEARCH {}", n + 1),
             _ => "LEARN".to_owned(),
         };
+        let ly = top + stack - 20.0;
         let r = self.button(
             ui,
             draw,
             "learn",
-            (20.0, 170.0, 100.0, 20.0),
+            (cx - 50.0, ly, 100.0, 20.0),
             &label,
             Look {
                 on: busy.then_some(theme::LOUD),
@@ -1209,162 +1447,101 @@ impl EditorUi {
         if r.clicked() {
             telemetry.request_learn(host.target_lufs());
         }
-        self.knob(
-            ui,
-            draw,
-            host,
-            ParamId::Ceiling,
-            KnobSize::Small,
-            46.0,
-            198.0,
-            false,
-            now,
-        );
-        self.knob(
-            ui,
-            draw,
-            host,
-            ParamId::OutTrim,
-            KnobSize::Small,
-            94.0,
-            198.0,
-            false,
-            now,
-        );
+    }
 
-        // BALANCE: how Push is shared between clipper and limiter, with the resulting
-        // clipper threshold above the ceiling.
-        let y = 284.0;
-        self.knob(
-            ui,
-            draw,
-            host,
-            ParamId::Balance,
-            KnobSize::Small,
-            70.0,
-            y,
-            false,
-            now,
-        );
-        let mid = y + 12.0 + 20.0 * U / 2.0 - 4.0;
-        let both = module_on(host, ParamId::ClipBypass) && module_on(host, ParamId::LimBypass);
-        let (lim, clip) = if both {
-            (theme::LIM, theme::CLIP)
-        } else {
-            (theme::FAINT, theme::FAINT)
+    /// The flames around the PUSH knob (#60), whose canvas top is at `knob_top`. They are
+    /// stepped at a fixed rate and only redrawn when they changed; below the burn point, once
+    /// the last flame has died out, this costs nothing.
+    fn flames(
+        &mut self,
+        ui: &Ui,
+        draw: &Draw,
+        host: &dyn ParamHost,
+        cx: f32,
+        knob_top: f32,
+        now: f64,
+    ) {
+        let id = ParamId::Push;
+        let value = match self.drag_value {
+            Some((drag_id, v)) if drag_id == id => v,
+            _ => host.normalized(id),
         };
-        draw.text(20.0, mid, "LIM", 8.0, lim);
-        draw.text_right(120.0, mid, "CLIP", 8.0, clip);
-        let offset = clip_offset(host);
-        let clip_on = module_on(host, ParamId::ClipBypass);
-        let text = if clip_on {
-            format!("CLIP AT {offset:+.1} dB")
-        } else {
-            "CLIPPER OFF".to_owned()
-        };
-        let ty = y + 12.0 + 20.0 * U + 18.0;
-        draw.text_centered(70.0, ty, &text, 8.0, theme::DIM);
-        let r = self.interact(
-            ui,
-            draw,
-            "clip-thr",
-            (14.0, ty - 2.0, 112.0, 12.0),
-            Sense::hover(),
-        );
-        if r.hovered() {
-            let text = if !clip_on {
-                "The clipper is off.".to_owned()
-            } else if !module_on(host, ParamId::LimBypass) {
-                format!(
-                    "The limiter is off, so the clipper clips just under the ceiling ({offset:+.1} dB), whatever BALANCE says."
-                )
-            } else {
-                format!(
-                    "The clipper starts {offset:.1} dB above the ceiling: (100% - BALANCE) of {MAX_CLIP_OFFSET_DB:.0} dB, or of Push while that is lower. The limiter brings the rest down."
-                )
-            };
-            self.hint = Some(("CLIP THRESHOLD".to_owned(), text));
+        let heat = fire::intensity(id.unnormalize(value));
+        let changed = self.fire.advance(now, heat);
+        if !self.fire.is_alive() {
+            return;
         }
-
-        // HARD LIMIT (#61): the TP safety stage, always on, whatever is switched off. Lit
-        // while it reduces gain.
-        let (hx, hy, hw, hh) = (20.0, 440.0, 100.0, 14.0);
-        let working = self.meters.safety > HARD_LIMIT_LIT_DB;
-        let (fill, text) = if working {
-            (theme::LIM, theme::BTN_ON_TEXT)
-        } else {
-            (theme::BTN, theme::LIM)
-        };
-        draw.boxed(hx, hy, hw, hh, 2.0, theme::EDGE, fill);
-        draw.text_centered(70.0, hy + 3.0, "HARD LIMIT", 8.0, text);
-        let r = self.interact(ui, draw, "hard-limit", (hx, hy, hw, hh), Sense::hover());
-        if r.hovered() {
-            self.hint = Some((
-                "HARD LIMIT".to_owned(),
-                format!(
-                    "Always on: whatever is off and however hard PUSH goes, the output stays under the CEILING. A safety net, not a sound; lit while it holds the level down. Now: {:.1} dB. Since RESET: {:.1} dB max.",
-                    self.meters.safety, self.meters.readout.safety_gr_db
-                ),
-            ));
+        if changed || self.fire_tex.texture().is_none() {
+            self.fire.draw(&mut self.fire_buf);
+            self.fire_tex.upload(ui.ctx(), &self.fire_buf);
+        }
+        if let Some(tex) = self.fire_tex.texture() {
+            let (fw, fh) = (FIRE_SIZE.0 as f32 * U, FIRE_SIZE.1 as f32 * U);
+            let canvas = KnobSize::Large.art_pixels() as f32 * U;
+            let x = (cx - canvas / 2.0).round() - (fw - canvas) / 2.0;
+            let y = knob_top - FIRE_ABOVE * U;
+            draw.painter.image(
+                tex.id(),
+                draw.px.rect(x, y, fw, fh),
+                Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+                Color32::WHITE,
+            );
         }
     }
 
     fn display_panel(&mut self, ui: &Ui, draw: &Draw, host: &mut dyn ParamHost) {
-        Self::panel(draw, 138.0, 44.0, 792.0, 420.0);
-        // Tabs: three equal buttons with 2-px separators, then a 2-px bottom edge.
-        draw.fill(140.0, 46.0, 788.0, 22.0, theme::EDGE);
-        draw.fill(140.0, 46.0, 788.0, 20.0, theme::STRIP);
-        let tab_w = 788.0 / 3.0;
-        let curve_hint = if ParamId::is_on(host.normalized(ParamId::ClipMode)) {
-            HINT_TAB_CURVE_TRANSPARENT
-        } else {
-            HINT_TAB_CURVE
-        };
-        for (i, (tab, label, hint)) in [
-            (Tab::History, "HISTORY", HINT_TAB_HIST),
-            (Tab::Scope, "SCOPE", HINT_TAB_SCOPE),
-            (Tab::Curve, "CURVE", curve_hint),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let x0 = (140.0 + i as f32 * tab_w).round();
-            let x1 = (140.0 + (i + 1) as f32 * tab_w).round();
-            let sep = if i < 2 { 2.0 } else { 0.0 };
-            let r = self.interact(ui, draw, label, (x0, 46.0, x1 - x0, 20.0), Sense::click());
-            let on = self.tab == tab;
-            if on {
-                draw.fill(x0, 46.0, x1 - x0 - sep, 20.0, theme::TAB_ON);
-            }
-            if sep > 0.0 {
-                draw.fill(x1 - sep, 46.0, sep, 20.0, theme::EDGE);
-            }
-            let color = if on { theme::WHITE } else { theme::DIM };
-            draw.text_centered((x0 + x1 - sep) / 2.0, 52.0, label, 8.0, color);
-            if r.hovered() {
-                self.set_hint_pair(hint);
-                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-            }
-            if r.clicked() {
-                self.tab = tab;
-            }
+        Self::panel(draw, DISP_X, MAIN_TOP, DISP_W, MAIN_H);
+        let (x0, inner) = (DISP_X + 2.0, DISP_W - 4.0);
+        let strip_y = MAIN_TOP + 2.0;
+        draw.fill(x0, strip_y, inner, 24.0, theme::EDGE);
+        draw.fill(x0, strip_y, inner, 22.0, theme::STRIP);
+        // The mode dropdown (#60): WAVEFORM or SCOPE.
+        let (y, h) = (strip_y + 2.0, 18.0);
+        let sel_w = Tab::ALL
+            .iter()
+            .map(|t| draw.text_width(t.label(), 8.0))
+            .fold(0.0, f32::max)
+            + 28.0;
+        let r = self.select(
+            ui,
+            draw,
+            "display-mode",
+            (x0 + 4.0, y, sel_w, h),
+            2.0,
+            6.0,
+            self.tab.label(),
+        );
+        if r.hovered() {
+            self.set_hint_pair(match self.tab {
+                Tab::Waveform => HINT_TAB_WAVEFORM,
+                Tab::Scope => HINT_TAB_SCOPE,
+            });
+        }
+        self.menu_anchors[Menu::Display as usize] = Some(r.rect);
+        if r.clicked() {
+            self.toggle_menu(Menu::Display);
+        }
+        if self.tab == Tab::Scope {
+            self.scope_strip(
+                ui,
+                draw,
+                (x0 + 4.0 + sel_w + 12.0, x0 + inner - 4.0),
+                (y, h),
+            );
         }
 
-        // Canvas: one texel per art pixel. The SCOPE tab has its control strip on top.
-        let cy = if self.tab == Tab::Scope {
-            self.scope_strip(ui, draw)
-        } else {
-            68.0
-        };
-        let (cw, ch) = (788.0, 462.0 - cy);
+        // Canvas: one texel per art pixel.
+        let cy = strip_y + 24.0;
+        let (cw, ch) = (inner, MAIN_TOP + MAIN_H - 2.0 - cy);
         let (aw, ah) = ((cw / U).floor() as usize, (ch / U).floor() as usize);
         self.display_buf.resize(aw, ah);
-        let plain = |id: ParamId| id.unnormalize(host.normalized(id));
-        let ceiling_db = plain(ParamId::Ceiling);
+        let ceiling_db = ParamId::Ceiling.unnormalize(host.normalized(ParamId::Ceiling));
         match self.tab {
-            Tab::History => display::draw_history(&mut self.display_buf, &self.history, ceiling_db),
+            Tab::Waveform => {
+                display::draw_history(&mut self.display_buf, &self.history, ceiling_db);
+            }
             Tab::Scope => {
-                self.scope_canvas_input(ui, draw, (140.0, cy, cw, ch));
+                self.scope_canvas_input(ui, draw, (x0, cy, cw, ch));
                 let marks = ScopeMarks {
                     ceiling_db,
                     // The threshold the engine applied to the captured audio (BALANCE).
@@ -1373,40 +1550,21 @@ impl EditorUi {
                 };
                 display::draw_scope(&mut self.display_buf, &self.scope, &self.scope_view, &marks);
             }
-            Tab::Curve => {
-                let params = CurveParams {
-                    ceiling_db,
-                    sat_on: module_on(host, ParamId::SatBypass),
-                    sat_amount: plain(ParamId::SatAmt),
-                    sat_character: plain(ParamId::SatChar),
-                    sat_mix: plain(ParamId::SatMix),
-                    clip_on: module_on(host, ParamId::ClipBypass),
-                    clip_transparent: ParamId::is_on(host.normalized(ParamId::ClipMode)),
-                    clip_shape: plain(ParamId::ClipShape),
-                    clip_symmetry: plain(ParamId::ClipSym),
-                    // BALANCE: the same offset as the CLIP AT label under the knob.
-                    clip_offset_db: clip_offset(host),
-                };
-                display::draw_curve(&mut self.display_buf, &params, &self.transfer);
-            }
         }
         let tex = self.display_tex.upload(ui.ctx(), &self.display_buf);
-        draw.fill(140.0, cy, cw, ch, theme::WELL);
+        draw.fill(x0, cy, cw, ch, theme::WELL);
         draw.painter.image(
             tex.id(),
-            draw.px.rect(140.0, cy, aw as f32 * U, ah as f32 * U),
+            draw.px.rect(x0, cy, aw as f32 * U, ah as f32 * U),
             Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
             Color32::WHITE,
         );
     }
 
-    /// The SCOPE tab's control strip under the tabs: FREEZE, trigger mode, auto-freeze and
-    /// time zoom. Returns the top of the canvas below it.
-    fn scope_strip(&mut self, ui: &Ui, draw: &Draw) -> f32 {
-        draw.fill(140.0, 68.0, 788.0, 26.0, theme::EDGE);
-        draw.fill(140.0, 68.0, 788.0, 24.0, theme::STRIP);
-        let (y, h) = (70.0, 20.0);
-        let mut x = 146.0;
+    /// SCOPE's controls in the display strip, between `left` and `right`: FREEZE, trigger mode,
+    /// auto-freeze and time zoom.
+    fn scope_strip(&mut self, ui: &Ui, draw: &Draw, (left, right): (f32, f32), (y, h): (f32, f32)) {
+        let mut x = left;
         let view = self.scope_view;
 
         let w = Self::button_width(draw, "FREEZE");
@@ -1426,7 +1584,7 @@ impl EditorUi {
         }
         x += w + 12.0;
 
-        x += draw.text(x, y + 6.0, "TRIG", 8.0, theme::DIM) + 4.0;
+        x += draw.text(x, y + (h - 8.0) / 2.0, "TRIG", 8.0, theme::DIM) + 4.0;
         for (mode, label, key, hint) in [
             (
                 ScopeTriggerMode::Transient,
@@ -1480,7 +1638,7 @@ impl EditorUi {
         }
 
         // Time zoom, from the right edge.
-        let mut right = 928.0 - 6.0;
+        let mut right = right;
         for (i, zoom) in ScopeZoom::ALL.into_iter().enumerate().rev() {
             let label = zoom.label();
             let w = Self::button_width(draw, label);
@@ -1502,8 +1660,13 @@ impl EditorUi {
             right -= w - 2.0;
         }
         let lw = draw.text_width("ZOOM", 8.0);
-        draw.text(right - 2.0 - 4.0 - lw, y + 6.0, "ZOOM", 8.0, theme::DIM);
-        94.0
+        draw.text(
+            right - 2.0 - 4.0 - lw,
+            y + (h - 8.0) / 2.0,
+            "ZOOM",
+            8.0,
+            theme::DIM,
+        );
     }
 
     /// Click on the scope or Space while over it toggles FREEZE.
@@ -1520,15 +1683,18 @@ impl EditorUi {
         }
     }
 
+    /// Right of the display: the big loudness readout with its selector (#60), the other
+    /// readings, the IN and OUT meters and RESET.
     fn meter_panel(
         &mut self,
         ui: &Ui,
         draw: &Draw,
         host: &mut dyn ParamHost,
         telemetry: &mut dyn TelemetrySource,
+        now: f64,
     ) {
-        Self::panel(draw, 938.0, 44.0, 152.0, 420.0);
-        let (x, right) = (948.0, 1080.0);
+        Self::panel(draw, METER_X, MAIN_TOP, METER_W, MAIN_H);
+        let (x, right) = (METER_X + 10.0, METER_X + METER_W - 10.0);
         let m = self.meters;
         let r = m.readout;
         let fmt = |v: f32| {
@@ -1538,55 +1704,100 @@ impl EditorUi {
                 "-".to_owned()
             }
         };
-        draw.text(x, 54.0, "SHORT-TERM", 8.0, theme::DIM);
         let target = host.target_lufs();
-        let over = r.short_term_lufs.is_finite() && r.short_term_lufs > target + 0.5;
+
+        // Which loudness the big readout shows.
+        let resp = self.select(
+            ui,
+            draw,
+            "readout",
+            (x, MAIN_TOP + 10.0, right - x, 18.0),
+            2.0,
+            6.0,
+            self.readout.label(),
+        );
+        if resp.hovered() {
+            self.set_hint_pair(HINT_READOUT);
+        }
+        self.menu_anchors[Menu::Readout as usize] = Some(resp.rect);
+        if resp.clicked() {
+            self.toggle_menu(Menu::Readout);
+        }
+
+        // The big number. It flashes red when it reaches the target, then stays red while it
+        // is there; TARGET shows the target and follows short-term for the alarm.
+        let measured = match self.readout {
+            Readout::ShortTerm | Readout::Target => r.short_term_lufs,
+            Readout::Integrated => r.integrated_lufs,
+            Readout::Momentary => r.momentary_lufs,
+        };
+        self.alarm.update(measured, target, now);
+        let (big, caption) = match self.readout {
+            Readout::Target => (format!("{target:.1}"), "LUFS TARGET"),
+            _ => (fmt(measured), "LUFS"),
+        };
+        let red = self.alarm.red(now);
+        let by = MAIN_TOP + 38.0;
         let big_w = draw.text(
             x,
-            70.0,
-            &fmt(r.short_term_lufs),
+            by,
+            &big,
             32.0,
-            if over { theme::CLIP } else { theme::LOUD },
+            if red { theme::CLIP } else { theme::LOUD },
         );
-        // Small "LUFS" on the big text's baseline (cap bottom at 70 + 8 + 20).
+        // Small caption on the big text's baseline.
         draw.text(
             x + big_w + 4.0,
-            70.0 + 8.0 + 20.0 - 5.0 - 2.0,
-            "LUFS",
+            by + 8.0 + 20.0 - 7.0,
+            caption,
             8.0,
             theme::DIM,
         );
+        let resp = self.interact(
+            ui,
+            draw,
+            "big-lufs",
+            (x, by, right - x, 40.0),
+            Sense::hover(),
+        );
+        if resp.hovered() {
+            self.hint = Some((
+                self.readout.label().to_owned(),
+                format!(
+                    "{} Target {target:.0} LUFS: the readout flashes red when it gets there.",
+                    HINT_READOUT.1
+                ),
+            ));
+        }
 
+        let tp = if r.true_peak_db.is_finite() && r.true_peak_db >= -60.0 {
+            format!(
+                "{:.1} dB{}",
+                r.true_peak_db,
+                if r.clamp_count > 0 { "!" } else { "" }
+            )
+        } else {
+            "-".to_owned()
+        };
+        let plr = if r.integrated_lufs.is_finite()
+            && r.integrated_lufs > -60.0
+            && r.true_peak_db.is_finite()
+        {
+            format!("{:.1} dB", r.true_peak_db - r.integrated_lufs)
+        } else {
+            "-".to_owned()
+        };
         let rows = [
             ("TARGET", String::new()),
+            ("SHORT-TERM", fmt(r.short_term_lufs)),
             ("MOMENTARY", fmt(r.momentary_lufs)),
             ("INTEGRATED", fmt(r.integrated_lufs)),
-            (
-                "TRUE PEAK",
-                if r.true_peak_db.is_finite() && r.true_peak_db >= -60.0 {
-                    format!(
-                        "{:.1} dB{}",
-                        r.true_peak_db,
-                        if r.clamp_count > 0 { "!" } else { "" }
-                    )
-                } else {
-                    "-".to_owned()
-                },
-            ),
-            (
-                "PLR",
-                if r.integrated_lufs.is_finite()
-                    && r.integrated_lufs > -60.0
-                    && r.true_peak_db.is_finite()
-                {
-                    format!("{:.1} dB", r.true_peak_db - r.integrated_lufs)
-                } else {
-                    "-".to_owned()
-                },
-            ),
+            ("TRUE PEAK", tp),
+            ("PLR", plr),
         ];
+        let rows_y = MAIN_TOP + 84.0;
         for (i, (label, value)) in rows.iter().enumerate() {
-            let y = 110.0 + i as f32 * 14.0;
+            let y = rows_y + i as f32 * 14.0;
             draw.text(x, y + 3.0, label, 8.0, theme::DIM);
             if *label == "TRUE PEAK" {
                 let resp =
@@ -1630,53 +1841,72 @@ impl EditorUi {
             }
         }
 
-        // Bars: IN, OUT, CLP, LIM.
+        // IN and OUT bars with a dB scale between them.
+        let top = rows_y + rows.len() as f32 * 14.0 + 10.0;
+        let reset_y = MAIN_TOP + MAIN_H - 2.0 - 8.0 - 20.0;
+        let label_y = reset_y - 12.0;
+        let track_h = label_y - 4.0 - top;
+        let inner = track_h - 4.0;
         let pct = |db: f32| ((db + 36.0) / 36.0).clamp(0.0, 1.0) * 100.0;
         let q = |v: f32| (v / 3.0).round() * 3.0;
-        let bars = [
-            ("IN", theme::DIM, HINT_M_IN),
-            ("OUT", theme::DIM, HINT_M_OUT),
-            ("CLP", theme::CLIP, HINT_M_CLIP),
-            ("LIM", theme::LIM, HINT_M_LIM),
-        ];
-        for (i, (label, label_color, hint)) in bars.into_iter().enumerate() {
-            let bx = x + i as f32 * 34.5;
-            let cx = bx + 14.25;
-            let tx = (cx - 6.0).round();
-            let resp = self.interact(ui, draw, label, (bx, 188.0, 28.5, 238.0), Sense::hover());
+        let mid = (x + right) / 2.0;
+        for (i, (label, hint)) in [("IN", HINT_M_IN), ("OUT", HINT_M_OUT)]
+            .into_iter()
+            .enumerate()
+        {
+            let cx = if i == 0 { mid - 40.0 } else { mid + 40.0 };
+            let tx = (cx - 8.0).round();
+            let resp = self.interact(
+                ui,
+                draw,
+                label,
+                (tx - 10.0, top, 36.0, track_h + 16.0),
+                Sense::hover(),
+            );
             if resp.hovered() {
                 self.set_hint_pair(hint);
             }
-            draw.boxed(tx, 188.0, 12.0, 226.0, 2.0, theme::EDGE, theme::WELL);
-            let inner = 222.0;
-            let (fill_pct, hold_pct, gr_color) = match i {
-                0 => (q(pct(m.in_db)), Some(q(pct(m.in_hold))), None),
-                1 => (q(pct(m.out_db)), Some(q(pct(m.out_hold))), None),
-                2 => (
-                    q((m.clip / 12.0).clamp(0.0, 1.0) * 100.0),
-                    None,
-                    Some(theme::CLIP),
-                ),
-                _ => (
-                    q((m.lim / 12.0).clamp(0.0, 1.0) * 100.0),
-                    None,
-                    Some(theme::LIM),
-                ),
+            draw.boxed(tx, top, 16.0, track_h, 2.0, theme::EDGE, theme::WELL);
+            let (level, hold) = if i == 0 {
+                (m.in_db, m.in_hold)
+            } else {
+                (m.out_db, m.out_hold)
             };
-            let fill_rows = (fill_pct / 100.0 * inner).round() as i32;
-            meter_column(draw, tx + 2.0, 190.0, inner as i32, fill_rows, gr_color);
-            if let Some(hold) = hold_pct {
-                let d = (hold / 100.0 * inner).round();
-                draw.fill(tx + 2.0, 190.0 + inner - d - 2.0, 8.0, 2.0, theme::WHITE);
-            }
-            draw.text_centered(cx, 418.0, label, 8.0, label_color);
+            let fill_rows = (q(pct(level)) / 100.0 * inner).round() as i32;
+            meter_column(
+                draw,
+                tx + 2.0,
+                top + 2.0,
+                12.0,
+                inner as i32,
+                fill_rows,
+                None,
+            );
+            let d = (q(pct(hold)) / 100.0 * inner).round();
+            draw.fill(
+                tx + 2.0,
+                top + 2.0 + inner - d - 2.0,
+                12.0,
+                2.0,
+                theme::WHITE,
+            );
+            draw.text_centered(cx, label_y, label, 8.0, theme::DIM);
+        }
+        for db in [0.0, -6.0, -12.0, -18.0, -24.0, -30.0] {
+            let y = top + 2.0 + inner * (1.0 - pct(db) / 100.0) - 4.0;
+            let text = if db == 0.0 {
+                "0".to_owned()
+            } else {
+                format!("{db:.0}")
+            };
+            draw.text_centered(mid, y.round(), &text, 8.0, theme::FAINT);
         }
 
         let r = self.button(
             ui,
             draw,
             "reset",
-            (948.0, 434.0, 132.0, 20.0),
+            (x, reset_y, right - x, 20.0),
             "RESET",
             Look::PLAIN,
         );
@@ -1694,6 +1924,7 @@ impl EditorUi {
         }
         if r.clicked() {
             telemetry.request_reset_integrated();
+            self.alarm = TargetAlarm::default();
         }
     }
 
@@ -1711,17 +1942,14 @@ impl EditorUi {
         now: f64,
     ) -> bool {
         let spec = bypass.spec();
-        Self::panel(draw, x, 472.0, w, 178.0);
-        draw.fill(x + 2.0, 474.0, w - 4.0, 22.0, theme::EDGE);
-        draw.fill(x + 2.0, 474.0, w - 4.0, 20.0, theme::STRIP);
-        draw.text(x + 10.0, 480.0, spec.label, 8.0, theme::MODULE_NAME);
+        Self::module_panel(draw, x, w, spec.label);
         let on = module_on(host, bypass);
-        let (ix, iy) = (x + w - 8.0 - 7.0 * U, 477.0);
+        let (ix, iy) = (x + w - 8.0 - 7.0 * U, MOD_TOP + 5.0);
         let resp = self.interact(
             ui,
             draw,
             spec.key,
-            (ix - 3.0, 474.0, 7.0 * U + 6.0, 20.0),
+            (ix - 3.0, MOD_TOP + 2.0, 7.0 * U + 6.0, 20.0),
             Sense::click(),
         );
         let color = match (on, resp.hovered()) {
@@ -1729,13 +1957,7 @@ impl EditorUi {
             (false, true) => theme::TEXT,
             (false, false) => theme::FAINT,
         };
-        for (row, line) in POWER_ICON.iter().enumerate() {
-            for (col, c) in line.bytes().enumerate() {
-                if c == b'#' {
-                    draw.fill(ix + col as f32 * U, iy + row as f32 * U, U, U, color);
-                }
-            }
-        }
+        draw_icon(draw, ix, iy, &POWER_ICON, color);
         self.host_menu_on_right_click(ui, &resp, bypass);
         if resp.hovered() {
             let state = if on { "ON" } else { "OFF" };
@@ -1748,6 +1970,108 @@ impl EditorUi {
         module_on(host, bypass)
     }
 
+    /// A module-row panel with a title strip.
+    fn module_panel(draw: &Draw, x: f32, w: f32, title: &str) {
+        Self::panel(draw, x, MOD_TOP, w, MOD_H);
+        draw.fill(x + 2.0, MOD_TOP + 2.0, w - 4.0, 22.0, theme::EDGE);
+        draw.fill(x + 2.0, MOD_TOP + 2.0, w - 4.0, 20.0, theme::STRIP);
+        draw.text(x + 10.0, MOD_TOP + 8.0, title, 8.0, theme::MODULE_NAME);
+    }
+
+    /// The curve parameters of the module curve windows, from the host's values.
+    fn curve_params(host: &dyn ParamHost) -> CurveParams {
+        let plain = |id: ParamId| id.unnormalize(host.normalized(id));
+        CurveParams {
+            ceiling_db: plain(ParamId::Ceiling),
+            sat_on: module_on(host, ParamId::SatBypass),
+            sat_amount: plain(ParamId::SatAmt),
+            sat_character: plain(ParamId::SatChar),
+            sat_mix: plain(ParamId::SatMix),
+            clip_on: module_on(host, ParamId::ClipBypass),
+            clip_transparent: ParamId::is_on(host.normalized(ParamId::ClipMode)),
+            clip_shape: plain(ParamId::ClipShape),
+            clip_symmetry: plain(ParamId::ClipSym),
+            // BALANCE: the same offset as the CLIP AT readout.
+            clip_offset_db: clip_offset(host),
+        }
+    }
+
+    /// A module's curve window (#60) at `rect`, redrawn only when its parameters change.
+    fn curve_window(
+        &mut self,
+        ui: &Ui,
+        draw: &Draw,
+        stage: CurveStage,
+        params: &CurveParams,
+        (x, y, w, h): (f32, f32, f32, f32),
+    ) {
+        let (aw, ah) = ((w / U).floor() as usize, (h / U).floor() as usize);
+        let win = &mut self.curves[stage as usize];
+        if win.drawn != Some(*params)
+            || win.buf.width() != aw
+            || win.buf.height() != ah
+            || win.texture.texture().is_none()
+        {
+            win.buf.resize(aw, ah);
+            display::draw_module_curve(&mut win.buf, stage, params, &self.transfer);
+            win.texture.upload(ui.ctx(), &win.buf);
+            win.drawn = Some(*params);
+        }
+        draw.boxed(
+            x - 2.0,
+            y - 2.0,
+            w + 4.0,
+            h + 4.0,
+            2.0,
+            theme::EDGE,
+            theme::WELL,
+        );
+        if let Some(tex) = win.texture.texture() {
+            draw.painter.image(
+                tex.id(),
+                draw.px.rect(x, y, aw as f32 * U, ah as f32 * U),
+                Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+                Color32::WHITE,
+            );
+        }
+        let key = match stage {
+            CurveStage::Saturation => "sat-curve",
+            CurveStage::Clipper => "clip-curve",
+        };
+        let r = self.interact(ui, draw, key, (x, y, w, h), Sense::hover());
+        if r.hovered() {
+            self.set_hint_pair(match stage {
+                CurveStage::Saturation => HINT_SAT_CURVE,
+                CurveStage::Clipper if params.clip_transparent => HINT_CLIP_CURVE_TRANSPARENT,
+                CurveStage::Clipper => HINT_CLIP_CURVE,
+            });
+        }
+    }
+
+    /// A vertical gain-reduction bar in a module (#60): `gr_db` from the top, 12 dB full scale.
+    #[allow(clippy::too_many_arguments)]
+    fn gr_bar(
+        &mut self,
+        ui: &Ui,
+        draw: &Draw,
+        key: &str,
+        (x, y, h): (f32, f32, f32),
+        gr_db: f32,
+        color: Color32,
+        hint: Hint,
+    ) {
+        let resp = self.interact(ui, draw, key, (x - 4.0, y, 20.0, h + 14.0), Sense::hover());
+        if resp.hovered() {
+            self.hint = Some((hint.0.to_owned(), format!("{} Now: {gr_db:.1} dB.", hint.1)));
+        }
+        draw.boxed(x, y, 12.0, h, 2.0, theme::EDGE, theme::WELL);
+        let inner = h - 4.0;
+        let fill = (((gr_db / 12.0).clamp(0.0, 1.0) * 100.0 / 3.0).round() * 3.0 / 100.0 * inner)
+            .round() as i32;
+        meter_column(draw, x + 2.0, y + 2.0, 8.0, inner as i32, fill, Some(color));
+        draw.text_centered(x + 6.0, y + h + 4.0, "GR", 8.0, color);
+    }
+
     fn modules(&mut self, ui: &Ui, draw: &Draw, host: &mut dyn ParamHost, now: f64) {
         // A module that is off keeps its controls, at 40% (#61).
         let mut faded = draw.painter.clone();
@@ -1757,20 +2081,29 @@ impl EditorUi {
             px: draw.px,
         };
         let body = |on: bool| if on { draw } else { &faded };
+        let curve = Self::curve_params(host);
+        let curve_y = MOD_TOP + 30.0;
+        let knob_y = MOD_TOP + 118.0;
 
-        // Saturation and clipper: four medium knobs each in 91.75-px cells with a 4-px gap,
-        // centred vertically.
-        let on = self.module_header(ui, draw, host, 10.0, 399.0, ParamId::SatBypass, now);
+        // SATURATION: curve window over DRIVE, ODD/EVEN, X-OVER and MIX (#60).
+        let on = self.module_header(ui, draw, host, SAT_X, SAT_W, ParamId::SatBypass, now);
         let d = body(on);
-        let col = |x0: f32, i: usize| x0 + i as f32 * (91.75 + 4.0) + 91.75 / 2.0;
-        for (i, id) in [
+        self.curve_window(
+            ui,
+            d,
+            CurveStage::Saturation,
+            &curve,
+            (SAT_X + 10.0, curve_y, SAT_W - 20.0, CURVE_H),
+        );
+        let cells = [48.0, 135.0, 222.0, 290.0];
+        for (id, dx) in [
             ParamId::SatAmt,
             ParamId::SatChar,
             ParamId::SatFreq,
             ParamId::SatMix,
         ]
         .into_iter()
-        .enumerate()
+        .zip(cells)
         {
             self.knob(
                 ui,
@@ -1778,44 +2111,70 @@ impl EditorUi {
                 host,
                 id,
                 KnobSize::Medium,
-                col(20.0, i),
-                534.0,
+                SAT_X + dx,
+                knob_y,
                 false,
                 now,
             );
         }
+        // ODD/EVEN: its two ends either side of the knob (#32).
+        let cx = SAT_X + cells[1];
+        let half = KnobSize::Medium.art_pixels() as f32 * U / 2.0;
+        let ly = knob_y + 12.0 + half - 4.0;
+        d.text_right((cx - half - 4.0).round(), ly, "ODD", 8.0, theme::DIM);
+        d.text((cx + half + 4.0).round(), ly, "EVEN", 8.0, theme::DIM);
 
-        // EVEN/ODD: what its two ends mean, in the value row (#32).
-        let (cx, y) = (col(20.0, 1), 534.0 + 8.0 + 4.0 + 52.0 + 4.0);
-        d.text((cx - EVEN_ODD_LABELS).round(), y, "ODD", 8.0, theme::DIM);
-        d.text_right((cx + EVEN_ODD_LABELS).round(), y, "EVEN", 8.0, theme::DIM);
-
-        // Clipper: the mode in the top right corner, below it that mode's knobs (#27).
-        // ATTACK (#45) works in front of both modes and stays in place.
+        // CLIPPER: mode in the title strip, curve window and GR bar, the mode's knobs below
+        // (#27, #60). ATTACK (#45) works in front of both modes and stays in place.
         let transparent = ParamId::is_on(host.normalized(ParamId::ClipMode));
-        let on = self.module_header(ui, draw, host, 417.0, 399.0, ParamId::ClipBypass, now);
+        let on = self.module_header(ui, draw, host, CLIP_X, CLIP_W, ParamId::ClipBypass, now);
         let d = body(on);
         let (_, hovered) = self.segmented(
             ui,
             d,
             host,
             ParamId::ClipMode,
-            crate::spec::CLIP_MODE_CHOICES,
-            810.0,
-            (500.0, 20.0),
+            &CLIP_MODE_LABELS,
+            CLIP_X + CLIP_W - 8.0 - 7.0 * U - 12.0,
+            (MOD_TOP + 4.0, 16.0),
             theme::CLIP,
             now,
         );
         if hovered {
             self.param_hint(ParamId::ClipMode, "CLIP MODE");
         }
+        let bar_x = CLIP_X + CLIP_W - 22.0;
+        self.curve_window(
+            ui,
+            d,
+            CurveStage::Clipper,
+            &curve,
+            (
+                CLIP_X + 10.0,
+                curve_y,
+                bar_x - 10.0 - CLIP_X - 10.0,
+                CURVE_H,
+            ),
+        );
+        let clip_gr = self.meters.clip;
+        self.gr_bar(
+            ui,
+            d,
+            "clip-gr",
+            (bar_x, curve_y - 2.0, GR_BAR_H),
+            clip_gr,
+            theme::CLIP,
+            HINT_M_CLIP,
+        );
+        let cell_w = (bar_x - 8.0 - CLIP_X - 8.0) / 4.0;
+        let col = |i: usize| CLIP_X + 8.0 + cell_w * (i as f32 + 0.5);
         let knobs: &[(usize, ParamId)] = if transparent {
             &[(1, ParamId::ClipSpeed), (3, ParamId::Attack)]
         } else {
             &[
                 (0, ParamId::ClipShape),
-                (1, ParamId::ClipDetail),
-                (2, ParamId::ClipSym),
+                (1, ParamId::ClipSym),
+                (2, ParamId::ClipDetail),
                 (3, ParamId::Attack),
             ]
         };
@@ -1826,66 +2185,150 @@ impl EditorUi {
                 host,
                 id,
                 KnobSize::Medium,
-                col(427.0, i),
-                534.0,
+                col(i).round(),
+                knob_y,
                 false,
                 now,
             );
         }
 
-        // Limiter: 2 × 2 grid of 121-px cells.
+        self.balance_panel(ui, draw, host, now);
+        self.limiter(ui, draw, &faded, host, now);
+    }
+
+    /// CLIP/LIM BALANCE between the clipper and the limiter (#60), with the resulting clipper
+    /// threshold above the ceiling. Greyed out unless both run (#61).
+    fn balance_panel(&mut self, ui: &Ui, draw: &Draw, host: &mut dyn ParamHost, now: f64) {
+        Self::module_panel(draw, BAL_X, BAL_W, "CLIP/LIM");
+        let cx = BAL_X + BAL_W / 2.0;
+        let y = MOD_TOP + 44.0;
+        self.knob(
+            ui,
+            draw,
+            host,
+            ParamId::Balance,
+            KnobSize::Medium,
+            cx,
+            y,
+            false,
+            now,
+        );
+        let half = KnobSize::Medium.art_pixels() as f32 * U / 2.0;
+        let mid = y + 12.0 + half - 4.0;
+        let both = module_on(host, ParamId::ClipBypass) && module_on(host, ParamId::LimBypass);
+        let (lim, clip) = if both {
+            (theme::LIM, theme::CLIP)
+        } else {
+            (theme::FAINT, theme::FAINT)
+        };
+        draw.text_right((cx - half - 3.0).round(), mid, "LIM", 8.0, lim);
+        draw.text((cx + half + 3.0).round(), mid, "CLIP", 8.0, clip);
+        let offset = clip_offset(host);
+        let clip_on = module_on(host, ParamId::ClipBypass);
+        let ty = y + 12.0 + 2.0 * half + 4.0 + 8.0 + 14.0;
+        if clip_on {
+            draw.text_centered(cx, ty, "CLIP AT", 8.0, theme::DIM);
+            draw.text_centered(cx, ty + 12.0, &format!("{offset:+.1} dB"), 8.0, theme::TEXT);
+        } else {
+            draw.text_centered(cx, ty + 6.0, "CLIPPER OFF", 8.0, theme::DIM);
+        }
+        let r = self.interact(
+            ui,
+            draw,
+            "clip-thr",
+            (BAL_X + 4.0, ty - 2.0, BAL_W - 8.0, 24.0),
+            Sense::hover(),
+        );
+        if r.hovered() {
+            let text = if !clip_on {
+                "The clipper is off.".to_owned()
+            } else if !module_on(host, ParamId::LimBypass) {
+                format!(
+                    "The limiter is off, so the clipper clips just under the ceiling ({offset:+.1} dB), whatever BALANCE says."
+                )
+            } else {
+                format!(
+                    "The clipper starts {offset:.1} dB above the ceiling: (100% - BALANCE) of {MAX_CLIP_OFFSET_DB:.0} dB, or of Push while that is lower. The limiter brings the rest down."
+                )
+            };
+            self.hint = Some(("CLIP THRESHOLD".to_owned(), text));
+        }
+    }
+
+    /// LIMITER (#60): LOOKAHEAD, RELEASE and LINK, then CEILING and OUTPUT TRIM (moved here
+    /// from the left panel) with AUTO REL, TRUE PEAK and the HARD LIMIT tag, and a GR bar.
+    /// CEILING, OUTPUT TRIM, TRUE PEAK and HARD LIMIT work whether the limiter runs or not, so
+    /// they are not faded with it.
+    fn limiter(&mut self, ui: &Ui, draw: &Draw, faded: &Draw, host: &mut dyn ParamHost, now: f64) {
+        let on = self.module_header(ui, draw, host, LIM_X, LIM_W, ParamId::LimBypass, now);
+        let d = if on { draw } else { faded };
+        let bar_x = LIM_X + LIM_W - 22.0;
+        let cell_w = (bar_x - 8.0 - LIM_X - 8.0) / 3.0;
+        let col = |i: usize| (LIM_X + 8.0 + cell_w * (i as f32 + 0.5)).round();
+        let (row1, row2) = (MOD_TOP + 30.0, MOD_TOP + 110.0);
+        for (i, id) in [ParamId::LimLook, ParamId::LimRel, ParamId::LimLink]
+            .into_iter()
+            .enumerate()
+        {
+            self.knob(ui, d, host, id, KnobSize::Small, col(i), row1, false, now);
+        }
+        for (i, id) in [ParamId::Ceiling, ParamId::OutTrim].into_iter().enumerate() {
+            self.knob(
+                ui,
+                draw,
+                host,
+                id,
+                KnobSize::Small,
+                col(i),
+                row2,
+                false,
+                now,
+            );
+        }
+        let bw = cell_w - 4.0;
+        let bx = (col(2) - bw / 2.0).round();
+        self.toggle(ui, d, host, ParamId::AutoRel, (bx, row2, bw, 18.0), now);
         // TRUE PEAK stays lit: HARD LIMIT follows it, too.
-        let on = self.module_header(ui, draw, host, 824.0, 266.0, ParamId::LimBypass, now);
-        let d = body(on);
-        let lcol = |i: usize| 834.0 + i as f32 * 125.0 + 60.5;
-        self.knob(
-            ui,
-            d,
-            host,
-            ParamId::LimLook,
-            KnobSize::Small,
-            lcol(0),
-            504.0,
-            false,
-            now,
-        );
-        self.knob(
-            ui,
-            d,
-            host,
-            ParamId::LimRel,
-            KnobSize::Small,
-            lcol(1),
-            504.0,
-            false,
-            now,
-        );
-        self.knob(
-            ui,
-            d,
-            host,
-            ParamId::LimLink,
-            KnobSize::Small,
-            lcol(0),
-            576.0,
-            false,
-            now,
-        );
-        self.toggle(
-            ui,
-            d,
-            host,
-            ParamId::AutoRel,
-            (961.0, 586.0, 117.0, 20.0),
-            now,
-        );
         self.toggle(
             ui,
             draw,
             host,
             ParamId::TruePeak,
-            (961.0, 610.0, 117.0, 20.0),
+            (bx, row2 + 22.0, bw, 18.0),
             now,
+        );
+
+        // HARD LIMIT (#61): the TP safety stage, always on, whatever is switched off. Lit
+        // while it reduces gain.
+        let (hx, hy, hw, hh) = (bx, row2 + 44.0, bw, 18.0);
+        let working = self.meters.safety > HARD_LIMIT_LIT_DB;
+        let (fill, text) = if working {
+            (theme::LIM, theme::BTN_ON_TEXT)
+        } else {
+            (theme::BTN, theme::LIM)
+        };
+        draw.boxed(hx, hy, hw, hh, 2.0, theme::EDGE, fill);
+        draw.text_centered(hx + hw / 2.0, hy + 5.0, "HARD LIMIT", 8.0, text);
+        let r = self.interact(ui, draw, "hard-limit", (hx, hy, hw, hh), Sense::hover());
+        if r.hovered() {
+            self.hint = Some((
+                "HARD LIMIT".to_owned(),
+                format!(
+                    "Always on: whatever is off and however hard PUSH goes, the output stays under the CEILING. A safety net, not a sound; lit while it holds the level down. Now: {:.1} dB. Since RESET: {:.1} dB max.",
+                    self.meters.safety, self.meters.readout.safety_gr_db
+                ),
+            ));
+        }
+
+        let lim_gr = self.meters.lim;
+        self.gr_bar(
+            ui,
+            d,
+            "lim-gr",
+            (bar_x, MOD_TOP + 28.0, GR_BAR_H),
+            lim_gr,
+            theme::LIM,
+            HINT_M_LIM,
         );
     }
 
@@ -1928,7 +2371,7 @@ impl EditorUi {
             x += w - 2.0;
         }
         x += 2.0 + 4.0;
-        let w16 = Self::button_width(draw, "16x RENDER");
+        let w16 = Self::button_width(draw, ParamId::Offline16.spec().label);
         self.toggle(ui, draw, host, ParamId::Offline16, (x, y, w16, h), now);
         x += w16 + 8.0;
         let dw = draw.text(x, y + 6.0, "DITHER", 8.0, theme::DIM);
@@ -1949,7 +2392,7 @@ impl EditorUi {
             self.toggle_menu(Menu::Dither);
         }
 
-        // Right side, from the right edge: COMPARE, DELTA, DELTA SOLO, MATCH indicator, LAT.
+        // Right side, from the right edge: COMPARE, DELTA SOLO, Δ, MATCH indicator, LAT.
         let mut right = BASE_WIDTH - 10.0;
         let (cx, hovered) = self.segmented(
             ui,
@@ -1978,10 +2421,7 @@ impl EditorUi {
         right = cx - 4.0;
         let cw = draw.text_width("COMPARE", 8.0);
         draw.text(right - cw, y + 6.0, "COMPARE", 8.0, theme::DIM);
-        right -= cw + 12.0;
-        let wd = Self::button_width(draw, "DELTA");
-        self.toggle(ui, draw, host, ParamId::Delta, (right - wd, y, wd, h), now);
-        right -= wd + 4.0;
+        right -= cw + 16.0;
         // DELTA SOLO (#13): which module delta plays; yellow only while delta plays.
         let delta_on = host.normalized(ParamId::Delta) >= 0.5;
         let (sx, hovered) = self.segmented(
@@ -2002,7 +2442,25 @@ impl EditorUi {
         if hovered {
             self.param_hint(ParamId::DeltaSolo, "DELTA SOLO");
         }
-        right = sx - 8.0;
+        // DELTA: a Δ button just left of its solo (#60).
+        let id = ParamId::Delta;
+        let dx = sx - 4.0 - h;
+        let resp = self.icon_button(
+            ui,
+            draw,
+            id.key(),
+            (dx, y, h, h),
+            &DELTA_ICON,
+            Look::lit(delta_on, id.spec().color),
+        );
+        self.host_menu_on_right_click(ui, &resp, id);
+        if resp.hovered() {
+            self.param_hint(id, id.spec().label);
+        }
+        if resp.clicked() {
+            self.toggle_param(host, id, now);
+        }
+        right = dx - 8.0;
         // Whenever the output is turned down for the comparison, say so.
         if compare == 1 && r.match_gain_db < -0.05 {
             let text = format!("MATCH {:.1} dB", r.match_gain_db);
@@ -2174,6 +2632,16 @@ impl EditorUi {
                     items.push(((*c).to_owned(), i == current, false));
                 }
             }
+            Menu::Display => {
+                for tab in Tab::ALL {
+                    items.push((tab.label().to_owned(), tab == self.tab, false));
+                }
+            }
+            Menu::Readout => {
+                for r in Readout::ALL {
+                    items.push((r.label().to_owned(), r == self.readout, false));
+                }
+            }
         }
         let painter = ui.painter();
         let measure = |s: &str| {
@@ -2193,7 +2661,9 @@ impl EditorUi {
         let row = 16.0;
         let height = items.len() as f32 * row + 8.0;
         let pos = match menu {
-            Menu::Preset => pos2(anchor.min.x, anchor.max.y + 2.0 * px.z),
+            Menu::Preset | Menu::Display | Menu::Readout => {
+                pos2(anchor.min.x, anchor.max.y + 2.0 * px.z)
+            }
             Menu::Target => pos2(anchor.max.x - width * px.z, anchor.max.y + 2.0 * px.z),
             Menu::Dither => pos2(anchor.min.x, anchor.min.y - (height + 2.0) * px.z),
         };
@@ -2248,6 +2718,16 @@ impl EditorUi {
                 Menu::Target => {
                     if let Ok(t) = label.parse::<f32>() {
                         host.set_target_lufs(t);
+                    }
+                }
+                Menu::Display => {
+                    if let Some(tab) = Tab::ALL.into_iter().find(|t| t.label() == label) {
+                        self.tab = tab;
+                    }
+                }
+                Menu::Readout => {
+                    if let Some(r) = Readout::ALL.into_iter().find(|r| r.label() == label) {
+                        self.readout = r;
                     }
                 }
                 Menu::Dither => {
@@ -2598,9 +3078,18 @@ fn wheel_steps(ui: &Ui) -> f32 {
         .round()
 }
 
-/// Draws one meter column inside a track: `fill_rows` lit rows from the bottom (peak meters,
-/// green/yellow/red bands) or from the top (`gr` colour), masked into 4-on/2-off segments.
-fn meter_column(draw: &Draw, x: f32, y: f32, rows: i32, fill_rows: i32, gr: Option<Color32>) {
+/// Draws one meter column `w` wide inside a track: `fill_rows` lit rows from the bottom (peak
+/// meters, green/yellow/red bands) or from the top (`gr` colour), masked into 4-on/2-off
+/// segments.
+fn meter_column(
+    draw: &Draw,
+    x: f32,
+    y: f32,
+    w: f32,
+    rows: i32,
+    fill_rows: i32,
+    gr: Option<Color32>,
+) {
     let color_at = |d: i32| -> Option<Color32> {
         if d % 6 >= 4 {
             return None; // segment gap
@@ -2632,7 +3121,7 @@ fn meter_column(draw: &Draw, x: f32, y: f32, rows: i32, fill_rows: i32, gr: Opti
             d += 1;
         }
         let top = y + (rows - d) as f32;
-        draw.fill(x, top, 8.0, (d - start) as f32, c);
+        draw.fill(x, top, w, (d - start) as f32, c);
     }
 }
 
