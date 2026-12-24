@@ -415,6 +415,12 @@ pub struct RkParams {
     /// Last editor window size; `None` uses the default size.
     #[persist = "editor_size"]
     pub editor_size: Arc<RwLock<Option<EditorSize>>>,
+    /// Display mode last picked in the editor (`Tab::key`: "waveform" or "scope").
+    #[persist = "display_mode"]
+    pub display_mode: Arc<RwLock<String>>,
+    /// What the editor's big loudness readout last showed (`Readout::key`).
+    #[persist = "readout_mode"]
+    pub readout_mode: Arc<RwLock<String>>,
     /// Name of the last loaded or saved preset.
     #[persist = "last_preset"]
     pub last_preset: Arc<RwLock<String>>,
@@ -456,7 +462,7 @@ impl Default for RkParams {
         Self {
             push: float("Push", DEFAULT_PUSH_DB, linear(0.0, 24.0), DB, 1, true),
             ceiling: float("Ceiling", -0.1, linear(-3.0, 0.0), DB, 1, false),
-            out_trim: float("Out Trim", 0.0, linear(-12.0, 0.0), DB, 1, false),
+            out_trim: float("Output Trim", 0.0, linear(-12.0, 0.0), DB, 1, false),
             balance: float(
                 "Balance",
                 DEFAULT_BALANCE,
@@ -476,7 +482,7 @@ impl Default for RkParams {
                 false,
             ),
             sat_mix: float("Sat Mix", 100.0, linear(0.0, 100.0), PCT, 0, false),
-            sat_freq: FloatParam::new("Sat Freq", 0.0, linear(0.0, SAT_FREQ_OCTAVES))
+            sat_freq: FloatParam::new("Sat X-Over", 0.0, linear(0.0, SAT_FREQ_OCTAVES))
                 .with_value_to_string(Arc::new(|octaves| {
                     format_sat_freq(sat_freq_from_octaves(octaves))
                 }))
@@ -528,6 +534,9 @@ impl Default for RkParams {
             ab: Arc::new(RwLock::new(AbState::default())),
             zoom: Arc::new(AtomicF32::new(1.0)),
             editor_size: Arc::new(RwLock::new(None)),
+            // Empty: the editor's defaults (WAVEFORM, SHORT-TERM); old states load as empty.
+            display_mode: Arc::new(RwLock::new(String::new())),
+            readout_mode: Arc::new(RwLock::new(String::new())),
             // Stored, so that a session without a name is one from before #55 (it started
             // from what is now "Loud -4 LUFS", `presets::UNNAMED_SESSION`).
             last_preset: Arc::new(RwLock::new(
@@ -700,8 +709,18 @@ mod tests {
         p.target_lufs
             .store(-6.0, std::sync::atomic::Ordering::Relaxed);
         p.ab.write().unwrap().b = Some(ParamSnapshot::from([("push".into(), 0.5)]));
+        *p.display_mode.write().unwrap() = "scope".into();
+        *p.readout_mode.write().unwrap() = "integrated".into();
         let saved = p.serialize_fields();
-        for key in ["target_lufs", "ab", "zoom", "editor_size", "last_preset"] {
+        for key in [
+            "target_lufs",
+            "ab",
+            "zoom",
+            "editor_size",
+            "display_mode",
+            "readout_mode",
+            "last_preset",
+        ] {
             assert!(saved.contains_key(key), "{key} not persisted");
         }
 
@@ -713,5 +732,15 @@ mod tests {
             -6.0
         );
         assert_eq!(*q.ab.read().unwrap(), *p.ab.read().unwrap());
+        assert_eq!(*q.display_mode.read().unwrap(), "scope");
+        assert_eq!(*q.readout_mode.read().unwrap(), "integrated");
+        // A state from before the modes were stored opens on the defaults.
+        let mut old = saved.clone();
+        old.remove("display_mode");
+        old.remove("readout_mode");
+        let r = RkParams::default();
+        r.deserialize_fields(&old);
+        assert_eq!(*r.display_mode.read().unwrap(), "");
+        assert_eq!(*r.readout_mode.read().unwrap(), "");
     }
 }

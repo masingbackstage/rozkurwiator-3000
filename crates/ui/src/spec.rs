@@ -156,7 +156,7 @@ static SPECS: [ParamSpec; PARAM_COUNT] = [
     },
     ParamSpec {
         key: "out_trim",
-        label: "TRIM",
+        label: "OUTPUT TRIM",
         kind: float(-12.0, 0.0, "dB", 1, false, false),
         default: 0.0,
         color: theme::NEUTRAL,
@@ -196,7 +196,7 @@ static SPECS: [ParamSpec; PARAM_COUNT] = [
     },
     ParamSpec {
         key: "sat_freq",
-        label: "FREQ",
+        label: "X-OVER",
         kind: Kind::Float {
             min: SAT_FREQ_OFF,
             max: SAT_FREQ_MAX_HZ,
@@ -461,9 +461,14 @@ impl ParamId {
     pub const MODULE_BYPASSES: [ParamId; 3] =
         [ParamId::SatBypass, ParamId::ClipBypass, ParamId::LimBypass];
 
-    /// Normalized value from which the knob is in the red: DRIVE past 3% nominal THD (#31).
+    /// Normalized value from which the knob is in the red: DRIVE past 3% nominal THD (#31),
+    /// PUSH from where it burns (#60).
     pub fn redline(self) -> Option<f32> {
-        (self == ParamId::SatAmt).then(|| self.normalize(rozkurwiator_dsp::params::REDLINE_DRIVE))
+        match self {
+            ParamId::SatAmt => Some(self.normalize(rozkurwiator_dsp::params::REDLINE_DRIVE)),
+            ParamId::Push => Some(self.normalize(crate::fire::BURN_FROM_DB)),
+            _ => None,
+        }
     }
 
     /// Whether changing this parameter from the editor creates an undo step. As in the mockup,
@@ -637,6 +642,13 @@ mod tests {
         assert_eq!(os.format(2.0 / 3.0), "4x");
         assert_eq!(ParamId::Delta.default_normalized(), 0.0);
         assert_eq!(ParamId::TruePeak.default_normalized(), 1.0);
+    }
+
+    #[test]
+    fn push_is_in_the_red_where_it_burns() {
+        assert_eq!(ParamId::Push.redline(), Some(0.75));
+        assert!(ParamId::SatAmt.redline().is_some());
+        assert_eq!(ParamId::ClipShape.redline(), None);
     }
 
     #[test]

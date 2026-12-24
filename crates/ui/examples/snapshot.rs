@@ -5,7 +5,7 @@
 //! ```
 //!
 //! A demo host holds the parameters and a small simulation (a port of the mockup's) feeds the
-//! meters, HISTORY and SCOPE. egui's tessellated output is rasterized on the CPU, so the PNGs
+//! meters, WAVEFORM and SCOPE. egui's tessellated output is rasterized on the CPU, so the PNGs
 //! show the same triangles a GPU would draw.
 
 use std::collections::HashMap;
@@ -18,7 +18,7 @@ use rozkurwiator_ui::egui::{
 };
 use rozkurwiator_ui::{
     AbState, EditorUi, HistoryFrame, LearnStatus, MeterReadout, NO_VALUE, PARAM_COUNT, ParamHost,
-    ParamId, ScopeSnapshot, ScopeTriggerMode, TelemetrySource,
+    ParamId, Readout, ScopeSnapshot, ScopeTriggerMode, TelemetrySource,
 };
 
 // ---------------------------------------------------------------------------------------------
@@ -640,12 +640,16 @@ struct Shot<'a> {
     scope: ScopeView,
     /// Parameters changed from their defaults (plain values).
     params: &'a [(ParamId, f32)],
+    /// What the big loudness readout shows.
+    readout: Readout,
+    /// The target loudness (LUFS), if not the default.
+    target: Option<f32>,
 }
 
 impl Shot<'_> {
     const DEFAULT: Shot<'static> = Shot {
         name: "",
-        tab: Tab::History,
+        tab: Tab::Waveform,
         zoom: 1.0,
         hover: None,
         click: None,
@@ -656,6 +660,8 @@ impl Shot<'_> {
             zoom: ScopeZoom::Ms25,
         },
         params: &[],
+        readout: Readout::ShortTerm,
+        target: None,
     };
 }
 
@@ -691,6 +697,10 @@ fn render(out: &Path, shot: &Shot, sim_seconds: f32, display: Display) {
     let mut editor = EditorUi::new(Some(preset_dir));
     editor.set_tab(shot.tab);
     editor.set_scope_view(shot.scope);
+    editor.set_readout(shot.readout);
+    if let Some(target) = shot.target {
+        host.target = target;
+    }
     let ctx = Context::default();
     editor.setup(&ctx);
 
@@ -788,9 +798,17 @@ fn main() {
         ..ScopeView::default()
     };
     let shots = [
+        // PUSH's hint.
         Shot {
-            name: "history",
-            hover: Some((70.0, 118.0)),
+            name: "waveform",
+            hover: Some((85.0, 237.0)),
+            ..Shot::DEFAULT
+        },
+        // The display's mode dropdown (#60).
+        Shot {
+            name: "display-menu",
+            hover: Some((212.0, 57.0)),
+            click: Some((212.0, 57.0)),
             ..Shot::DEFAULT
         },
         Shot {
@@ -813,7 +831,6 @@ fn main() {
         Shot {
             name: "scope-frozen-100ms",
             tab: Tab::Scope,
-            hover: Some((333.0, 80.0)),
             scope: ScopeView {
                 zoom: ScopeZoom::Ms100,
                 ..over_ceiling
@@ -821,17 +838,50 @@ fn main() {
             params: &[(ParamId::Push, 22.0)],
             ..Shot::DEFAULT
         },
+        // PUSH burns from +18 dB (#60): a lick at +20, a blaze at the top.
         Shot {
-            name: "curve",
-            tab: Tab::Curve,
-            hover: Some((795.0, 56.0)),
+            name: "push-20",
+            params: &[(ParamId::Push, 20.0)],
             ..Shot::DEFAULT
         },
         Shot {
-            name: "curve-driven",
-            tab: Tab::Curve,
-            // ODD/EVEN's hint, with the widest value next to its ODD and EVEN labels (#32).
-            hover: Some((162.0, 570.0)),
+            name: "push-24",
+            hover: Some((85.0, 237.0)),
+            params: &[(ParamId::Push, 24.0)],
+            ..Shot::DEFAULT
+        },
+        Shot {
+            name: "push-24-2x",
+            zoom: 2.0,
+            params: &[(ParamId::Push, 24.0)],
+            ..Shot::DEFAULT
+        },
+        // The big readout: its selector, and red at the target.
+        Shot {
+            name: "readout-menu",
+            hover: Some((995.0, 63.0)),
+            click: Some((995.0, 63.0)),
+            ..Shot::DEFAULT
+        },
+        Shot {
+            name: "readout-target",
+            hover: Some((960.0, 100.0)),
+            readout: Readout::Target,
+            params: &[(ParamId::Push, 12.0)],
+            ..Shot::DEFAULT
+        },
+        Shot {
+            name: "target-reached",
+            readout: Readout::Integrated,
+            target: Some(-9.0),
+            params: &[(ParamId::Push, 18.0)],
+            ..Shot::DEFAULT
+        },
+        // ODD/EVEN's hint, with the widest value next to its ODD and EVEN labels (#32), and
+        // both curve windows driven.
+        Shot {
+            name: "driven",
+            hover: Some((136.0, 598.0)),
             params: &[
                 (ParamId::SatAmt, 90.0),
                 (ParamId::SatChar, 100.0),
@@ -840,24 +890,22 @@ fn main() {
             ],
             ..Shot::DEFAULT
         },
-        // The transparent clip's section (#27) and DRIVE in the red (#31).
+        // The saturation curve's hint.
+        Shot {
+            name: "sat-curve",
+            hover: Some((175.0, 512.0)),
+            params: &[(ParamId::SatAmt, 60.0)],
+            ..Shot::DEFAULT
+        },
+        // The transparent clip (#27), its curve window's hint, and DRIVE in the red (#31).
         Shot {
             name: "transparent-clip",
-            tab: Tab::Curve,
-            hover: Some((72.0, 580.0)),
+            hover: Some((500.0, 512.0)),
             params: &[(ParamId::ClipMode, 1.0), (ParamId::SatAmt, 70.0)],
             ..Shot::DEFAULT
         },
-        // The CURVE hint while the transparent clip runs.
         Shot {
-            name: "curve-transparent",
-            tab: Tab::Curve,
-            hover: Some((795.0, 56.0)),
-            params: &[(ParamId::ClipMode, 1.0), (ParamId::Balance, 0.0)],
-            ..Shot::DEFAULT
-        },
-        Shot {
-            name: "history-2x",
+            name: "waveform-2x",
             zoom: 2.0,
             ..Shot::DEFAULT
         },
@@ -873,42 +921,37 @@ fn main() {
         // BALANCE locked (its hint shown), HARD LIMIT always lit.
         Shot {
             name: "bypass-clipper",
-            tab: Tab::Curve,
-            click: Some((801.0, 484.0)),
-            hover: Some((70.0, 310.0)),
+            click: Some((663.0, 456.0)),
+            hover: Some((745.0, 522.0)),
             ..Shot::DEFAULT
         },
         // The limiter off, the HARD LIMIT hint.
         Shot {
             name: "bypass-limiter",
-            hover: Some((70.0, 447.0)),
+            hover: Some((1019.0, 607.0)),
             params: &[(ParamId::LimBypass, 1.0), (ParamId::Push, 18.0)],
             ..Shot::DEFAULT
         },
         // BALANCE 0: the clipper threshold 6 dB above the ceiling, the limiter does the rest.
         Shot {
-            name: "curve-balance-0",
-            tab: Tab::Curve,
+            name: "balance-0",
             params: &[(ParamId::Balance, 0.0)],
             ..Shot::DEFAULT
         },
         // BALANCE 100: the threshold and the ceiling coincide.
         Shot {
-            name: "curve-balance-100",
-            tab: Tab::Curve,
+            name: "balance-100",
             params: &[(ParamId::Balance, 100.0)],
             ..Shot::DEFAULT
         },
-        // The lowest ceiling (#37), and the highest threshold the CURVE scale has to hold.
+        // The lowest ceiling (#37), and the highest threshold the curve windows have to hold.
         Shot {
-            name: "curve-ceiling-low",
-            tab: Tab::Curve,
+            name: "ceiling-low",
             params: &[(ParamId::Ceiling, -3.0)],
             ..Shot::DEFAULT
         },
         Shot {
             name: "curve-extreme",
-            tab: Tab::Curve,
             params: &[
                 (ParamId::Ceiling, 0.0),
                 (ParamId::Balance, 0.0),
@@ -924,22 +967,22 @@ fn main() {
         },
         Shot {
             name: "delta-solo",
-            hover: Some((842.0, 668.0)),
-            click: Some((842.0, 668.0)),
+            hover: Some((852.0, 668.0)),
+            click: Some((852.0, 668.0)),
             params: &[(ParamId::Delta, 1.0), (ParamId::Compare, 1.0)],
             ..Shot::DEFAULT
         },
-        // The name box under SAVE (#49).
+        // The name box under the save icon (#49).
         Shot {
             name: "save-box",
-            hover: Some((974.0, 18.0)),
-            click: Some((974.0, 18.0)),
+            hover: Some((985.0, 18.0)),
+            click: Some((985.0, 18.0)),
             ..Shot::DEFAULT
         },
         Shot {
             name: "preset-menu",
-            hover: Some((860.0, 18.0)),
-            click: Some((860.0, 18.0)),
+            hover: Some((890.0, 18.0)),
+            click: Some((890.0, 18.0)),
             ..Shot::DEFAULT
         },
     ];
@@ -977,8 +1020,7 @@ fn main() {
     );
     // The smallest crisp size: one physical pixel per art pixel.
     let smallest = Shot {
-        name: "curve-smallest",
-        tab: Tab::Curve,
+        name: "smallest",
         ..Shot::DEFAULT
     };
     render(

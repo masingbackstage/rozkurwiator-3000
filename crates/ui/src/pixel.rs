@@ -250,11 +250,11 @@ impl CachedTexture {
 /// Knob size variants from the mockup: art pixels across and ring thickness.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum KnobSize {
-    /// Push: 38 art pixels, 3-pixel ring.
+    /// Push, the big knob in the middle of the left panel (#60): 64 art pixels, 5-pixel ring.
     Large,
-    /// Clipper: 26 art pixels.
+    /// Saturation, clipper and BALANCE: 26 art pixels.
     Medium,
-    /// Everything else: 20 art pixels.
+    /// The limiter: 20 art pixels.
     Small,
 }
 
@@ -262,14 +262,14 @@ impl KnobSize {
     /// Diameter in art pixels.
     pub fn art_pixels(self) -> usize {
         match self {
-            KnobSize::Large => 38,
+            KnobSize::Large => 64,
             KnobSize::Medium => 26,
             KnobSize::Small => 20,
         }
     }
 
     fn thickness(self) -> f32 {
-        if self == KnobSize::Large { 3.0 } else { 2.0 }
+        if self == KnobSize::Large { 5.0 } else { 2.0 }
     }
 }
 

@@ -2,7 +2,7 @@
 //!
 //! - Peaks and gain reduction: [`AtomicF32`]s holding the maximum since the GUI last read them
 //!   (`fetch_max` on the audio thread, `swap` on the GUI thread).
-//! - HISTORY: one [`HistoryFrame`] about every [`FRAME_SAMPLES`] samples through an `rtrb` ring.
+//! - WAVEFORM: one [`HistoryFrame`] about every [`FRAME_SAMPLES`] samples through an `rtrb` ring.
 //! - SCOPE: 100 ms of input (after Push) and output around a trigger (20 ms before it),
 //!   published as a whole through a `triple_buffer`. The trigger is a transient or, when the
 //!   editor asks for it, the input crossing the ceiling ([`ScopeTriggerMode`]). A ring of the

@@ -7,9 +7,9 @@
 //!
 //! - Flat parts (panels, buttons, meters) are egui rectangles snapped to whole pixels, text is
 //!   the embedded Silkscreen pixel font at multiples of 8 px.
-//! - Knobs and the HISTORY / SCOPE / CURVE display are drawn into art-resolution pixel buffers
-//!   (one art pixel = 2 mockup pixels) and shown as nearest-neighbour textures. Knob textures
-//!   are only redrawn when their value changes.
+//! - Knobs, the WAVEFORM / SCOPE display, the modules' curve windows and the PUSH flames are
+//!   drawn into art-resolution pixel buffers (one art pixel = 2 mockup pixels) and shown as
+//!   nearest-neighbour textures. Knob textures are only redrawn when their value changes.
 //! - The window zooms in discrete steps ([`theme::ZOOM_STEPS`]); integer steps stay crisp.
 //! - Undo/redo ([`undo`]), presets ([`presets`]) and A/B slots ([`state`]) are plain data
 //!   structures with unit tests.
@@ -19,6 +19,7 @@
 pub mod curve;
 pub mod display;
 mod editor;
+pub mod fire;
 pub mod fonts;
 pub mod host;
 pub mod pixel;
@@ -28,7 +29,7 @@ pub mod state;
 pub mod theme;
 pub mod undo;
 
-pub use editor::EditorUi;
+pub use editor::{EditorUi, Readout};
 pub use host::{
     HistoryFrame, LearnStatus, MeterReadout, NO_VALUE, ParamHost, SCOPE_CAPACITY,
     SCOPE_PRE_SECONDS, SCOPE_SECONDS, ScopeSnapshot, ScopeTriggerMode, TelemetrySource,

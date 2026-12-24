@@ -149,9 +149,10 @@ impl Default for SaturationParams {
     }
 }
 
-/// The static transfer curve `x ↦ y` for the GUI's CURVE tab, in linear units: the
-/// steady-state, low-frequency response, without the pre/de-emphasis, DC blocking or
-/// memory, for a signal above FREQ. `y = x + mix · (T·f(x/T) − x)`, or `x` when the module is off.
+/// The static transfer curve `x ↦ y` for the GUI's saturation curve window, in linear
+/// units: the steady-state, low-frequency response, without the pre/de-emphasis, DC blocking
+/// or memory, for a signal above FREQ. `y = x + mix · (T·f(x/T) − x)`, or `x` when the module
+/// is off.
 pub fn transfer(x: f32, p: &SaturationParams) -> f32 {
     if !p.on {
         return x;
