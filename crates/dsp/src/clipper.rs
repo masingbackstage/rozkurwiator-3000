@@ -5,7 +5,8 @@
 //! Per channel, with `T` the ceiling:
 //!
 //! ```text
-//! L = LP(x, 1.2 kHz, linear phase), xd = delay(x), H = xd − L               (base rate)
+//! g = needle gain (isolated needles only, else 1)                           (base rate)
+//! L = LP(g·x, 1.2 kHz, linear phase), xd = delay(g·x), H = xd − L
 //! ride = r·tanh(H / r),  r = ρ·T,  ρ = 0.30·DETAIL                         ┐
 //! b    = xd − ride                                                          │ oversampled
 //! env± = hold + box lookahead envelope of ±ride (1 ms)                      │
@@ -19,6 +20,13 @@
 //! the body is not clipped the output is exactly the delayed input. DETAIL 0% (`r = 0`) is an
 //! ordinary clipper.
 //!
+//! - The needle stage ([`needle`], #57) turns a sample that stands alone far over the
+//!   threshold (a linear analyser's impulse) down to the threshold with a 0.1 ms gain ride,
+//!   so it leaves as a scaled impulse: the anti-aliased clip below cannot take the top off a
+//!   needle one sample wide, and used to tilt the impulse response (−3 dB lows, +2 dB at
+//!   20 kHz at +12 dB). Only a sample 8 dB above everything within ±1 ms counts, so tones,
+//!   sweeps, noise and drums never reach it (`g = 1` exactly), only clicks do. It looks
+//!   ahead inside the split's delay.
 //! - The split ([`split`]) runs at base rate. `xd` and `H` are upsampled by two
 //!   [`Oversampler`]s; the ride, envelope and clip run at the oversampled rate, and only the
 //!   clip's error `e` is decimated (residual form), so clean audio is only delayed.
@@ -72,6 +80,7 @@
 //! 48 kHz, 232 (5.26 ms) at 44.1 kHz.
 
 pub mod envelope;
+pub mod needle;
 pub mod ride;
 pub mod shape;
 mod sigma_table;
@@ -87,6 +96,7 @@ use crate::oversampling::{MAX_FACTOR_LOG2, Oversampler, RateFamily, latency_samp
 use crate::params::{ClipMode, EngineParams};
 use crate::util::{DelayLine, db_to_lin, flush_denormal_f64};
 use envelope::HoldBox;
+use needle::Needle;
 use shape::{clip_antiderivative, clip_residual};
 use split::Split;
 
@@ -745,6 +755,12 @@ struct Channel {
     dc: [f64; 2],
     dc_w: f64,
     ride_on: bool,
+    /// The needle stage (#57), its gains and low-band corrections for the block (lined up
+    /// with `xd`), and the gains' delay to the dry path.
+    needle: Needle,
+    gain: Vec<f32>,
+    low: Vec<f32>,
+    gain_delay: DelayLine,
 }
 
 impl Channel {
@@ -756,6 +772,12 @@ impl Channel {
         let lat = split.delay() + env_base + latency_samples(family);
         dry.allocate(lat);
         dry.set_delay(lat);
+        // The needle's gains apply to `xd` (the split's delay after the input) and, with the
+        // rest of the latency on top, to the dry path.
+        let needle = Needle::new(sample_rate, &split);
+        let mut gain_delay = DelayLine::new();
+        gain_delay.allocate(lat - split.delay());
+        gain_delay.set_delay(lat - split.delay());
         let wet = || Wet {
             os_x: Oversampler::new(family, MAX_FACTOR_LOG2, max_block),
             os_h: Oversampler::new(family, MAX_FACTOR_LOG2, max_block),
@@ -771,6 +793,10 @@ impl Channel {
             dc: [0.0; 2],
             dc_w: 0.0,
             ride_on: false,
+            needle,
+            gain: vec![1.0; max_block],
+            low: vec![0.0; max_block],
+            gain_delay,
         }
     }
 
@@ -795,11 +821,20 @@ impl Channel {
     fn reset(&mut self) {
         self.split.reset();
         self.dry.reset();
+        self.needle.reset();
+        self.gain_delay.reset();
         self.reset_os_state();
     }
 
-    /// While the clipper is off: keep the split's history and the dry delay running.
-    fn idle(&mut self, x: &mut [f32]) {
+    /// While the clipper is off: keep the needle stage, the split's history and the dry delay
+    /// running.
+    fn idle(&mut self, x: &mut [f32], d: &Derived) {
+        let n = x.len();
+        let (g, low) = (&mut self.gain[..n], &mut self.low[..n]);
+        self.needle.process(x, d.cp_sym, d.cn_sym, g, low);
+        for &g in &self.gain[..n] {
+            self.gain_delay.process(g);
+        }
         self.split.push_only(x);
         for s in x {
             *s = self.dry.process(*s);
@@ -835,7 +870,24 @@ impl Channel {
         } else {
             None
         };
+        // The needle stage turns the signal in front of the curve down: `xd` by its gain, and
+        // the high band to `H' = g·xd − L'` with `L' = L − LP((1 − g)·x)`. The dry path below
+        // gets the same gain, delayed.
+        let (gain, low) = (&mut self.gain[..n], &mut self.low[..n]);
+        let needle = self.needle.process(x, d.cp_sym, d.cn_sym, gain, low);
         self.split.process(x, &mut self.xd[..n], high);
+        if needle {
+            let (xd, gain) = (&mut self.xd[..n], &self.gain[..n]);
+            if ride {
+                let h = self.high[..n].iter_mut().zip(&self.low[..n]);
+                for ((h, &low), (&xd, &g)) in h.zip(xd.iter().zip(gain)) {
+                    *h += low - (1.0 - g) * xd;
+                }
+            }
+            for (v, &g) in xd.iter_mut().zip(gain) {
+                *v *= g;
+            }
+        }
 
         let xd = &self.xd[..n];
         let high = if ride { &self.high[..n] } else { &[][..] };
@@ -850,7 +902,13 @@ impl Channel {
             }
         }
 
-        for ((s, &e), &w) in x.iter_mut().zip(&self.wet[slot].err[..n]).zip(weights) {
+        for (((s, &e), &w), &g) in x
+            .iter_mut()
+            .zip(&self.wet[slot].err[..n])
+            .zip(weights)
+            .zip(&self.gain[..n])
+        {
+            let g = self.gain_delay.process(g);
             let e = f64::from(e);
             self.dc[0] = flush_denormal_f64(self.dc[0] + dc.a * (e - self.dc[0]));
             self.dc[1] = flush_denormal_f64(self.dc[1] + dc.a * (self.dc[0] - self.dc[1]));
@@ -861,8 +919,9 @@ impl Channel {
                     (self.dc_w - dc.step).max(dc.target)
                 };
             }
-            let y = e - self.dc_w * self.dc[1];
             let d = self.dry.process(*s);
+            // `g·d + e`: the needle's gain on the dry path (exactly `e` while `g = 1`).
+            let y = e - self.dc_w * self.dc[1] + f64::from(d) * f64::from(g - 1.0);
             *s = if w == 1.0 {
                 d + y as f32
             } else {
@@ -1365,7 +1424,7 @@ impl DetailClipper {
                     weights,
                 );
             } else {
-                ch.idle(x);
+                ch.idle(x, &self.derived);
             }
             let trim_on = on && self.trim_on;
             trim.process_block(x, target, weights, trim_on);

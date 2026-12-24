@@ -343,7 +343,7 @@ pub struct EngineParams {
     /// Clip symmetry, percent, `-100..=100`, `0` is symmetric.
     pub clip_symmetry: f32,
     /// SPEED of the transparent clip, percent: 0 keeps the wave's shape, 100 is closest to a
-    /// clipper ([`crate::clipper::transparent::release_ms`]).
+    /// clipper (its window, [`crate::clipper::transparent`]).
     pub clip_speed: f32,
     /// ATTACK (#45), percent, `0..=100`: how much the sound behind clipped hits is turned down
     /// before the clipper ([`crate::attack`]). 0 is OFF. Part of the clipper: `clip_on` off disables it.

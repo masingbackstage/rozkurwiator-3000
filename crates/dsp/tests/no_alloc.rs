@@ -5,7 +5,9 @@ use rozkurwiator_dsp::clipper::ShapeTables;
 use rozkurwiator_dsp::loudness::LoudnessMeter;
 use rozkurwiator_dsp::oversampling::{DryEquivalent, MAX_FACTOR_LOG2, Oversampler, RateFamily};
 use rozkurwiator_dsp::true_peak::TruePeakDetector;
-use rozkurwiator_dsp::{Compare, DeltaSolo, DitherMode, Engine, EngineParams, Oversampling};
+use rozkurwiator_dsp::{
+    ClipMode, Compare, DeltaSolo, DitherMode, Engine, EngineParams, Oversampling,
+};
 
 #[global_allocator]
 static ALLOC: AllocDisabler = AllocDisabler;
@@ -120,6 +122,62 @@ fn process_and_reset_do_not_allocate() {
     });
     assert_eq!(violation_count(), 0, "allocation inside process/reset");
     assert_eq!(retired.len(), 3);
+}
+
+/// The needle stage (#57) in its active path: impulses every 300 samples far over the
+/// threshold, in silence, at every factor (16x through the offline render), in both clipper
+/// modes, with a reset in between.
+#[test]
+fn needles_do_not_allocate() {
+    let impulses = |len: usize| -> Vec<f32> {
+        (0..len)
+            .map(|i| match i % 300 {
+                17 => 1.0,
+                167 => -0.8,
+                _ => 0.0,
+            })
+            .collect()
+    };
+    for offline in [false, true] {
+        let mut engine = Engine::new();
+        engine.prepare(48_000.0, 256, offline);
+        let mut left = impulses(2048);
+        let mut right = impulses(2048);
+        let factors: &[Oversampling] = if offline {
+            &[Oversampling::X8]
+        } else {
+            &[
+                Oversampling::X1,
+                Oversampling::X2,
+                Oversampling::X4,
+                Oversampling::X8,
+            ]
+        };
+        reset_violation_count();
+        assert_no_alloc(|| {
+            for &oversampling in factors {
+                for clip_mode in [ClipMode::Clip, ClipMode::Transparent] {
+                    let p = EngineParams {
+                        push_db: 12.0,
+                        oversampling,
+                        clip_mode,
+                        clip_detail: 100.0,
+                        ..EngineParams::default()
+                    };
+                    for _ in 0..3 {
+                        engine.process(&mut left, &mut right, &p);
+                        engine.process(&mut left[..7], &mut right[..7], &p);
+                    }
+                    engine.reset();
+                }
+            }
+        });
+        assert_eq!(
+            violation_count(),
+            0,
+            "allocation with needles, offline {offline}"
+        );
+    }
 }
 
 #[test]

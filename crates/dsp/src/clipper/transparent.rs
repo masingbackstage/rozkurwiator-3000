@@ -7,20 +7,30 @@
 //!
 //! ```text
 //! p[n] = max(|L|, |R|, T) / T                      (stereo linked, 1 below the threshold)
-//! r[n] = max(p[n], 1 + (r[n−1] − 1)·a)             (instant attack, release SPEED)
-//! e_W[n] = box(slidingmax(r, W), W)                (lookahead window W)
-//! e = (1 − s)·e_1ms + s·e_0.25ms                   (s = SPEED, both lined up with x)
+//! e_W[n] = box(slidingmax(p, W), W)                (lookahead window W, lined up with x)
+//! e = (1 − s)·e_4.5ms + s·e_0.65ms                 (s = SPEED)
 //! y[n] = x[n − L] / e[n]
 //! ```
 //!
-//! Each `e_W`, so any mix of them, is at least `p` of the sample it is applied to: sample peaks never pass `T` in the
-//! steady state, and the gain moves in ramps, never in steps.
+//! Each `e_W`, so any mix of them, is at least `p` of the sample it is applied to: sample peaks
+//! never pass `T` in the steady state, and the gain moves in ramps, never in steps.
 //! No filter touches the signal: below the threshold the output is the delayed input,
-//! bit-exact.
+//! bit-exact, and an impulse leaves as a scaled impulse (a flat line in a linear analyser).
 //!
-//! SPEED sets the release ([`release_ms`]). Slow (0%), the gain stays down between the peaks
-//! of a bass note and a sine leaves as a sine; fast (100%), it recovers within the half-wave,
-//! so the sides get steep and the tops stay rounded: closer to a clipper, denser and louder.
+//! There is no separate release (#58): the gain comes back within the window, `W` down into a
+//! peak and `W` back up after it. A one-pole release (5.5 ms at the old SPEED 50, 120 ms at 0)
+//! pulled the whole mix down at every kick and let it back up a few milliseconds later, which
+//! is heard as level jumping between hits, a limiter with a fast release. A gain that recovers
+//! within the window acts on the wave itself instead, as Flatline's CLIP+ does (2.9 ms at its
+//! Speed 0, 0.65 ms at 50). Holding the gain for a bass period and releasing slowly (10–40 ms,
+//! then 50–300 ms) pumped more and cost 0.7–3 LU.
+//!
+//! SPEED mixes the two windows: 0% is the cleanest bass (THD of a 50 Hz sine at Push +6 dB
+//! −27.7 dB) and moves a pad in a kick + bass mix the most (13.2%, `tests/pumping.rs`); 100%
+//! moves it least (6.8%) and distorts the bass most (−14.5 dB, about a clipper's −14.4, with
+//! rounded tops instead of flat ones). 50% is in between (−19.7 dB, 10.7%), as clean
+//! as the old SPEED 50 (−20.0 dB) with less movement (13.2% before). Shorter windows than
+//! 0.65 ms only add distortion and pump more again.
 //!
 //! The stage works at the base rate and
 //! fits inside the detail clipper's latency `L`, which does not change. While it runs alone,
@@ -34,27 +44,17 @@ use super::FADE_MS;
 use super::envelope::HoldBox;
 use crate::util::DelayLine;
 
-/// Lookahead window at SPEED 0%, the length of the gain's ramp into a peak, ms.
-pub const WINDOW_SLOW_MS: f64 = 1.0;
-/// Lookahead window at SPEED 100%, ms. With 1 ms the gain cannot follow a hard-driven bass
-/// wave through its zero crossings, and 100% would stay close to a sine.
-pub const WINDOW_FAST_MS: f64 = 0.25;
-/// Release time constant at SPEED 0%, ms.
-pub const RELEASE_SLOW_MS: f64 = 120.0;
-/// Release time constant at SPEED 100%, ms.
-pub const RELEASE_FAST_MS: f64 = 0.25;
+/// Lookahead window at SPEED 0%, ms: down into a peak and back up in 4.5 ms each. At high
+/// rates the clipper's latency is shorter (4.0 ms at 96 kHz) and limits it.
+pub const WINDOW_SLOW_MS: f64 = 4.5;
+/// Lookahead window at SPEED 100%, ms.
+pub const WINDOW_FAST_MS: f64 = 0.65;
 
 /// Time constant of the window mix when SPEED moves, ms.
 const SMOOTH_MS: f64 = 20.0;
 
 /// Frames handled at a time.
 const PIECE: usize = 64;
-
-/// Release time constant for a SPEED in percent (`0..=100`), ms: logarithmic between
-/// [`RELEASE_SLOW_MS`] and [`RELEASE_FAST_MS`].
-pub fn release_ms(speed: f32) -> f64 {
-    RELEASE_SLOW_MS * (RELEASE_FAST_MS / RELEASE_SLOW_MS).powf(speed_share(speed))
-}
 
 /// SPEED as `0..=1`.
 fn speed_share(speed: f32) -> f64 {
@@ -69,15 +69,11 @@ fn speed_share(speed: f32) -> f64 {
 /// turns down the same block of the delayed input and mixes it with the detail clipper's output.
 #[derive(Debug, Clone)]
 pub struct TransparentClip {
-    sample_rate: f64,
-    /// Released level above the threshold, `r − 1`.
-    excess: f64,
-    decay: f64,
     /// Envelopes with the slow and the fast window, and the delays that line them up with the
     /// signal behind the clipper's latency.
     env: [HoldBox; 2],
     align: [DelayLine; 2],
-    /// Share of the fast window (smoothed) and its target.
+    /// Share of the fast window, SPEED as `0..=1` (smoothed), and its target.
     mix: f64,
     mix_target: f64,
     mix_coef: f64,
@@ -111,9 +107,6 @@ impl TransparentClip {
             d
         });
         let mut s = Self {
-            sample_rate: fs,
-            excess: 0.0,
-            decay: 0.0,
             env,
             align,
             mix: 0.0,
@@ -138,7 +131,6 @@ impl TransparentClip {
         if speed.to_bits() != self.speed.to_bits() {
             self.speed = speed;
             self.mix_target = speed_share(speed);
-            self.decay = (-1.0 / (release_ms(speed) * 1e-3 * self.sample_rate)).exp();
         }
     }
 
@@ -150,7 +142,6 @@ impl TransparentClip {
 
     /// Clears the state; the next setting applies without a fade. Real-time safe.
     pub fn reset(&mut self) {
-        self.excess = 0.0;
         self.env.iter_mut().for_each(HoldBox::reset);
         // The envelope of silence is 1, but the cleared windows hold 0: a partial window
         // would average below the peak in it. Fill them.
@@ -180,25 +171,20 @@ impl TransparentClip {
         while start < n {
             let len = PIECE.min(n - start);
             let mut level = [0.0f64; PIECE];
-            let (mut slow, mut fast) = ([0.0f64; PIECE], [0.0f64; PIECE]);
+            let mut env = [[0.0f64; PIECE]; 2];
             let x = left[start..].iter().zip(&right[start..]);
             for (p, (&l, &r)) in level[..len].iter_mut().zip(x) {
-                let over = f64::from(l.abs().max(r.abs())) * inv - 1.0;
-                self.excess = (self.excess * self.decay).max(over).max(0.0);
-                if self.excess < 1e-9 {
-                    self.excess = 0.0;
-                }
-                *p = 1.0 + self.excess;
+                *p = (f64::from(l.abs().max(r.abs())) * inv).max(1.0);
             }
-            self.env[0].process_block(&level[..len], &mut slow[..len]);
-            self.env[1].process_block(&level[..len], &mut fast[..len]);
-            let env = slow.iter().zip(&fast);
+            for (box_, out) in self.env.iter_mut().zip(&mut env) {
+                box_.process_block(&level[..len], &mut out[..len]);
+            }
             let out = self.gain[start..start + len]
                 .iter_mut()
                 .zip(&mut self.weights[start..start + len]);
-            for ((g, w), (&slow, &fast)) in out.zip(env) {
-                let slow = f64::from(self.align[0].process(slow as f32));
-                let fast = f64::from(self.align[1].process(fast as f32));
+            for (i, (g, w)) in out.enumerate() {
+                let slow = f64::from(self.align[0].process(env[0][i] as f32));
+                let fast = f64::from(self.align[1].process(env[1][i] as f32));
                 let d = self.mix_target - self.mix;
                 self.mix = if d.abs() < 1e-6 {
                     self.mix_target
@@ -305,8 +291,9 @@ mod tests {
         }
     }
 
-    /// SPEED 0% leaves a loud bass sine a sine (crest 3.01 dB), 100% makes it denser without
-    /// the flat top of a clipper.
+    /// SPEED 0% leaves a loud bass sine close to a sine (crest 3.01 dB), 100% makes it denser
+    /// without the flat top of a clipper (CLIP: 0.15 dB). Measured: 3.00, 2.55 and 1.79 dB at 0,
+    /// 50 and 100%.
     #[test]
     fn speed_goes_from_sine_to_dense() {
         let x = sine(99.6, 10f64.powf(24.0 / 20.0), 96_000);
@@ -315,7 +302,32 @@ mod tests {
         eprintln!("crest at SPEED 0/50/100: {slow:.2} {mid:.2} {fast:.2} dB");
         assert!(slow > 2.7, "{slow}");
         assert!(slow > mid && mid > fast, "{slow} {mid} {fast}");
-        assert!(fast < 1.5, "{fast}");
+        assert!(fast < 2.0, "{fast}");
+    }
+
+    /// No release (#58): a click far over the threshold leaves as a scaled click, and the
+    /// signal around it is untouched beyond one window on either side. The old 5.5 ms release
+    /// at SPEED 50 held the gain more than 0.1 dB down for 35 ms after this click.
+    #[test]
+    fn the_gain_comes_back_within_the_window() {
+        for speed in [0.0, 50.0, 100.0] {
+            let w = (WINDOW_SLOW_MS * 1e-3 * f64::from(FS)).round() as usize;
+            let mut x = sine(997.0, 0.5, 9_600);
+            let at = 4_800;
+            x[at] = 8.0;
+            let y = run(&x, speed);
+            assert!((y[at] - 1.0).abs() < 1e-6, "SPEED {speed}: {}", y[at]);
+            for (i, (a, b)) in x.iter().zip(&y).enumerate() {
+                if i.abs_diff(at) >= w {
+                    assert_eq!(
+                        a,
+                        b,
+                        "SPEED {speed}, {} samples from the click",
+                        i.abs_diff(at)
+                    );
+                }
+            }
+        }
     }
 
     #[test]
@@ -335,13 +347,5 @@ mod tests {
             }
         }
         assert_eq!(last, 1.0);
-    }
-
-    #[test]
-    fn speed_is_logarithmic() {
-        assert!((release_ms(0.0) - RELEASE_SLOW_MS).abs() < 1e-9);
-        assert!((release_ms(100.0) - RELEASE_FAST_MS).abs() < 1e-9);
-        let mid = (RELEASE_SLOW_MS * RELEASE_FAST_MS).sqrt();
-        assert!((release_ms(50.0) - mid).abs() < 1e-9);
     }
 }
