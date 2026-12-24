@@ -134,7 +134,7 @@ impl Fire {
         let (w, h) = (self.width, self.height);
         let burning = intensity > 0.0;
         // Flame height in art pixels: a lick at the burn point, tall at the top of the range.
-        let reach = 5.0 + 23.0 * intensity;
+        let reach = 6.0 + 28.0 * intensity;
         let cooling = MAX_HEAT / reach;
         let mut alive = false;
         for y in 0..h {

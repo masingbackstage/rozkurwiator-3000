@@ -23,8 +23,8 @@
 //! baseview and nice-plug-egui would take it as a size the user chose and persist it, and a
 //! host that later grows its window would find the editor stuck at the smaller size.
 
-use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use std::sync::{Arc, RwLock};
 
 use nice_plug::context::gui::GuiContext;
 use nice_plug::editor::dpi::{LogicalSize, PhysicalSize, Size};
@@ -390,21 +390,31 @@ impl ParamHost for PluginHost<'_> {
     }
 
     fn last_preset(&self) -> String {
-        match self.params.last_preset.read() {
-            Ok(name) => name.clone(),
-            Err(poisoned) => poisoned.into_inner().clone(),
-        }
+        read_string(&self.params.last_preset)
     }
 
     fn set_last_preset(&mut self, name: &str) {
-        match self.params.last_preset.write() {
-            Ok(mut current) => name.clone_into(&mut current),
-            Err(poisoned) => name.clone_into(&mut poisoned.into_inner()),
-        }
+        write_string(&self.params.last_preset, name);
     }
 
     fn zoom(&self) -> f32 {
         self.params.zoom.load(Ordering::Relaxed)
+    }
+
+    fn display_mode(&self) -> String {
+        read_string(&self.params.display_mode)
+    }
+
+    fn set_display_mode(&mut self, key: &str) {
+        write_string(&self.params.display_mode, key);
+    }
+
+    fn readout_mode(&self) -> String {
+        read_string(&self.params.readout_mode)
+    }
+
+    fn set_readout_mode(&mut self, key: &str) {
+        write_string(&self.params.readout_mode, key);
     }
 
     fn set_zoom(&mut self, zoom: f32, width: u32, height: u32) {
@@ -414,6 +424,22 @@ impl ParamHost for PluginHost<'_> {
             Ok(mut current) => *current = size,
             Err(poisoned) => *poisoned.into_inner() = size,
         }
+    }
+}
+
+/// Reads a persisted string, also from a poisoned lock.
+fn read_string(lock: &RwLock<String>) -> String {
+    match lock.read() {
+        Ok(s) => s.clone(),
+        Err(poisoned) => poisoned.into_inner().clone(),
+    }
+}
+
+/// Writes a persisted string, also into a poisoned lock.
+fn write_string(lock: &RwLock<String>, value: &str) {
+    match lock.write() {
+        Ok(mut s) => value.clone_into(&mut s),
+        Err(poisoned) => value.clone_into(&mut poisoned.into_inner()),
     }
 }
 

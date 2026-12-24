@@ -42,6 +42,20 @@ pub trait ParamHost {
     fn zoom(&self) -> f32;
     /// Stores the zoom factor and the resulting window size in logical pixels.
     fn set_zoom(&mut self, zoom: f32, width: u32, height: u32);
+    /// The display mode last picked (persisted; see `Tab::key`). Empty or unknown keeps the
+    /// editor's default, WAVEFORM.
+    fn display_mode(&self) -> String {
+        String::new()
+    }
+    /// Stores the display mode.
+    fn set_display_mode(&mut self, _key: &str) {}
+    /// What the big loudness readout last showed (persisted; see `Readout::key`). Empty or
+    /// unknown keeps the editor's default, SHORT-TERM.
+    fn readout_mode(&self) -> String {
+        String::new()
+    }
+    /// Stores the readout mode.
+    fn set_readout_mode(&mut self, _key: &str) {}
 
     /// Sets one parameter as a complete gesture.
     fn set_with_gesture(&mut self, id: ParamId, normalized: f32) {

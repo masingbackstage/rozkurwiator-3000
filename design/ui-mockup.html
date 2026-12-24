@@ -118,7 +118,12 @@ header{display:flex;align-items:center;gap:8px;flex-wrap:wrap;background:var(--s
 .knob.lg.burning .kl{background:var(--well);border-color:var(--edge)}
 .knob .kc{position:relative}
 .knob .kc canvas.knobc{position:relative;z-index:1}
-.knob .kc canvas.fire{position:absolute;left:-14px;top:-88px;width:128px;height:168px;pointer-events:none}
+.knob .kc canvas.fire{position:absolute;left:-8px;top:-88px;width:144px;height:216px;pointer-events:none}
+/* ODD/EVEN: its two ends either side of the value, clear of the widest one ("100 %") */
+.knob[data-p=satChar] .kv2{position:relative;width:26px;text-align:center}
+.knob[data-p=satChar] .kv2::before,.knob[data-p=satChar] .kv2::after{position:absolute;top:0;color:var(--dim)}
+.knob[data-p=satChar] .kv2::before{content:'ODD';right:calc(100% + 6px)}
+.knob[data-p=satChar] .kv2::after{content:'EVEN';left:calc(100% + 6px)}
 .knob.red .kv2{color:var(--clip)}
 
 /* footer */
@@ -203,8 +208,8 @@ footer{display:flex;align-items:center;gap:8px;margin-top:8px;flex-wrap:wrap}
       <div class="body2">
         <canvas class="curve" id="c-sat" data-hint="satCurve"></canvas>
         <div class="knobs k4">
-          <div class="knob" data-p="satAmt"></div><div class="knob" data-p="satChar"></div>
-          <div class="knob" data-p="satFreq"></div><div class="knob" data-p="satMix"></div>
+          <div class="knob md" data-p="satAmt"></div><div class="knob md" data-p="satChar"></div>
+          <div class="knob md" data-p="satFreq"></div><div class="knob md" data-p="satMix"></div>
         </div>
       </div>
     </section>
@@ -218,11 +223,11 @@ footer{display:flex;align-items:center;gap:8px;margin-top:8px;flex-wrap:wrap}
           <div style="flex:1;display:flex;flex-direction:column;gap:6px;min-width:0">
             <canvas class="curve" id="c-clip" data-hint="clipCurve"></canvas>
             <div class="knobs k4" id="clipKnobs">
-              <div class="knob" data-p="clipShape"></div><div class="knob" data-p="clipSym"></div>
-              <div class="knob" data-p="clipDetail"></div><div class="knob" data-p="clipAttack"></div>
+              <div class="knob md" data-p="clipShape"></div><div class="knob md" data-p="clipSym"></div>
+              <div class="knob md" data-p="clipDetail"></div><div class="knob md" data-p="clipAttack"></div>
             </div>
             <div class="knobs k2" id="tcKnobs" hidden>
-              <div class="knob" data-p="clipSpeed"></div><div class="knob" data-p="clipAttack2"></div>
+              <div class="knob md" data-p="clipSpeed"></div><div class="knob md" data-p="clipAttack2"></div>
             </div>
           </div>
           <div class="grbar" data-hint="mClip"><div class="track"><div class="fill" id="grClip"></div></div><span class="lbl" style="color:var(--clip)">GR</span></div>
@@ -233,7 +238,7 @@ footer{display:flex;align-items:center;gap:8px;margin-top:8px;flex-wrap:wrap}
     <section class="panel mod" id="m-bal" style="--c:var(--clip)">
       <div class="mod-h"><span class="name">CLIP/LIM</span></div>
       <div class="bal body2">
-        <div class="side"><span style="color:var(--lim)">LIM</span><div class="knob" data-p="balance"></div><span style="color:var(--clip)">CLIP</span></div>
+        <div class="side"><span style="color:var(--lim)">LIM</span><div class="knob md" data-p="balance"></div><span style="color:var(--clip)">CLIP</span></div>
         <span class="lbl" id="clipAt1">CLIP AT</span><span id="clipAt2">+0.0 dB</span>
       </div>
     </section>
@@ -403,12 +408,12 @@ function hexRgb(h){ h=h.replace('#',''); if(h.length===3)h=h.split('').map(c=>c+
 const knobEls = {};
 function buildKnob(el){
   const id = el.dataset.p, p = P[id], lg = el.classList.contains('lg'), md = el.classList.contains('md');
-  const N = lg ? 50 : md ? 26 : 20;          // art pixels
+  const N = lg ? 64 : md ? 26 : 20;          // art pixels
   el.dataset.hint = id;
   el.setAttribute('role','slider'); el.setAttribute('aria-label', p.label);
   el.innerHTML = `<div class="kl">${p.label}</div><div class="kc"><canvas class="knobc" width="${N}" height="${N}" style="width:${N*U}px;height:${N*U}px"></canvas></div><div class="kv2"></div>`;
   const cvs = el.querySelector('canvas');
-  knobEls[id] = {el, N, ctx: cvs.getContext('2d'), th: lg ? 4 : 2};
+  knobEls[id] = {el, N, ctx: cvs.getContext('2d'), th: lg ? 5 : 2};
   const key = pkey(id);
   let startY=0, startN=0, lastWheel=0;
   el.addEventListener('pointerdown', e=>{ if(el.classList.contains('locked'))return; el.setPointerCapture(e.pointerId);startY=e.clientY;startN=norm(id,S[key]);pushUndo();e.preventDefault();});
@@ -456,11 +461,11 @@ function setParam(id, v){ S[id]=v; drawKnob(id); if(id==='clipAttack') drawKnob(
 // A heat field in art pixels around the knob's disc: each step every cell takes the heat of a
 // cell below it (drifting a column) minus random cooling. Steps 20 times a second, only
 // while something burns.
-const FIRE = {W:64, H:84, cx:31.5, cy:68.5, r:25, heat:new Float32Array(64*84), embers:[], alive:false, steps:0, ctx:null};
+const FIRE = {W:72, H:108, cx:35.5, cy:75.5, r:32, heat:new Float32Array(72*108), embers:[], alive:false, steps:0, ctx:null};
 const FIRE_PAL = ['#4a0e0a','#7a2018','#b82c1c','#ff5a3c','#ff822e','#ffb02e','#ffe14d','#fff4c0'].map(hexRgb);
 const fireIntensity = push => push < 18 ? 0 : 0.1 + 0.9*clamp((push-18)/6, 0, 1);
 function fireStep(k){
-  const {W,H,cx,cy,r,heat} = FIRE, reach = 5 + 23*k, cool = 36/reach;
+  const {W,H,cx,cy,r,heat} = FIRE, reach = 6 + 28*k, cool = 36/reach;
   let alive = false;
   for (let y=0;y<H;y++) for (let x=0;x<W;x++){
     const src = k>0 && Math.hypot(x-cx,y-cy) <= r;
@@ -593,7 +598,10 @@ let zoom = 1;
 const grip = document.getElementById('grip');
 grip.addEventListener('pointerdown', e=>{grip.setPointerCapture(e.pointerId);grip._x=e.clientX;grip._z=zoom;e.preventDefault();});
 grip.addEventListener('pointermove', e=>{ if(!grip.hasPointerCapture(e.pointerId))return;
-  zoom = clamp(grip._z + (e.clientX-grip._x)/700, 0.5, 2); plugin.style.zoom = zoom; fit(); });
+  // Snaps to 1x, 1.5x and 2x like the editor, so the pixel art stays crisp.
+  const want = grip._z * (1 + (e.clientX-grip._x)/1100);
+  const next = [1, 1.5, 2].reduce((a,b)=>Math.abs(b-want)<Math.abs(a-want)?b:a);
+  if (next !== zoom){ zoom = next; plugin.style.zoom = zoom; fit(); } });
 grip.addEventListener('dblclick', ()=>{zoom=1;plugin.style.zoom=1;fit();});
 
 /* ---------- DSP simulation (mono, simplified) ---------- */

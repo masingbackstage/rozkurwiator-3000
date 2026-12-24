@@ -108,7 +108,7 @@ const HINT_AUTO_FREEZE: Hint = (
 const HINT_SCOPE_ZOOM: Hint = ("ZOOM", "Time shown around the trigger.");
 const HINT_READOUT: Hint = (
     "LOUDNESS",
-    "What the big readout shows: SHORT-TERM (3 s), INTEGRATED (since RESET), MOMENTARY (400 ms) or the TARGET.",
+    "What the big readout shows: SHORT-TERM (3 s), INTEGRATED (since RESET), MOMENTARY (400 ms) or the TARGET (then the alarm follows SHORT-TERM).",
 );
 const HINT_SAT_CURVE: Hint = (
     "SATURATION CURVE",
@@ -200,7 +200,7 @@ const PUSH_LEARN_GAP: f32 = 14.0;
 /// Extra room above PUSH for its flames: the stack sits this much lower than centred, halved.
 const PUSH_FLAME_ROOM: f32 = 20.0;
 /// The flame field around PUSH, art pixels, and how far it reaches above the knob.
-const FIRE_SIZE: (usize, usize) = (64, 84);
+const FIRE_SIZE: (usize, usize) = (72, 108);
 const FIRE_ABOVE: f32 = 44.0;
 /// The clipper's mode buttons in its title strip.
 const CLIP_MODE_LABELS: [&str; 2] = ["CLIP", "TRANSPARENT"];
@@ -236,6 +236,21 @@ impl Readout {
             Readout::Momentary => "MOMENTARY",
             Readout::Target => "TARGET",
         }
+    }
+
+    /// Name in the plugin state.
+    pub fn key(self) -> &'static str {
+        match self {
+            Readout::ShortTerm => "short-term",
+            Readout::Integrated => "integrated",
+            Readout::Momentary => "momentary",
+            Readout::Target => "target",
+        }
+    }
+
+    /// The choice stored under `key`, if it is one.
+    pub fn from_key(key: &str) -> Option<Readout> {
+        Readout::ALL.into_iter().find(|r| r.key() == key)
     }
 }
 
@@ -685,10 +700,17 @@ impl EditorUi {
             .map_or(1.0 / 60.0, |t| (now - t).clamp(0.0, 0.5) as f32);
         self.last_time = Some(now);
 
-        // Zoom: on the first frame after opening, apply the persisted zoom to the window.
+        // Zoom: on the first frame after opening, apply the persisted zoom to the window, and
+        // bring back the display and readout modes.
         let requested = match self.zoom {
             Some(z) => z,
             None => {
+                if let Some(tab) = Tab::from_key(&host.display_mode()) {
+                    self.tab = tab;
+                }
+                if let Some(r) = Readout::from_key(&host.readout_mode()) {
+                    self.readout = r;
+                }
                 let z = snap_zoom(host.zoom());
                 self.apply_zoom(ui, host, z);
                 z
@@ -753,6 +775,7 @@ impl EditorUi {
         self.footer(ui, &draw, host, telemetry, now);
         self.grip(ui, &draw, host);
         self.hint_line(ui, &draw);
+        Self::grip_dots(&draw);
         if !self.drag_alive {
             // The dragged knob disappeared (clip mode switched) or lost the pointer.
             self.end_drag(host);
@@ -1761,12 +1784,14 @@ impl EditorUi {
             Sense::hover(),
         );
         if resp.hovered() {
+            let alarm = if self.readout == Readout::Target {
+                "it flashes red when the short-term loudness gets there"
+            } else {
+                "the readout flashes red when it gets there"
+            };
             self.hint = Some((
                 self.readout.label().to_owned(),
-                format!(
-                    "{} Target {target:.0} LUFS: the readout flashes red when it gets there.",
-                    HINT_READOUT.1
-                ),
+                format!("{} Target {target:.0} LUFS: {alarm}.", HINT_READOUT.1),
             ));
         }
 
@@ -2095,7 +2120,9 @@ impl EditorUi {
             &curve,
             (SAT_X + 10.0, curve_y, SAT_W - 20.0, CURVE_H),
         );
-        let cells = [48.0, 135.0, 222.0, 290.0];
+        // Four even cells across the module.
+        let cell_w = (SAT_W - 16.0) / 4.0;
+        let cells: [f32; 4] = std::array::from_fn(|i| (8.0 + cell_w * (i as f32 + 0.5)).round());
         for (id, dx) in [
             ParamId::SatAmt,
             ParamId::SatChar,
@@ -2117,12 +2144,14 @@ impl EditorUi {
                 now,
             );
         }
-        // ODD/EVEN: its two ends either side of the knob (#32).
+        // ODD/EVEN: what its two ends mean, in the value row either side of the value (#32),
+        // at a fixed distance from the widest value ("100 %"), so they never move.
         let cx = SAT_X + cells[1];
-        let half = KnobSize::Medium.art_pixels() as f32 * U / 2.0;
-        let ly = knob_y + 12.0 + half - 4.0;
-        d.text_right((cx - half - 4.0).round(), ly, "ODD", 8.0, theme::DIM);
-        d.text((cx + half + 4.0).round(), ly, "EVEN", 8.0, theme::DIM);
+        let canvas = KnobSize::Medium.art_pixels() as f32 * U;
+        let ly = knob_y + 8.0 + 4.0 + canvas + 4.0;
+        let half = (d.text_width("100 %", 8.0) / 2.0).ceil() + 6.0;
+        d.text_right((cx - half).round(), ly, "ODD", 8.0, theme::DIM);
+        d.text((cx + half).round(), ly, "EVEN", 8.0, theme::DIM);
 
         // CLIPPER: mode in the title strip, curve window and GR bar, the mode's knobs below
         // (#27, #60). ATTACK (#45) works in front of both modes and stays in place.
@@ -2523,8 +2552,12 @@ impl EditorUi {
         }
     }
 
-    fn grip(&mut self, ui: &Ui, draw: &Draw, host: &mut dyn ParamHost) {
-        let (gx, gy) = (BASE_WIDTH - 16.0, BASE_HEIGHT - 16.0);
+    /// Top left of the resize grip, mockup px.
+    const GRIP_POS: (f32, f32) = (BASE_WIDTH - 16.0, BASE_HEIGHT - 16.0);
+
+    /// The grip's dots, drawn after the hint line, which they sit on.
+    fn grip_dots(draw: &Draw) {
+        let (gx, gy) = Self::GRIP_POS;
         for (dx, dy) in [
             (10.0, 2.0),
             (6.0, 6.0),
@@ -2535,6 +2568,10 @@ impl EditorUi {
         ] {
             draw.fill(gx + dx, gy + dy, 2.0, 2.0, theme::GRIP);
         }
+    }
+
+    fn grip(&mut self, ui: &Ui, draw: &Draw, host: &mut dyn ParamHost) {
+        let (gx, gy) = Self::GRIP_POS;
         let r = self.interact(
             ui,
             draw,
@@ -2723,11 +2760,13 @@ impl EditorUi {
                 Menu::Display => {
                     if let Some(tab) = Tab::ALL.into_iter().find(|t| t.label() == label) {
                         self.tab = tab;
+                        host.set_display_mode(tab.key());
                     }
                 }
                 Menu::Readout => {
                     if let Some(r) = Readout::ALL.into_iter().find(|r| r.label() == label) {
                         self.readout = r;
+                        host.set_readout_mode(r.key());
                     }
                 }
                 Menu::Dither => {
@@ -3183,9 +3222,23 @@ mod tests {
         log: Vec<(&'static str, ParamId)>,
         preset: String,
         menus: Vec<(ParamId, i32, i32)>,
+        /// Stored display and readout modes.
+        modes: (String, String),
     }
 
     impl ParamHost for LogHost {
+        fn display_mode(&self) -> String {
+            self.modes.0.clone()
+        }
+        fn set_display_mode(&mut self, key: &str) {
+            key.clone_into(&mut self.modes.0);
+        }
+        fn readout_mode(&self) -> String {
+            self.modes.1.clone()
+        }
+        fn set_readout_mode(&mut self, key: &str) {
+            key.clone_into(&mut self.modes.1);
+        }
         fn normalized(&self, id: ParamId) -> f32 {
             self.values[id.index()]
         }
@@ -3260,6 +3313,7 @@ mod tests {
                 log: Vec::new(),
                 preset: String::new(),
                 menus: Vec::new(),
+                modes: Default::default(),
             };
             let mut frame = 0;
             let mut run = |editor: &mut EditorUi, host: &mut LogHost, events: Vec<Event>| {
@@ -3317,6 +3371,7 @@ mod tests {
             log: Vec::new(),
             preset: String::new(),
             menus: Vec::new(),
+            modes: Default::default(),
         };
         let mut frame = 0;
         let mut run = |editor: &mut EditorUi, host: &mut LogHost, events: Vec<Event>| {
@@ -3418,6 +3473,7 @@ mod tests {
             log: Vec::new(),
             preset: String::new(),
             menus: Vec::new(),
+            modes: Default::default(),
         };
         // The release knob is locked, but still has a menu.
         host.values[ParamId::AutoRel.index()] = 1.0;
@@ -3579,6 +3635,7 @@ mod tests {
             log: Vec::new(),
             preset: String::new(),
             menus: Vec::new(),
+            modes: Default::default(),
         };
         let mut frame = 0;
         let mut run = |editor: &mut EditorUi, host: &mut LogHost, events: Vec<Event>| {
@@ -3745,6 +3802,7 @@ mod tests {
             log: Vec::new(),
             preset: String::new(),
             menus: Vec::new(),
+            modes: Default::default(),
         };
         let mut frame = 0;
         let mut run = |editor: &mut EditorUi, host: &mut LogHost, events: Vec<Event>| {
@@ -3808,5 +3866,11 @@ mod tests {
         run(&mut editor, &mut host, vec![]);
         assert_eq!(editor.readout, Readout::Integrated);
         assert!(host.log.is_empty());
+        // Stored in the plugin state; a new editor (window reopened) opens on them.
+        assert_eq!(host.modes, ("scope".to_owned(), "integrated".to_owned()));
+        let mut reopened = EditorUi::new(None);
+        run(&mut reopened, &mut host, vec![]);
+        assert_eq!(reopened.tab, Tab::Scope);
+        assert_eq!(reopened.readout, Readout::Integrated);
     }
 }

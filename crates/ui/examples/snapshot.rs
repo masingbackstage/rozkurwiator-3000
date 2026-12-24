@@ -801,7 +801,7 @@ fn main() {
         // PUSH's hint.
         Shot {
             name: "waveform",
-            hover: Some((85.0, 228.0)),
+            hover: Some((85.0, 237.0)),
             ..Shot::DEFAULT
         },
         // The display's mode dropdown (#60).
@@ -846,7 +846,7 @@ fn main() {
         },
         Shot {
             name: "push-24",
-            hover: Some((85.0, 228.0)),
+            hover: Some((85.0, 237.0)),
             params: &[(ParamId::Push, 24.0)],
             ..Shot::DEFAULT
         },
@@ -881,7 +881,7 @@ fn main() {
         // both curve windows driven.
         Shot {
             name: "driven",
-            hover: Some((145.0, 598.0)),
+            hover: Some((136.0, 598.0)),
             params: &[
                 (ParamId::SatAmt, 90.0),
                 (ParamId::SatChar, 100.0),

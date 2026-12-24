@@ -31,6 +31,19 @@ impl Tab {
             Tab::Scope => "SCOPE",
         }
     }
+
+    /// Name in the plugin state.
+    pub fn key(self) -> &'static str {
+        match self {
+            Tab::Waveform => "waveform",
+            Tab::Scope => "scope",
+        }
+    }
+
+    /// The mode stored under `key`, if it is one.
+    pub fn from_key(key: &str) -> Option<Tab> {
+        Tab::ALL.into_iter().find(|t| t.key() == key)
+    }
 }
 
 /// One column of the history display.
