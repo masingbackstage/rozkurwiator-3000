@@ -432,6 +432,16 @@ struct Fade<'a> {
     cur_slot: usize,
 }
 
+/// How much of the needle stage's gain applies in a block: none at 1x, all of it at 2x and
+/// above, and a ramp along the crossfade of an oversampling switch between the two.
+#[derive(Debug, Clone, Copy)]
+enum NeedleUse<'a> {
+    Off,
+    On,
+    /// Weight per sample: the gain becomes `1 − w·(1 − g)`, the low-band correction `w·low`.
+    Ramp(&'a [f32]),
+}
+
 /// The oversampled-rate part of one channel: ride, envelope, body delay and clip.
 #[derive(Debug, Clone)]
 struct OsPath {
@@ -447,6 +457,8 @@ struct OsPath {
     b_prev: f64,
     /// Previous clip ADAA1 output for each table slot.
     clip_adaa_prev: [f64; 2],
+    /// The path runs at 1x: ride and clip are evaluated sample by sample, without ADAA.
+    memoryless: bool,
     sc: Scratch,
 }
 
@@ -463,12 +475,14 @@ impl OsPath {
             blen: 0,
             b_prev: 0.0,
             clip_adaa_prev: [0.0; 2],
+            memoryless: true,
             sc: Scratch::new(),
         }
     }
 
     /// See [`Channel::configure`].
-    fn configure(&mut self, env_os: usize) {
+    fn configure(&mut self, env_os: usize, memoryless: bool) {
+        self.memoryless = memoryless;
         let env_os = env_os.max(3);
         self.env_p.set_lengths(env_os + 1, env_os - 1);
         self.env_n.set_lengths(env_os + 1, env_os - 1);
@@ -579,20 +593,32 @@ impl OsPath {
             for (h, &v) in sc.h[1..=m].iter_mut().zip(hu) {
                 *h = f64::from(v);
             }
-            sc.big[0] = rt.antiderivative(self.h_prev, r, inv_r);
-            rt.antiderivative_block(&sc.h[1..=m], r, inv_r, &mut sc.big[1..=m]);
-            sc.a[0] = self.q_adaa_prev;
-            rt.adaa_block(&sc.h, &sc.big, r, inv_r, ADAA_EPS, &mut sc.a[1..=m]);
-            let (h, a, xs) = (&sc.h[..=m], &sc.a[..=m], &sc.xs[..=m]);
+            let (h, xs) = (&sc.h[..=m], &sc.xs[..=m]);
             let (b, ep_in, en_in) = (&mut sc.b[..m], &mut sc.g1[..m], &mut sc.g0[..m]);
-            for j in 0..m {
-                let q = 0.5 * (a[j + 1] + a[j]);
-                let ride_now = h[j] - q;
-                b[j] = f64::from(xs[j]) - ride_now;
-                ep_in[j] = ride_now.max(0.0);
-                en_in[j] = (-ride_now).max(0.0);
+            if self.memoryless {
+                // 1x: `r·tanh(h/r)` of the same sample, as the averaged ADAA1 below is
+                // centred on it.
+                for j in 0..m {
+                    let ride_now = r * rt.tanh(h[j] * inv_r);
+                    b[j] = f64::from(xs[j]) - ride_now;
+                    ep_in[j] = ride_now.max(0.0);
+                    en_in[j] = (-ride_now).max(0.0);
+                }
+            } else {
+                sc.big[0] = rt.antiderivative(self.h_prev, r, inv_r);
+                rt.antiderivative_block(&sc.h[1..=m], r, inv_r, &mut sc.big[1..=m]);
+                sc.a[0] = self.q_adaa_prev;
+                rt.adaa_block(&sc.h, &sc.big, r, inv_r, ADAA_EPS, &mut sc.a[1..=m]);
+                let a = &sc.a[..=m];
+                for j in 0..m {
+                    let q = 0.5 * (a[j + 1] + a[j]);
+                    let ride_now = h[j] - q;
+                    b[j] = f64::from(xs[j]) - ride_now;
+                    ep_in[j] = ride_now.max(0.0);
+                    en_in[j] = (-ride_now).max(0.0);
+                }
+                self.q_adaa_prev = sc.a[m];
             }
-            self.q_adaa_prev = sc.a[m];
             self.h_prev = sc.h[m];
             self.env_p.process_block(&sc.g1[..m], &mut sc.cp[..m]);
             self.env_n.process_block(&sc.g0[..m], &mut sc.cn[..m]);
@@ -652,6 +678,26 @@ impl OsPath {
             }
         }
         self.b_prev = sc.bd[m];
+
+        if self.memoryless {
+            // 1x: the residual of the curve at each body sample, centred where the averaged
+            // ADAA1 is (`bd[j]`, thresholds `cp[j]`, `cn[j]`).
+            let (bd, cp, cn) = (&sc.bd[..m], &sc.cp[..m], &sc.cn[..m]);
+            let body = bd.iter().zip(cp.iter().zip(cn));
+            if let Some((next, start, step)) = fade.next {
+                for (j, (y, (&b, (&cp, &cn)))) in xu.iter_mut().zip(body).enumerate() {
+                    let e_cur = clip_residual(b, cp, cn, fade.cur);
+                    let e_next = clip_residual(b, cp, cn, next);
+                    let alpha = (start + (j0 + j) as f64 * step).min(1.0);
+                    *y = (e_cur + alpha * (e_next - e_cur)) as f32;
+                }
+            } else {
+                for (y, (&b, (&cp, &cn))) in xu.iter_mut().zip(body) {
+                    *y = clip_residual(b, cp, cn, fade.cur) as f32;
+                }
+            }
+            return;
+        }
 
         // Clip, averaging two consecutive ADAA1 outputs.
         let cur = fade.cur_slot;
@@ -808,9 +854,35 @@ impl Channel {
     /// error lines up with the input delayed by exactly `env_os` (`ENV_MS` at base rate).
     /// The envelope (hold `env_os + 1`, box `env_os − 1`) then covers the ride at the three
     /// body samples each error sample uses.
-    fn configure(&mut self, slot: usize, env_os: usize) {
-        self.wet[slot].os.configure(env_os);
+    fn configure(&mut self, slot: usize, env_os: usize, factor: u32) {
+        self.wet[slot].os.configure(env_os, factor == 1);
         self.wet[slot].reset();
+    }
+
+    /// Runs the needle stage over `x` into `self.gain` and `self.low` and applies `using` to
+    /// them. Returns whether any gain is below 1 or any correction is not 0.
+    fn needle(&mut self, x: &[f32], d: &Derived, using: NeedleUse) -> bool {
+        let n = x.len();
+        let (gain, low) = (&mut self.gain[..n], &mut self.low[..n]);
+        // The stage runs at every factor, so its state is current when a switch brings it in.
+        if !self.needle.process(x, d.cp_sym, d.cn_sym, gain, low) {
+            return false;
+        }
+        match using {
+            NeedleUse::On => true,
+            NeedleUse::Off => {
+                gain.fill(1.0);
+                low.fill(0.0);
+                false
+            }
+            NeedleUse::Ramp(w) => {
+                for ((g, low), &w) in gain.iter_mut().zip(low.iter_mut()).zip(w) {
+                    *g = 1.0 - w * (1.0 - *g);
+                    *low *= w;
+                }
+                true
+            }
+        }
     }
 
     fn reset_os_state(&mut self) {
@@ -828,10 +900,9 @@ impl Channel {
 
     /// While the clipper is off: keep the needle stage, the split's history and the dry delay
     /// running.
-    fn idle(&mut self, x: &mut [f32], d: &Derived) {
+    fn idle(&mut self, x: &mut [f32], d: &Derived, needle: NeedleUse) {
         let n = x.len();
-        let (g, low) = (&mut self.gain[..n], &mut self.low[..n]);
-        self.needle.process(x, d.cp_sym, d.cn_sym, g, low);
+        self.needle(x, d, needle);
         for &g in &self.gain[..n] {
             self.gain_delay.process(g);
         }
@@ -854,6 +925,7 @@ impl Channel {
         dc: DcBlock,
         rt: &RideTable,
         weights: &[f32],
+        needle: NeedleUse,
     ) {
         let n = x.len();
         let ride = d.r > 0.0;
@@ -865,16 +937,16 @@ impl Channel {
                 wet.os.reset_ride();
             }
         }
+        // The needle stage turns the signal in front of the curve down: `xd` by its gain, and
+        // the high band to `H' = g·xd − L'` with `L' = L − LP((1 − g)·x)`. The dry path below
+        // gets the same gain, delayed. Not at 1x, where the curve itself takes a needle down
+        // to the threshold.
+        let needle = self.needle(x, d, needle);
         let high = if ride {
             Some(&mut self.high[..n])
         } else {
             None
         };
-        // The needle stage turns the signal in front of the curve down: `xd` by its gain, and
-        // the high band to `H' = g·xd − L'` with `L' = L − LP((1 − g)·x)`. The dry path below
-        // gets the same gain, delayed.
-        let (gain, low) = (&mut self.gain[..n], &mut self.low[..n]);
-        let needle = self.needle.process(x, d.cp_sym, d.cn_sym, gain, low);
         self.split.process(x, &mut self.xd[..n], high);
         if needle {
             let (xd, gain) = (&mut self.xd[..n], &self.gain[..n]);
@@ -989,9 +1061,13 @@ pub struct DetailClipper {
     /// Samples left before a restarted oversampled path produces valid error.
     warmup: usize,
     warmup_len: usize,
-    /// Per-sample gate values and [`OsSwitch`] weights of the current chunk.
+    /// Per-sample gate values and [`OsSwitch`] weights of the current chunk, and the needle
+    /// stage's weight along a switch between 1x and a higher factor.
     weights: Vec<f32>,
     switch_mix: Vec<f32>,
+    needle_mix: Vec<f32>,
+    /// The needle stage may run (at 2x and above; [`DetailClipper::set_needle_enabled`]).
+    needle_on: bool,
     /// Tables are built by the caller ([`DetailClipper::set_external_tables`]).
     external_tables: bool,
     wanted_sigma: f64,
@@ -1057,6 +1133,8 @@ impl DetailClipper {
                 + 4,
             weights: vec![0.0; max_block],
             switch_mix: vec![0.0; max_block],
+            needle_mix: vec![0.0; max_block],
+            needle_on: true,
             external_tables: false,
             wanted_sigma: sigma,
             dc_a: 1.0 - (-2.0 * std::f64::consts::PI * DC_BLOCK_HZ / f64::from(sample_rate)).exp(),
@@ -1072,8 +1150,14 @@ impl DetailClipper {
     fn configure(&mut self, slot: usize, factor: u32) {
         let env_os = self.env_base * factor as usize;
         for ch in &mut self.channels {
-            ch.configure(slot, env_os);
+            ch.configure(slot, env_os, factor);
         }
+    }
+
+    /// Weight of the needle stage at `factor`: 0 at 1x, where the clip is memoryless and
+    /// takes a needle down to the threshold by itself, else 1.
+    fn needle_weight(&self, factor: u32) -> f32 {
+        if self.needle_on && factor > 1 { 1.0 } else { 0.0 }
     }
 
     /// Applies the requested factor at once (while nothing is heard of the oversampled path).
@@ -1238,6 +1322,13 @@ impl DetailClipper {
         self.trim_on = enabled;
     }
 
+    /// Enables or disables the needle stage (on by default; it only ever runs at 2x and
+    /// above). For tests and analysis: with it off, a one-sample impulse shows what the
+    /// clipper itself does to it. Takes effect with the next block.
+    pub fn set_needle_enabled(&mut self, enabled: bool) {
+        self.needle_on = enabled;
+    }
+
     /// Sets how far above the clip threshold the trim's target sits, dB
     /// ([`TRIM_HEADROOM_DB`] by default). Overshoot below it is left to whatever follows. Takes
     /// effect with the next [`DetailClipper::set_params`].
@@ -1397,6 +1488,20 @@ impl DetailClipper {
         let from =
             (!fresh && self.derived.thresholds_differ(&self.applied)).then_some(self.applied);
         self.applied = self.derived;
+        // The needle stage is off at 1x; a switch between 1x and a higher factor brings it in
+        // or out along the crossfade.
+        let w_now = self.needle_weight(self.factor);
+        let w_next = next.map_or(w_now, |(_, factor, _)| self.needle_weight(factor));
+        let needle = if w_next != w_now {
+            for (w, &m) in self.needle_mix[..n].iter_mut().zip(&self.switch_mix[..n]) {
+                *w = w_now + m * (w_next - w_now);
+            }
+            NeedleUse::Ramp(&self.needle_mix[..n])
+        } else if w_now == 1.0 {
+            NeedleUse::On
+        } else {
+            NeedleUse::Off
+        };
         let target = self.derived.trim_target;
         let half = 0.5 * self.derived.t as f32;
         let mut max_ratio: f32 = 1.0;
@@ -1422,9 +1527,10 @@ impl DetailClipper {
                     dc,
                     &self.ride_table,
                     weights,
+                    needle,
                 );
             } else {
-                ch.idle(x, &self.derived);
+                ch.idle(x, &self.derived, needle);
             }
             let trim_on = on && self.trim_on;
             trim.process_block(x, target, weights, trim_on);
